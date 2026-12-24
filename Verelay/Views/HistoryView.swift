@@ -17,15 +17,46 @@ struct HistoryView: View {
     @State private var didCopy = false
     @State private var copyFeedbackTask: Task<Void, Never>?
 
+    /// The sessions the search found, or nil while there is none.
+    ///
+    /// Kept rather than computed in the body: matching reads every word of
+    /// every session, and the body runs again for much smaller reasons.
+    @State private var matches: Set<SessionRecord.ID>?
+
+    private struct Search: Equatable {
+        let needle: String
+        /// Changes when a session is saved again, so a live call stays found.
+        let latest: Date?
+        let count: Int
+    }
+
+    private var search: Search {
+        Search(needle: query.trimmingCharacters(in: .whitespacesAndNewlines),
+               latest: history.records.first?.endedAt, count: history.records.count)
+    }
+
     private var filtered: [SessionRecord] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return history.records }
-        return history.records.filter { record in
-            record.turns.contains {
-                $0.transcript.localizedStandardContains(needle)
-                    || $0.translation.localizedStandardContains(needle)
-            }
-        }
+        guard let matches else { return history.records }
+        return history.records.filter { matches.contains($0.id) }
+    }
+
+    private func runSearch() async {
+        let needle = search.needle
+        guard !needle.isEmpty else { matches = nil; return }
+        // Typing restarts the task; only the pause after it costs a search.
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled else { return }
+        let records = history.records
+        let found = await Task.detached(priority: .userInitiated) {
+            Set(records.filter { record in
+                record.turns.contains {
+                    $0.transcript.localizedStandardContains(needle)
+                        || $0.translation.localizedStandardContains(needle)
+                }
+            }.map(\.id))
+        }.value
+        guard !Task.isCancelled else { return }
+        matches = found
     }
 
     private var selected: SessionRecord? {
@@ -52,6 +83,7 @@ struct HistoryView: View {
             }
         }
         .toolbar { toolbarItems }
+        .task(id: search) { await runSearch() }
         .focusedSceneValue(\.exportSession, selected.map { record in
             ExportAction(key: "\(record.id)-\(record.endedAt.timeIntervalSince1970)") {
                 ExportPanel.present(record)
@@ -102,7 +134,7 @@ struct HistoryView: View {
                 if let selected, !isLive(selected) { pendingDeletion = selected.id }
             }
             .overlay {
-                if !query.isEmpty && filtered.isEmpty {
+                if matches != nil, filtered.isEmpty {
                     ContentUnavailableView.search(text: query)
                 }
             }

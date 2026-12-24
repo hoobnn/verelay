@@ -73,16 +73,16 @@ final class SessionHistory {
         }
         guard let directory else { return }
         if synchronously {
-            Self.write(record, in: directory)
+            Self.disk.sync { Self.write(record, in: directory) }
         } else {
-            Task.detached(priority: .utility) { Self.write(record, in: directory) }
+            Self.disk.async { Self.write(record, in: directory) }
         }
     }
 
     func delete(_ id: SessionRecord.ID) {
         records.removeAll { $0.id == id }
         guard let directory else { return }
-        Task.detached(priority: .utility) { Self.removeFiles(for: id, in: directory) }
+        Self.disk.async { Self.removeFiles(for: id, in: directory) }
     }
 
     /// The session's audio, one file per track that sounded.
@@ -103,12 +103,18 @@ final class SessionHistory {
         let doomed = records.map(\.id).filter { $0 != kept }
         records.removeAll { $0.id != kept }
         guard let directory else { return }
-        Task.detached(priority: .utility) {
+        Self.disk.async {
             for id in doomed { Self.removeFiles(for: id, in: directory) }
         }
     }
 
     // MARK: - disk
+
+    /// One at a time and in order: an autosave must not land after the save
+    /// that ends the session, nor after the session was deleted.
+    private nonisolated static let disk = DispatchQueue(
+        label: "com.ikuyu.verelay.history", qos: .utility
+    )
 
     private nonisolated static let log = Logger(
         subsystem: "com.ikuyu.verelay", category: "history"

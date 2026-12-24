@@ -6,6 +6,8 @@ nonisolated struct ServerItemLinks {
     private var sources = Set<String>()
     private var translations = Set<String>()
     private var predecessors: [String: String] = [:]
+    /// Outputs whose link has not been reported: all an event can complete.
+    private var unlinked = Set<String>()
     private var emitted: [String: String] = [:]
     private var known = Set<String>()
     private var order: [String] = []
@@ -20,6 +22,7 @@ nonisolated struct ServerItemLinks {
                 sources.insert(itemID)
                 translations.remove(itemID)
                 predecessors.removeValue(forKey: itemID)
+                unlinked.remove(itemID)
             }
         }
         if type.hasPrefix("response.text.") || type.hasPrefix("response.audio_transcript.")
@@ -44,12 +47,14 @@ nonisolated struct ServerItemLinks {
                id != previous, !sources.contains(id) {
                 remember(id); remember(previous)
                 predecessors[id] = previous
+                if emitted[id] != previous { unlinked.insert(id) }
             }
         }
         var links: [(output: String, source: String)] = []
-        for (output, source) in predecessors where translations.contains(output)
-            && !sources.contains(output) && sources.contains(source) && emitted[output] != source {
+        for output in unlinked where translations.contains(output) {
+            guard let source = predecessors[output], sources.contains(source) else { continue }
             emitted[output] = source
+            unlinked.remove(output)
             links.append((output, source))
         }
         return links
@@ -61,6 +66,7 @@ nonisolated struct ServerItemLinks {
             let old = order.removeFirst()
             known.remove(old); sources.remove(old); translations.remove(old)
             predecessors.removeValue(forKey: old); emitted.removeValue(forKey: old)
+            unlinked.remove(old)
         }
     }
 }
