@@ -1,4 +1,3 @@
-import os
 import CoreAudio
 import Foundation
 
@@ -24,24 +23,24 @@ import Foundation
 /// sees every stream in the device's own layout, on the realtime thread, at
 /// the device's IO buffer size; and unlike two engines on one AUHAL, several
 /// IOProcs share a device without starving each other.
-nonisolated public final class UplinkCapture: @unchecked Sendable {
+nonisolated final class UplinkCapture: @unchecked Sendable {
     private var deviceID: AudioDeviceID = 0
     private var ioProcID: AudioDeviceIOProcID?
     private let lock = NSLock()
 
     /// Channels across every input stream, and the device's nominal rate.
-    public private(set) var channelCount = 0
-    public private(set) var sampleRate: Double = 0
+    private(set) var channelCount = 0
+    private(set) var sampleRate: Double = 0
 
     /// Called on the realtime IO thread with the device's own IO buffer
     /// (typically 512 frames, ~11 ms). Read once at `start()`.
-    public var onBuffer: (@Sendable (CapturedAudio) -> Void)?
+    var onBuffer: (@Sendable (CapturedAudio) -> Void)?
 
-    public init() {}
+    init() {}
     deinit { stop() }
 
     /// Opens `device`, or the system default input when nil.
-    public func start(device: AudioInputDevice? = nil) throws {
+    func start(device: AudioInputDevice? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         guard ioProcID == nil else { return }
@@ -116,11 +115,11 @@ nonisolated public final class UplinkCapture: @unchecked Sendable {
         channelCount = channels
         sampleRate = rate
         BridgeLog.tap.notice(
-            "uplink capture bound to \(name, privacy: .public): \(rate, privacy: .public) Hz, \(streams.count, privacy: .public) stream(s), \(channels, privacy: .public) ch"
+            "uplink capture bound to \(name): \(rate) Hz, \(streams.count) stream(s), \(channels) ch"
         )
     }
 
-    public func stop() {
+    func stop() {
         lock.lock()
         defer { lock.unlock() }
         guard let procID = ioProcID else { return }

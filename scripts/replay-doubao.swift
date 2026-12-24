@@ -32,7 +32,7 @@ private final class ReplayTrace: @unchecked Sendable {
         audio = try FileHandle(forWritingTo: URL(fileURLWithPath: path + ".pcm"))
     }
 
-    func append(_ event: TranslationClient.Event) {
+    func append(_ event: TranslationEvent) {
         lock.lock()
         defer { lock.unlock() }
         var row: [String: Any] = ["receipt_seconds": Date().timeIntervalSince(started)]

@@ -1,4 +1,3 @@
-import os
 import AppKit
 import AVFoundation
 import Foundation
@@ -22,308 +21,6 @@ import Synchronization
 @MainActor
 @Observable
 final class SubtitleModel {
-    /// Which side of the call an utterance came from. Both directions land on
-    /// one timeline, so every entry has to say whose words it is showing.
-    enum Direction: String, Hashable, Sendable, CaseIterable {
-        /// The far end, captured from the process tap.
-        case remote
-        /// Us, captured from the microphone.
-        case local
-
-        @MainActor
-        var label: String { t("direction.\(rawValue)") }
-
-        var systemImage: String {
-            switch self {
-            case .remote: return "person.wave.2"
-            case .local: return "mic"
-            }
-        }
-    }
-
-    /// What the session does with what it hears.
-    ///
-    /// The two modes share every part of the pipeline — the same capture, the
-    /// same sockets, the same utterance state machine — and differ only in
-    /// whether a translation is asked for. Transcription is therefore not a
-    /// second implementation but the same one with the target language left
-    /// off, which is why it can never drift out of step with translation.
-    enum SessionMode: String, Hashable, Sendable, CaseIterable, Identifiable {
-        /// Both sides translated into the other's language. The default.
-        case translate
-        /// Both sides written down in the language they were spoken in, with
-        /// no translation requested and no speech synthesised.
-        case transcribe
-
-        var id: String { rawValue }
-
-        @MainActor
-        var label: String { t("mode.\(rawValue)") }
-
-        /// What choosing this actually changes, for the setup popover. The
-        /// label alone names the mode; this says what the board and the call
-        /// will do differently because of it.
-        @MainActor
-        var explanation: String { t("mode.\(rawValue).explanation") }
-
-        var systemImage: String {
-            switch self {
-            case .translate: return "character.bubble"
-            case .transcribe: return "text.alignleft"
-            }
-        }
-    }
-
-    /// Which sides of the call are captured at all.
-    ///
-    /// Both is the app's reason to exist, but each half is useful alone: the
-    /// far end alone is the case where our own words need no subtitling and
-    /// the microphone should stay shut — no prompt, no permission, no second
-    /// socket — and our own side alone is not tied to a call at all, which is
-    /// what makes it usable for a meeting or for talking to oneself.
-    enum CaptureScope: String, Hashable, Sendable, CaseIterable, Identifiable {
-        /// The far end and us. The default.
-        case both
-        /// The far end only, from the process tap.
-        case remoteOnly
-        /// Us only, from the microphone.
-        case localOnly
-
-        var id: String { rawValue }
-
-        @MainActor
-        var label: String { t("scope.\(rawValue)") }
-
-        /// What this scope listens to, for the setup popover — including the
-        /// part that is not obvious from the name, which is whether a live
-        /// call is needed at all.
-        @MainActor
-        var explanation: String { t("scope.\(rawValue).explanation") }
-
-        var systemImage: String {
-            switch self {
-            case .both: return "person.2.wave.2"
-            case .remoteOnly: return "person.wave.2"
-            case .localOnly: return "mic"
-            }
-        }
-
-        /// Whether this scope captures the given direction.
-        func captures(_ direction: Direction) -> Bool {
-            switch self {
-            case .both: return true
-            case .remoteOnly: return direction == .remote
-            case .localOnly: return direction == .local
-            }
-        }
-
-        /// Whether the process tap is opened. Only the tap needs a live call,
-        /// so this is also what decides whether the session waits for one.
-        var needsCall: Bool { self != .localOnly }
-    }
-
-    /// How large the subtitle text is set.
-    ///
-    /// Subtitles are read at a glance and often from further away than the
-    /// rest of the interface — the user is on a call, not at the keyboard.
-    /// One fixed size therefore fits nobody, and the system's Dynamic Type
-    /// does not reach a macOS app. The scale multiplies the transcript and
-    /// translation only; headers, timestamps and chrome keep their own sizes
-    /// so the card does not turn into a wall of large text.
-    enum TranscriptSize: String, Hashable, Sendable, CaseIterable, Identifiable {
-        case small
-        case medium
-        case large
-        case extraLarge
-
-        var id: String { rawValue }
-
-        @MainActor
-        var label: String { t("transcriptSize.\(rawValue)") }
-
-        /// Point size of the line the reader is there for — the translation
-        /// while translating, the transcript otherwise.
-        ///
-        /// Medium is 15 pt, the size macOS sets body text at, so the default
-        /// board reads as part of the system rather than as a presentation
-        /// surface. The other three step around it.
-        var primary: CGFloat {
-            switch self {
-            case .small: return 13
-            case .medium: return 15
-            case .large: return 19
-            case .extraLarge: return 24
-            }
-        }
-
-        /// The source line above it. Kept proportionally closer to the primary
-        /// at the large end: at 24 pt an 12 pt caption reads as a different
-        /// document rather than as the same sentence.
-        var secondary: CGFloat {
-            switch self {
-            case .small: return 11
-            case .medium: return 12
-            case .large: return 14
-            case .extraLarge: return 17
-            }
-        }
-    }
-
-    /// One utterance. `transcript` is the source language, `translation` the
-    /// target; both arrive as cumulative snapshots until `isComplete`.
-    @Observable
-    final class Entry: Identifiable, Equatable {
-        let id = UUID()
-        var direction: Direction = .remote
-        var transcript: String = "" {
-            didSet { refreshTextFlags() }
-        }
-        var translation: String = "" {
-            didSet { refreshTextFlags() }
-        }
-
-        /// Whether each line holds anything a reader would see, and whether
-        /// the turn as a whole does.
-        ///
-        /// Stored, and written only when they actually flip, rather than
-        /// derived from the text on read. The board decides which rows to draw
-        /// from these, and deriving them there made the board's view read
-        /// every turn's text — so each streamed word on the live card
-        /// invalidated the whole board, not just that card, and re-trimmed
-        /// every string on it to find out nothing had changed. Written this
-        /// way, a delta costs one trim of the line it touched, and the board
-        /// hears about it only when a turn gains or loses its first character.
-        private(set) var hasTranscript = false
-        private(set) var hasTranslation = false
-        private(set) var isVisible = false
-
-        var isComplete = false
-        /// Spoken by the call agent rather than by the user.
-        var isAgent = false
-
-        /// Who the turn belongs to on the board: the agent's turns on our
-        /// side are a different speaker from our own.
-        var speaker: Speaker { Speaker(direction: direction, isAgent: isAgent) }
-        var sourceComplete = false
-        var translationComplete = false
-        var responseStatus: String?
-        var speechStartMS: Int?
-        var speechEndMS: Int?
-
-        /// When the utterance opened, not when it closed: what a reader
-        /// scanning the board wants is when someone started speaking, and it
-        /// is also the only one of the two that never moves once shown.
-        let startedAt: Date
-
-        /// Whether the entry directly above came from the same side.
-        ///
-        /// Stored rather than derived in the view from a neighbouring index:
-        /// it only changes when an entry is added or removed, while the view
-        /// redraws on every streamed delta. Keeping it here means a board of
-        /// any length costs nothing per delta to lay out, and it is written
-        /// in exactly one place — `liveEntry(_:)`, where the board grows.
-        var continuesRun = false
-
-        /// The complement, and the one the spacing reads: a card that opens a
-        /// new speaker's run gets air above it. Not simply `!continuesRun` —
-        /// the first card on the board starts no *new* run, so it takes no
-        /// leading gap.
-        var startsNewSpeaker = false
-
-        init(
-            direction: Direction = .remote,
-            transcript: String = "",
-            translation: String = "",
-            isComplete: Bool = false,
-            startedAt: Date = .now,
-            continuesRun: Bool = false,
-            startsNewSpeaker: Bool = false
-        ) {
-            self.direction = direction
-            self.transcript = transcript
-            self.translation = translation
-            self.isComplete = isComplete
-            self.startedAt = startedAt
-            self.continuesRun = continuesRun
-            self.startsNewSpeaker = startsNewSpeaker
-            refreshTextFlags()
-        }
-
-        private func refreshTextFlags() {
-            let transcriptVisible = Self.hasVisibleText(transcript)
-            let translationVisible = Self.hasVisibleText(translation)
-            // Guarded writes: observation fires on every set, equal or not.
-            if hasTranscript != transcriptVisible { hasTranscript = transcriptVisible }
-            if hasTranslation != translationVisible { hasTranslation = translationVisible }
-            let visible = transcriptVisible || translationVisible
-            if isVisible != visible { isVisible = visible }
-        }
-
-        static func == (lhs: Entry, rhs: Entry) -> Bool {
-            lhs.id == rhs.id
-                && lhs.direction == rhs.direction
-                && lhs.transcript == rhs.transcript
-                && lhs.translation == rhs.translation
-                && lhs.isComplete == rhs.isComplete
-                && lhs.startedAt == rhs.startedAt
-                && lhs.continuesRun == rhs.continuesRun
-                && lhs.startsNewSpeaker == rhs.startsNewSpeaker
-        }
-
-        private static let invisibleCharacters = CharacterSet.whitespacesAndNewlines
-            .union(CharacterSet(charactersIn: "\u{200B}\u{FEFF}"))
-
-        /// Scans for the first visible character instead of trimming: no
-        /// copy, and it stops at the first letter of a line that has one.
-        private static func hasVisibleText(_ text: String) -> Bool {
-            text.unicodeScalars.contains { !invisibleCharacters.contains($0) }
-        }
-
-        var isEmpty: Bool { !isVisible }
-
-        /// `HH:mm:ss` in the current locale, for the card header and the
-        /// copied transcript. Formatted on read rather than stored, so a
-        /// language switch relabels entries already on the board.
-        var timeLabel: String {
-            startedAt.formatted(
-                .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second()
-            )
-        }
-    }
-
-    enum Status: Equatable {
-        case idle
-        case waitingForCall
-        case connecting
-        case running
-        case failed(String)
-
-        /// Localized on read rather than stored, so a language switch
-        /// relabels a status the model is already holding.
-        @MainActor
-        var label: String {
-            switch self {
-            case .idle: return t("status.idle")
-            case .waitingForCall: return t("status.waitingForCall")
-            case .connecting: return t("status.connecting")
-            case .running: return t("status.running")
-            case .failed(let message): return t("status.failed", message)
-            }
-        }
-    }
-
-    /// Why a start attempt failed before any audio flowed. The service's own
-    /// errors arrive as text and stay as text; these are the app's own, so
-    /// they carry a key and get localized at display time.
-    enum StartFailure: String, Equatable, Sendable {
-        case unsupportedSystem = "error.unsupportedOS"
-        case sameLanguages = "error.sameLanguages"
-        case unsupportedLanguage = "error.unsupportedLanguage"
-
-        @MainActor
-        var message: String { t(rawValue) }
-    }
-
     /// Where finished boards are kept. See `persistBoard`.
     let history: SessionHistory
 
@@ -333,6 +30,8 @@ final class SubtitleModel {
     init(history: SessionHistory? = nil, agent: CallAgent? = nil) {
         self.history = history ?? SessionHistory(directory: nil)
         self.agent = agent ?? CallAgent()
+        board.onChange = { [weak self] in self?.noteBoardChanged() }
+        board.onNotice = { [weak self] in self?.audioNotice = $0 }
         // Quitting mid-call calls no `stop()`, so the last few seconds of the
         // board would otherwise never reach the disk.
         terminationObserver = NotificationCenter.default.addObserver(
@@ -347,68 +46,13 @@ final class SubtitleModel {
 
     @ObservationIgnored private var terminationObserver: (any NSObjectProtocol)?
 
-    nonisolated struct Speaker: Equatable, Sendable {
-        let direction: Direction
-        let isAgent: Bool
-    }
+    @ObservationIgnored private let board = SubtitleBoard(mode: Defaults.mode)
 
-    private(set) var entries: [Entry] = []
-    private struct ArchivedEntry {
-        let direction: Direction
-        let transcript: String
-        let translation: String
-        let startedAt: Date
-        let isAgent: Bool
-    }
-    @ObservationIgnored private var archivedEntries: [ArchivedEntry] = []
-    @ObservationIgnored private var liveEntries: [Direction: Entry] = [:]
-    private static let residentEntryLimit = 500
-    private static let renderedEntryLimit = 250
+    var entries: [Entry] { board.entries }
+    var visibleEntries: [VisibleEntry] { board.visibleEntries }
+    var entryCount: Int { board.entryCount }
+    var scrollTick: Int { board.scrollTick }
 
-    /// Read several times per redraw of the board's header, so it counts in
-    /// place rather than building a filtered copy of the board to measure.
-    var entryCount: Int { archivedEntries.count + entries.count { $0.isVisible } }
-    /// The turns the board draws: the most recent window of them, minus any
-    /// that has no text yet, each paired with how it groups against the turn
-    /// drawn above it.
-    ///
-    /// An entry is opened by the first event of an utterance and filled as
-    /// recognition returns, so between those two moments it holds two empty
-    /// strings — and a turn that recognises to nothing holds them until it is
-    /// sealed. `seal` drops the ones that stayed empty, so the blanks that
-    /// reach here are the open ones, one per direction at most. They are not
-    /// visible as text, but the row still drew its rail and claimed its
-    /// spacing, so on a two-sided call the board grew a bare coloured tick
-    /// ahead of each side's next sentence.
-    ///
-    /// The grouping is recomputed here rather than read off the entry's own
-    /// `continuesRun`, because that flag is set against the entry's raw
-    /// neighbour — and once the blanks are dropped, the raw neighbour is not
-    /// the row the reader sees above it. An open blank between two of our
-    /// turns would otherwise split them into two runs and repeat the speaker
-    /// label with nothing in between to justify it.
-    var visibleEntries: [VisibleEntry] {
-        var rows: [VisibleEntry] = []
-        var previous: Speaker?
-        for entry in entries.suffix(Self.renderedEntryLimit) where !entry.isEmpty {
-            rows.append(VisibleEntry(
-                entry: entry,
-                continuesRun: previous == entry.speaker,
-                startsNewSpeaker: previous != nil && previous != entry.speaker
-            ))
-            previous = entry.speaker
-        }
-        return rows
-    }
-
-    /// One row of the board: the turn, and how it sits against the one above.
-    struct VisibleEntry: Identifiable {
-        let entry: Entry
-        let continuesRun: Bool
-        let startsNewSpeaker: Bool
-
-        var id: Entry.ID { entry.id }
-    }
     private(set) var status: Status = .idle
     private(set) var callState: CallState = .idle
     private(set) var isRunning = false
@@ -420,7 +64,10 @@ final class SubtitleModel {
     /// Views read this rather than `mode` when laying out an entry, so a board
     /// of transcripts does not start reserving room for translations the
     /// moment the user flips the picker back.
-    private(set) var runningMode = Defaults.mode
+    private(set) var runningMode: SessionMode {
+        get { board.mode }
+        set { board.mode = newValue }
+    }
 
     /// True while synthesised speech of our own translation is being played.
     /// Surfaced so the UI can show that the far end is currently hearing the
@@ -773,7 +420,7 @@ final class SubtitleModel {
     /// reason — the board outlives the session that filled it.
     private(set) var runningScope = Defaults.scope
 
-    var region: TranslationClient.Config.Region = Defaults.region {
+    var region: QwenTranslationClient.Config.Region = Defaults.region {
         didSet { Defaults.region = region }
     }
 
@@ -786,7 +433,7 @@ final class SubtitleModel {
     /// (training the agent's voice from a sample of us speaking it).
     static var savedMyLanguage: String { Defaults.myLanguage }
 
-    /// The AI that can hold the call for us. See `SubtitleAgent.swift`.
+    /// The AI that can hold the call for us. See `CallAgent`.
     let agent: CallAgent
 
     /// Whether the next session starts with the agent answering the far end.
@@ -877,7 +524,6 @@ final class SubtitleModel {
         translates && scope.captures(.remote) && remoteTranslationVolume > 0
     }
 
-
     /// Whether this session replays the far end's original through our mixer,
     /// which is also what decided that the source app was muted. Route
     /// ownership is pinned at start independently of the current gain.
@@ -885,12 +531,6 @@ final class SubtitleModel {
     @ObservationIgnored private var replaysRemoteOriginal = true
 
     private var session: CallAudioSession?
-    @ObservationIgnored private var serverEntries: [String: Entry] = [:]
-    @ObservationIgnored private var serverAliases: [String: String] = [:]
-    @ObservationIgnored private var serverResponses: [String: Set<String>] = [:]
-    @ObservationIgnored private var serverResponseStatus: [String: String] = [:]
-    @ObservationIgnored private var retiredServerItems = Set<String>()
-    @ObservationIgnored private var retiredServerOrder: [String] = []
     private var clients: [Direction: any LiveTranslationSession] = [:]
     @ObservationIgnored private var eventBatchers: [Direction: TranslationEventBatcher] = [:]
     @ObservationIgnored private var startupTask: Task<Void, Never>?
@@ -936,15 +576,10 @@ final class SubtitleModel {
     private let downlinkPath = AudioPath(direction: .remote)
     private let uplinkPath = AudioPath(direction: .local)
 
-
     // MARK: - lifecycle
 
     func start(preserveTranscript: Bool = false) {
         guard !isRunning else { return }
-        guard #available(macOS 14.2, *) else {
-            status = .failed(StartFailure.unsupportedSystem.message)
-            return
-        }
         // Translating a language into itself would echo the speaker back at
         // themselves; refuse rather than running a session that cannot work.
         // Transcription is exempt — see `hasUsableLanguagePair`.
@@ -1209,7 +844,7 @@ final class SubtitleModel {
             guard isRunning, sessionGeneration == generation, !Task.isCancelled else { return false }
             audioNotice = t("audio.outputUnavailable")
             BridgeLog.audio.error(
-                "translation playback unavailable: \("\(error)", privacy: .public)"
+                "translation playback unavailable: \("\(error)")"
             )
             playbackPath(for: direction).install(nil)
             return false
@@ -1220,9 +855,10 @@ final class SubtitleModel {
         if !preserveRouteWatcher { stopWatchingRoutes() }
         sessionGeneration &+= 1
         guard isRunning else { return }
-        finishServerEntries(.remote, status: "interrupted")
-        finishServerEntries(.local, status: "interrupted")
-        if preserveRouteWatcher { seal(.remote); seal(.local) }
+        for direction in Direction.allCases {
+            board.finishServerEntries(direction, status: "interrupted")
+            if preserveRouteWatcher { board.seal(direction) }
+        }
         isRunning = false
         startupTask?.cancel()
         startupTask = nil
@@ -1261,12 +897,7 @@ final class SubtitleModel {
         endRecording()
         liveSessionID = UUID()
         boardEndedAt = nil
-        serverEntries.removeAll(); serverAliases.removeAll()
-        serverResponses.removeAll(); serverResponseStatus.removeAll()
-        retiredServerItems.removeAll(); retiredServerOrder.removeAll()
-        entries.removeAll()
-        archivedEntries.removeAll()
-        liveEntries.removeAll()
+        board.clear()
         if wasRecording && isRunning { beginRecording() }
     }
 
@@ -1278,20 +909,7 @@ final class SubtitleModel {
     /// it is a density choice, but pasted into notes the transcript has lost
     /// the running session that made "when" obvious.
     var transcriptText: String {
-        SessionExport.plainTurns(boardTurns)
-    }
-
-    /// Every turn the board holds, archived ones included, minus the blanks.
-    private var boardTurns: [SessionRecord.Turn] {
-        archivedEntries.map {
-            SessionRecord.Turn(direction: $0.direction, startedAt: $0.startedAt,
-                               transcript: $0.transcript, translation: $0.translation,
-                               isAgent: $0.isAgent)
-        } + entries.filter { !$0.isEmpty }.map {
-            SessionRecord.Turn(direction: $0.direction, startedAt: $0.startedAt,
-                               transcript: $0.transcript, translation: $0.translation,
-                               isAgent: $0.isAgent)
-        }
+        SessionExport.plainTurns(board.turns)
     }
 
     // MARK: - history
@@ -1343,7 +961,7 @@ final class SubtitleModel {
     }
 
     private func record(setup: BoardSetup) -> SessionRecord? {
-        let turns = boardTurns
+        let turns = board.turns
         guard let first = turns.first, let last = turns.last else { return nil }
         let endedAt = isRunning ? Date.now : (boardEndedAt ?? last.startedAt)
         return SessionRecord(
@@ -1463,7 +1081,7 @@ final class SubtitleModel {
         targetLanguage: String?,
         sourceLanguage: String?,
         wantsAudio: Bool,
-        voice: TranslationClient.Config.Voice = .preset
+        voice: TranslationVoice = .preset
     ) -> any LiveTranslationSession {
         let resolvedSource = sourceLanguage ?? (direction == .remote ? theirLanguage : myLanguage)
         let client = TranslationProvider.makeSession(
@@ -1502,15 +1120,10 @@ final class SubtitleModel {
         direction == .remote ? remotePlaybackPath : localPlaybackPath
     }
 
-    private func handle(_ event: TranslationClient.Event, from direction: Direction) {
+    private func handle(_ event: TranslationEvent, from direction: Direction) {
         observeForAgent(event, from: direction)
+        board.apply(event, from: direction)
         switch event {
-        case .identified(let identity, let payload):
-            handleServerEvent(payload, identity: identity, direction: direction)
-        case .streamStarted:
-            finishServerEntries(direction, status: "interrupted")
-        case .itemLinked, .responseFinished, .responseOpened:
-            break
         case .sessionReady:
             // The socket is up; what it is now waiting for depends on whether
             // this session needs a call. Capturing our own side alone does
@@ -1519,42 +1132,13 @@ final class SubtitleModel {
             if case .connecting = status {
                 status = runningScope.needsCall ? .waitingForCall : .running
             }
-        case .transcript(let text):
-            liveEntry(direction).transcript = text
-            noteLiveTextChanged()
-        case .transcriptDelta(let text):
-            liveEntry(direction).transcript += text
-            noteLiveTextChanged()
-        case .transcriptComplete(let text):
-            if !text.isEmpty { liveEntry(direction).transcript = text }
-            noteLiveTextChanged()
-            // Transcribing, this is the last event an utterance gets: no
-            // translation follows, so nothing else would ever close the entry
-            // and every later delta would append onto the same card. While
-            // translating the seal is left to `translationComplete`, which
-            // arrives after this one — sealing here would strand the
-            // translation in a fresh entry of its own.
-            if runningMode == .transcribe { seal(direction) }
-        case .translation(let text):
-            liveEntry(direction).translation = text
-            noteLiveTextChanged()
-        case .translationDelta(let text):
-            liveEntry(direction).translation += text
-            noteLiveTextChanged()
-        case .translationComplete(let text):
-            if !text.isEmpty { liveEntry(direction).translation = text }
-            noteLiveTextChanged()
-            seal(direction)
         case .audio(let pcm):
             // Normally intercepted by `TranslationEventBatcher` before the
             // main actor. Keep this fallback symmetric for direct test feeds.
             playbackPath(for: direction).enqueue(pcm)
         case .failed(let message):
             status = .failed(message)
-        case .finished:
-            finishServerEntries(direction, status: "interrupted")
-            seal(direction)
-        case .speechStarted, .speechStopped, .audioComplete:
+        default:
             break
         }
     }
@@ -1607,7 +1191,7 @@ final class SubtitleModel {
     /// own treatment, and it is the one on screen the most.
     func seedSampleBoard(mode: SessionMode = .translate) {
         runningMode = mode
-        entries = [
+        board.seed([
             Entry(direction: .remote,
                   transcript: "Hi, thanks for taking the time today.",
                   translation: mode == .translate ? "嗨，感谢你今天抽出时间。" : "",
@@ -1627,17 +1211,7 @@ final class SubtitleModel {
                   translation: mode == .translate
                       ? "那一项覆盖的是整个季度，而不只是试点阶段。" : "",
                   isComplete: false),
-        ]
-        archivedEntries.removeAll()
-        liveEntries.removeAll()
-        if let open = entries.last(where: { !$0.isComplete }) {
-            liveEntries[open.direction] = open
-        }
-        // The board is built here in one go rather than grown through
-        // `liveEntry`, so the run flags it would have written have to be
-        // filled in after the fact — otherwise the preview shows a header on
-        // every card and none of the grouping the layout is being checked for.
-        for index in entries.indices { repairRunFlags(at: index) }
+        ])
         // The history pane has the same problem the board has — nothing to
         // look at without a real call — so the sample goes there too.
         if let record = boardRecord { history.save(record) }
@@ -1650,7 +1224,7 @@ final class SubtitleModel {
     /// `mode` stands in for the one a real session would have pinned at
     /// `start()`, since these tests never open one.
     func ingestForTesting(
-        _ event: TranslationClient.Event,
+        _ event: TranslationEvent,
         from direction: Direction = .remote,
         mode: SessionMode = .translate,
         scope: CaptureScope = .both
@@ -1685,234 +1259,6 @@ final class SubtitleModel {
         apply(callState: state)
     }
 
-    /// Entry currently being written to, appending a fresh one
-    /// when the previous utterance from *this direction* has been sealed.
-    ///
-    /// The two directions interleave on one timeline, so the open entry for one
-    /// side is not necessarily the last one on the board — the far end can start
-    /// a sentence while ours is still streaming. Keeping a direct reference
-    /// makes lookup O(1) and lets SwiftUI invalidate only this card.
-    private func liveEntry(_ direction: Direction) -> Entry {
-        if let entry = liveEntries[direction], !entry.isComplete { return entry }
-        let entry = Entry(direction: direction)
-        // The run flags are fixed the moment the card joins the board: what
-        // sits above it never changes afterwards, because entries are only
-        // ever appended here and removed by `seal` — which repairs them.
-        if let previous = entries.last {
-            entry.continuesRun = previous.speaker == entry.speaker
-            entry.startsNewSpeaker = previous.speaker != entry.speaker
-        }
-        entries.append(entry)
-        liveEntries[direction] = entry
-        trimResidentEntries()
-        return entry
-    }
-
-    /// Bumped whenever the live card's text grows, so the view can follow the
-    /// bottom of the board without watching the text itself.
-    ///
-    /// Coalesced to one bump per run loop turn: the service sends deltas
-    /// several times a second per direction, and each one that reached the
-    /// view as a distinct change forced a scroll and a layout pass over the
-    /// whole list. Batching them costs nothing visible — the scroll position
-    /// can only change once per frame anyway — and takes the list's redraw
-    /// cost off the critical path of an arriving word.
-    private(set) var scrollTick = 0
-    @ObservationIgnored private var isScrollTickScheduled = false
-
-    private func noteLiveTextChanged() {
-        noteBoardChanged()
-        guard !isScrollTickScheduled else { return }
-        isScrollTickScheduled = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isScrollTickScheduled = false
-            self.scrollTick &+= 1
-        }
-    }
-
-    /// Marks that direction's current utterance done so the next event from it
-    /// starts a new one.
-    private func seal(_ direction: Direction) {
-        guard let entry = liveEntries.removeValue(forKey: direction),
-              let index = entries.firstIndex(where: { $0 === entry }) else { return }
-        if entry.isEmpty {
-            entries.remove(at: index)
-            // The card that followed the removed one now has a different
-            // neighbour above it, so its run flags describe a board that no
-            // longer exists. Only that one card can be affected: everything
-            // further down still has the same predecessor it always had.
-            repairRunFlags(at: index)
-            return
-        }
-        entry.isComplete = true
-        trimResidentEntries()
-    }
-
-    /// Keeps observation and layout metadata bounded on multi-hour calls.
-    /// Only completed prefix entries are archived, so a still-streaming turn
-    /// is never detached from the card the user is watching.
-    private func trimResidentEntries() {
-        guard entries.count > Self.residentEntryLimit else { return }
-        let batchSize = min(100, entries.count - Self.residentEntryLimit + 99)
-        let completedPrefix = entries.prefix(batchSize).prefix { $0.isComplete }
-        guard !completedPrefix.isEmpty else { return }
-        archivedEntries.append(contentsOf: completedPrefix.map {
-            ArchivedEntry(
-                direction: $0.direction,
-                transcript: $0.transcript,
-                translation: $0.translation,
-                startedAt: $0.startedAt,
-                isAgent: $0.isAgent
-            )
-        })
-        entries.removeFirst(completedPrefix.count)
-        pruneServerEntries()
-        repairRunFlags(at: 0)
-    }
-
-    /// Recomputes one entry's run flags against whatever now precedes it.
-    private func repairRunFlags(at index: Int) {
-        guard entries.indices.contains(index) else { return }
-        let entry = entries[index]
-        let previous = index > 0 ? entries[index - 1].speaker : nil
-        let continues = previous == entry.speaker
-        let startsNew = previous != nil && previous != entry.speaker
-        // Guarded: a linked item repairs the whole board, and an unguarded
-        // write is an observation event per turn even when nothing moved.
-        if entry.continuesRun != continues { entry.continuesRun = continues }
-        if entry.startsNewSpeaker != startsNew { entry.startsNewSpeaker = startsNew }
-    }
-}
-
-
-extension SubtitleModel {
-    /// The source item owns the card. Output items are aliases established only
-    /// by a type-verified previous_item_id link, never by arrival order.
-    private func handleServerEvent(_ event: TranslationClient.Event,
-        identity: TranslationClient.EventIdentity, direction: Direction) {
-        let prefix = direction.rawValue + "/" + identity.streamID
-        func itemKey(_ id: String) -> String { prefix + "/item/" + id }
-        let responseKey = identity.responseID.map { prefix + "/response/" + $0 }
-
-        if case .itemLinked(let output, let source) = event {
-            let outputKey = itemKey(output), sourceKey = itemKey(source)
-            guard !retiredServerItems.contains(sourceKey), !retiredServerItems.contains(outputKey) else { return }
-            let old = serverEntries[outputKey]
-            let target = serverEntry(sourceKey, direction: direction)
-            if let old, old !== target {
-                if !old.translation.isEmpty { target.translation = old.translation }
-                target.translationComplete = target.translationComplete || old.translationComplete
-                if let status = old.responseStatus { target.responseStatus = status }
-                serverEntries.removeValue(forKey: outputKey)
-                entries.removeAll { $0 === old }
-                for index in entries.indices { repairRunFlags(at: index) }
-            }
-            serverAliases[outputKey] = sourceKey
-            updateServerCompletion(target)
-            noteLiveTextChanged()
-            return
-        }
-
-        if case .responseFinished(let status) = event, identity.itemID == nil {
-            guard let responseKey else { return }
-            serverResponseStatus[responseKey] = status
-            for key in serverResponses[responseKey] ?? [] {
-                guard let entry = serverEntries[serverAliases[key] ?? key] else { continue }
-                entry.responseStatus = status
-                updateServerCompletion(entry)
-            }
-            // Bound orphan responses from incomplete/malformed streams.
-            if serverResponseStatus.count > 2048 {
-                serverResponseStatus = serverResponseStatus.filter { serverResponses[$0.key] != nil }
-            }
-            trimResidentEntries()
-            return
-        }
-
-        guard let itemID = identity.itemID else { return }
-        let rawKey = itemKey(itemID)
-        let key = serverAliases[rawKey] ?? rawKey
-        guard !retiredServerItems.contains(key), !retiredServerItems.contains(rawKey) else { return }
-        // Audio is routed before main-actor batching; it must not create cards.
-        if case .audio = event { return }
-        if case .audioComplete = event { return }
-        let entry = serverEntry(key, direction: direction)
-        if let responseKey {
-            serverResponses[responseKey, default: []].insert(rawKey)
-            if let status = serverResponseStatus[responseKey] { entry.responseStatus = status }
-        }
-        switch event {
-        case .speechStarted: entry.speechStartMS = identity.audioMS
-        case .speechStopped: entry.speechEndMS = identity.audioMS
-        case .transcript(let text):
-            if !entry.sourceComplete { entry.transcript = text }
-        case .transcriptDelta(let text):
-            if !entry.sourceComplete { entry.transcript += text }
-        case .transcriptComplete(let text):
-            if !text.isEmpty { entry.transcript = text }
-            entry.sourceComplete = true
-        case .translation(let text):
-            if !entry.translationComplete { entry.translation = text }
-        case .translationDelta(let text):
-            if !entry.translationComplete { entry.translation += text }
-        case .translationComplete(let text):
-            if !text.isEmpty { entry.translation = text }
-            entry.translationComplete = true
-        case .responseFinished(let status): entry.responseStatus = status
-        case .failed(let message):
-            entry.sourceComplete = true
-            entry.responseStatus = "failed"
-            audioNotice = message
-        default: break
-        }
-        updateServerCompletion(entry)
-        noteLiveTextChanged()
-        trimResidentEntries()
-    }
-
-    private func serverEntry(_ key: String, direction: Direction) -> Entry {
-        if let entry = serverEntries[key] { return entry }
-        let entry = Entry(direction: direction)
-        entries.append(entry)
-        repairRunFlags(at: entries.count - 1)
-        serverEntries[key] = entry
-        return entry
-    }
-
-    private func updateServerCompletion(_ entry: Entry) {
-        entry.isComplete = entry.sourceComplete && (runningMode == .transcribe
-            || entry.translationComplete || entry.responseStatus != nil)
-    }
-
-    private func finishServerEntries(_ direction: Direction, status: String) {
-        for entry in serverEntries.values where entry.direction == direction && !entry.isComplete {
-            entry.isComplete = true
-            // Missing ASR completion/link is not evidence of a cancelled
-            // translation. Only flag actual unfinished translation content.
-            if entry.responseStatus == nil, !entry.translationComplete, !entry.translation.isEmpty {
-                entry.responseStatus = status
-            }
-        }
-    }
-
-    private func pruneServerEntries() {
-        let retained = Set(entries.map(\.id))
-        let expired = serverEntries.filter { !retained.contains($0.value.id) }.map(\.key)
-        for key in expired {
-            serverEntries.removeValue(forKey: key)
-            if retiredServerItems.insert(key).inserted { retiredServerOrder.append(key) }
-        }
-        for (alias, key) in serverAliases where retiredServerItems.contains(key) {
-            serverAliases.removeValue(forKey: alias)
-            if retiredServerItems.insert(alias).inserted { retiredServerOrder.append(alias) }
-        }
-        while retiredServerOrder.count > 4096 { retiredServerItems.remove(retiredServerOrder.removeFirst()) }
-        serverResponses = serverResponses.mapValues { keys in
-            keys.filter { !retiredServerItems.contains($0) }
-        }.filter { !$0.value.isEmpty }
-        serverResponseStatus = serverResponseStatus.filter { serverResponses[$0.key] != nil }
-    }
 }
 
 // MARK: - call agent
@@ -1920,7 +1266,7 @@ extension SubtitleModel {
 extension SubtitleModel {
     /// Human speech uses the interpretation voice. Chat + TTS shares its
     /// configured agent voice; realtime speech has a separate voice.
-    private func localVoice(_ credentials: CredentialStore.ForProvider) -> TranslationClient.Config.Voice {
+    private func localVoice(_ credentials: CredentialStore.ForProvider) -> TranslationVoice {
         if agentEnabled, agentBackend == .doubaoRealtime {
             if clonesVoice, let trained = trainedVoiceID(credentials) { return .cloned(id: trained) }
             return clonesVoice ? .cloneOnce : .preset
@@ -1995,11 +1341,11 @@ extension SubtitleModel {
         agent.onInterrupt = { playback.interrupt() }
         agent.onTurn = { [weak self] turn in
             guard let self else { return }
-            self.appendAgentTurn(turn)
+            self.board.appendAgentTurn(turn)
             if turn.hangsUp { self.audioNotice = t("agent.finished") }
         }
-        agent.onTurnWithdrawn = { [weak self] turn in self?.withdrawAgentTurn(turn) }
-        agent.onTurnUpdated = { [weak self] previous, next in self?.updateAgentTurn(previous, to: next) }
+        agent.onTurnWithdrawn = { [weak self] turn in self?.board.withdrawAgentTurn(turn) }
+        agent.onTurnUpdated = { [weak self] previous, next in self?.board.updateAgentTurn(previous, to: next) }
         agent.begin(.init(
             materials: agentMaterials, goal: agentGoal,
             theirLanguage: theirLanguage, myLanguage: myLanguage,
@@ -2012,7 +1358,7 @@ extension SubtitleModel {
     /// Feeds the agent what the call is hearing. The far end's finished
     /// sentences are what it answers; anything recognised from our own
     /// microphone means we have taken the floor.
-    fileprivate func observeForAgent(_ event: TranslationClient.Event, from direction: Direction) {
+    fileprivate func observeForAgent(_ event: TranslationEvent, from direction: Direction) {
         guard agent.phase != .off else { return }
         switch (direction, event.payload) {
         case (.remote, .speechStarted):
@@ -2035,40 +1381,6 @@ extension SubtitleModel {
         }
     }
 
-    /// The agent's turn on the board, on our side: what the far end heard
-    /// as the translation, and its gloss in our language under it.
-    private func appendAgentTurn(_ turn: CallAgent.Turn) {
-        let entry = Entry(direction: .local, transcript: turn.gloss,
-                          translation: turn.say, isComplete: true)
-        entry.isAgent = true
-        entry.sourceComplete = true
-        entry.translationComplete = true
-        entries.append(entry)
-        repairRunFlags(at: entries.count - 1)
-        noteLiveTextChanged()
-        trimResidentEntries()
-    }
-
-    private func updateAgentTurn(_ previous: CallAgent.Turn, to next: CallAgent.Turn) {
-        guard let entry = entries.last(where: {
-            $0.isAgent && $0.translation == previous.say && $0.transcript == previous.gloss
-        }) else { return }
-        entry.translation = next.say
-        entry.transcript = next.gloss
-        noteLiveTextChanged()
-    }
-
-    /// A turn the far end never heard — synthesis failed or was cut off
-    /// before its first sound — comes off the board again.
-    private func withdrawAgentTurn(_ turn: CallAgent.Turn) {
-        guard let index = entries.lastIndex(where: {
-            $0.isAgent && $0.translation == turn.say && $0.transcript == turn.gloss
-        }) else { return }
-        entries.remove(at: index)
-        repairRunFlags(at: index)
-        noteLiveTextChanged()
-    }
-
     #if DEBUG
     /// Exercises production agent setup and playback routing with an offline
     /// player and explicit fixtures, without accessing the user's keychain.
@@ -2081,7 +1393,7 @@ extension SubtitleModel {
                                     resuming: resuming, loadCredentials: { (chat, speech) })
     }
 
-    func observeForAgentForTesting(_ event: TranslationClient.Event, from direction: Direction) {
+    func observeForAgentForTesting(_ event: TranslationEvent, from direction: Direction) {
         observeForAgent(event, from: direction)
     }
 

@@ -17,12 +17,12 @@ extension TranslationProvider {
     #if DEBUG
     nonisolated static func makeSession(
         credentials: CredentialStore.ForProvider,
-        region: TranslationClient.Config.Region,
+        region: QwenTranslationClient.Config.Region,
         sourceLanguage: String,
         targetLanguage: String?,
         wantsAudio: Bool,
         phrases: [String: String] = [:],
-        voice: TranslationClient.Config.Voice = .preset,
+        voice: TranslationVoice = .preset,
         diagnosticLabel: String = "unspecified",
         geminiCustomURL: URL? = nil
     ) -> any LiveTranslationSession {
@@ -41,12 +41,12 @@ extension TranslationProvider {
     #else
     nonisolated static func makeSession(
         credentials: CredentialStore.ForProvider,
-        region: TranslationClient.Config.Region,
+        region: QwenTranslationClient.Config.Region,
         sourceLanguage: String,
         targetLanguage: String?,
         wantsAudio: Bool,
         phrases: [String: String] = [:],
-        voice: TranslationClient.Config.Voice = .preset,
+        voice: TranslationVoice = .preset,
         diagnosticLabel: String = "unspecified"
     ) -> any LiveTranslationSession {
         buildSession(
@@ -64,12 +64,12 @@ extension TranslationProvider {
 
     private nonisolated static func buildSession(
         credentials: CredentialStore.ForProvider,
-        region: TranslationClient.Config.Region,
+        region: QwenTranslationClient.Config.Region,
         sourceLanguage: String,
         targetLanguage: String?,
         wantsAudio: Bool,
         phrases: [String: String],
-        voice: TranslationClient.Config.Voice,
+        voice: TranslationVoice,
         diagnosticLabel: String,
         geminiCustomURL: URL? = nil
     ) -> any LiveTranslationSession {
@@ -107,8 +107,8 @@ extension TranslationProvider {
                 diagnosticLabel: diagnosticLabel
             )
         case .qwen(let qwen):
-            return TranslationClient(
-                config: TranslationClient.Config(
+            return QwenTranslationClient(
+                config: QwenTranslationClient.Config(
                     apiKey: qwen.apiKey,
                     workspaceID: qwen.workspaceID,
                     region: region,

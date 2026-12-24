@@ -1,5 +1,3 @@
-import os
-import AppKit
 import Foundation
 
 /// Streams 16 kHz PCM to Doubao simultaneous interpretation 2.0 (豆包同声传译
@@ -10,13 +8,13 @@ import Foundation
 /// Protocol: protobuf frames over one WebSocket; see `DoubaoProtocol`.
 /// https://www.volcengine.com/docs/6561/1756902
 ///
-/// Like `TranslationClient`, one client handles one direction, and it reports
-/// through the same `TranslationClient.Event`s so the board, the audio router
+/// Like `QwenTranslationClient`, one client handles one direction, and it reports
+/// through the same `TranslationEvent`s so the board, the audio router
 /// and the recorder are shared.
 ///
 /// The service has no item IDs and cuts at clauses; `DoubaoSegmenter` groups
 /// them into one card per sentence, keyed `seg-n` within the socket's session.
-nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSession, @unchecked Sendable {
+nonisolated final class DoubaoTranslationClient: LiveTranslationSession, TranslationSocketDelegate, @unchecked Sendable {
     struct Config: Sendable {
         /// Console App ID. Empty selects the newer single API key login, in
         /// which `accessToken` is that key.
@@ -32,7 +30,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         /// Requests speech-to-speech, the translation spoken aloud.
         var wantsAudio: Bool
         var phrases: [String: String] = [:]
-        var voice: TranslationClient.Config.Voice = .preset
+        var voice: TranslationVoice = .preset
         /// A stock speaker for `.preset`. Empty uses `defaultSpeakerID`:
         /// leaving the speaker out would make the service clone the voice,
         /// which is exactly what turning cloning off asks it not to do.
@@ -88,59 +86,17 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
     /// the app offers. Korean and Russian are not among them.
     static let supportedLanguages: Set<String> = ["zh", "en", "ja", "fr", "de", "es", "pt", "id"]
 
-    /// Read once, as in `TranslationClient`.
+    /// Read once, as in `QwenTranslationClient`.
     private static let tracesFrames =
         ProcessInfo.processInfo.environment["CALLAUDIO_DEBUG"] != nil
 
-    // Timings mirror `TranslationClient`'s; see there for how they were chosen.
-    private static let pingInterval: TimeInterval = 5
-    private static let pongTimeout: TimeInterval = 9
-    private static let sweepInterval: TimeInterval = 5
-    private static let maximumReconnectDelay: TimeInterval = 8
-    private static let dormantAfter: TimeInterval = 10
-    /// Two seconds at 16 kHz mono Int16.
-    private static let replayBudgetBytes = 64_000
-
     private let config: Config
     private let diagnosticLabel: String
-    private let urlSession: URLSession
-    /// Every piece of mutable state below is touched only on this queue.
-    private let queue = DispatchQueue(label: "com.ikuyu.verelay.doubao")
-    private let stateLock = NSLock()
-    private var failedFlag = false
+    private let socket: TranslationSocket
 
-    var onEvent: (@Sendable (TranslationClient.Event) -> Void)?
+    var onEvent: (@Sendable (TranslationEvent) -> Void)?
 
-    private var task: URLSessionWebSocketTask?
-    private var generation = 0
-    private var sessionID = ""
-    private var isStarted = false
-    private var isRetired = false
-    private var isClosing = false
-    private var isDormant = false
-    private var isReconnecting = false
-    /// Never had a working session: a failure now is almost always the
-    /// credentials or the account, which reconnecting cannot fix.
-    private var everStarted = false
-    private var reconnectAttempts = 0
-    private var lastAudioAt = Date()
-    private var lastPingAt = Date.distantPast
-    private var pingOutstandingSince: Date?
-    private var sweepTimer: DispatchSourceTimer?
-    private var wakeObserver: NSObjectProtocol?
-
-    /// Audio held until the session is started — before the first one, or
-    /// across a reopen — trimmed to `replayBudgetBytes`, oldest first.
-    private var heldAudio: [Data] = []
-    private var heldBytes = 0
-
-    /// One send in flight; audio queued behind a slow link is bounded.
-    private var outbound: [(data: Data, audioBytes: Int, generation: Int)] = []
-    private var sendInFlight = false
-
-    private var readyWaiters: [CheckedContinuation<Bool, Never>] = []
-    private var finishWaiter: CheckedContinuation<Void, Never>?
-
+    /// Like everything mutable here, touched only on the socket's queue.
     private var segmenter: DoubaoSegmenter
     private var pauseTimer: DispatchWorkItem?
     /// How long a card left mid-sentence waits for its next clause. Only a
@@ -152,45 +108,26 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         self.config = config
         self.diagnosticLabel = diagnosticLabel
         segmenter = DoubaoSegmenter(translates: config.targetLanguage != nil)
-        let callbackQueue = OperationQueue()
-        callbackQueue.name = "com.ikuyu.verelay.doubao.websocket"
-        callbackQueue.maxConcurrentOperationCount = 1
-        let configuration = URLSessionConfiguration.default
-        configuration.networkServiceType = .responsiveData
-        configuration.waitsForConnectivity = false
-        urlSession = URLSession(
-            configuration: configuration, delegate: nil, delegateQueue: callbackQueue
-        )
-        super.init()
+        socket = TranslationSocket(options: .init(
+            service: "Doubao",
+            replayBudgetBytes: 64_000, // two seconds at 16 kHz mono Int16
+            refusalAdvice: "Check the API key and that the service is enabled."
+        ), label: diagnosticLabel)
+        socket.delegate = self
     }
 
-    var isFailed: Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        return failedFlag
-    }
+    // MARK: - session
 
-    private func setFailed(_ value: Bool) {
-        stateLock.lock(); failedFlag = value; stateLock.unlock()
-    }
+    var isFailed: Bool { socket.isFailed }
+    func connect() { socket.connect() }
+    func close() { socket.close() }
+    func waitUntilReady(timeout: TimeInterval) async -> Bool { await socket.waitUntilReady(timeout: timeout) }
+    func finish() async { await socket.finish { .data(DoubaoProtocol.finishSession(sessionID: $0)) } }
+    func sendAudio(_ pcm: Data) { socket.queue.async { [self] in socket.send(audio: pcm) } }
 
-    // MARK: - lifecycle
+    // MARK: - socket
 
-    func connect() {
-        queue.async { [self] in
-            guard task == nil, !isRetired else { return }
-            lastAudioAt = Date()
-            open()
-            startSweepTimer()
-            let wake = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
-            ) { [weak self] _ in
-                self?.queue.async { self?.drop(reason: "system woke from sleep") }
-            }
-            wakeObserver = wake
-        }
-    }
-
-    private func open() {
+    func socketRequest() -> URLRequest? {
         var request = URLRequest(url: Self.url)
         request.timeoutInterval = 30
         if config.appID.isEmpty {
@@ -204,288 +141,43 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         }
         request.setValue(config.resourceID, forHTTPHeaderField: "X-Api-Resource-Id")
         request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Connect-Id")
+        return request
+    }
 
-        let task = urlSession.webSocketTask(with: request)
-        self.task = task
-        generation &+= 1
-        sessionID = UUID().uuidString
-        isStarted = false
-        isDormant = false
-        pingOutstandingSince = nil
-        lastPingAt = Date()
+    func socketOpeningFrame(sessionID: String) -> URLSessionWebSocketTask.Message {
         segmenter.reset(streamID: sessionID)
-        setFailed(false)
-
-        BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] connecting to doubao ast v2 (\(self.config.mode.rawValue, privacy: .public) \(self.config.sourceLanguage, privacy: .public)→\(self.config.effectiveTargetLanguage, privacy: .public))"
-        )
-        task.resume()
-        receive(generation: generation)
-        // Ahead of everything else on the new socket.
-        outbound.removeAll { $0.generation != generation }
-        outbound.insert(
-            (DoubaoProtocol.startSession(config.startSession(id: sessionID)), 0, generation),
-            at: 0
-        )
-        pump()
+        return .data(DoubaoProtocol.startSession(config.startSession(id: sessionID)))
     }
 
-    func waitUntilReady(timeout: TimeInterval) async -> Bool {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            queue.async { [self] in
-                if isRetired || (isFailed && !isReconnecting) {
-                    continuation.resume(returning: false); return
-                }
-                if isStarted { continuation.resume(returning: true); return }
-                readyWaiters.append(continuation)
-                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.resolveReady(false)
-                }
-            }
+    func socketFrame(audio: Data, sessionID: String) -> URLSessionWebSocketTask.Message {
+        .data(DoubaoProtocol.audioChunk(sessionID: sessionID, pcm: audio))
+    }
+
+    func socketReceived(_ message: URLSessionWebSocketTask.Message) {
+        switch message {
+        case .data(let data): handle(frame: data)
+        case .string(let text): handle(text: text)
+        @unknown default: break
         }
     }
 
-    private func resolveReady(_ ready: Bool) {
-        let waiters = readyWaiters
-        readyWaiters.removeAll()
-        for waiter in waiters { waiter.resume(returning: ready) }
-    }
-
-    func finish() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                guard isStarted, task != nil else { continuation.resume(); return }
-                isClosing = true
-                finishWaiter = continuation
-                enqueue(DoubaoProtocol.finishSession(sessionID: sessionID), audioBytes: 0)
-                queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.resolveFinish() }
-            }
-        }
-        close()
-    }
-
-    private func resolveFinish() {
-        finishWaiter?.resume()
-        finishWaiter = nil
-    }
-
-    func close() {
-        queue.async { [self] in
-            isRetired = true
-            isClosing = true
-            isStarted = false
-            setFailed(true)
-            sweepTimer?.cancel()
-            sweepTimer = nil
-            pauseTimer?.cancel()
-            if let wakeObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            }
-            wakeObserver = nil
-            task?.cancel(with: .goingAway, reason: nil)
-            task = nil
-            outbound.removeAll()
-            heldAudio.removeAll()
-            heldBytes = 0
-            resolveReady(false)
-            resolveFinish()
-            urlSession.invalidateAndCancel()
-        }
-    }
-
-    /// Ends the current socket and, unless retired, opens another.
-    /// A session that never started is retried a few times, so a network
-    /// blip while connecting does not end the call; anything the service
-    /// refuses outright goes through `fail` instead and never reaches here.
-    private func drop(reason: String) {
-        guard !isRetired, !isClosing, task != nil else { return }
-        BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] doubao socket dropped: \(reason, privacy: .public)"
-        )
-        // The next socket starts a new stream, so a held clause ends here.
+    /// The next socket starts a new stream, so a held clause ends here.
+    func socketWillDrop() {
         pauseTimer?.cancel()
         emit(segmenter.closeSource())
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
-        isStarted = false
-        setFailed(true)
-        guard everStarted || reconnectAttempts < Self.earlyRetryLimit else {
-            fail("Doubao rejected the session before it started: \(reason)")
-            return
-        }
-        scheduleReconnect(reason: reason)
     }
 
-    private func scheduleReconnect(reason: String, immediately: Bool = false) {
-        guard !isRetired, !isReconnecting else { return }
-        if !immediately, Date().timeIntervalSince(lastAudioAt) >= Self.dormantAfter {
-            isDormant = true
-            reconnectAttempts = 0
-            BridgeLog.socket.notice(
-                "[\(self.diagnosticLabel, privacy: .public)] no audio for \(Int(Self.dormantAfter))s; leaving the doubao socket closed until speech resumes"
-            )
-            return
-        }
-        isReconnecting = true
-        reconnectAttempts += 1
-        let delay = immediately ? 0 : min(
-            Self.maximumReconnectDelay, pow(2, Double(reconnectAttempts - 1)) * 0.25
-        )
-        BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] reconnecting in \(String(format: "%.2f", delay), privacy: .public)s (attempt \(self.reconnectAttempts, privacy: .public)): \(reason, privacy: .public)"
-        )
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.isReconnecting = false
-            guard !self.isRetired, self.task == nil else { return }
-            self.open()
-        }
-    }
-
-    /// Retires the session with a message the user sees.
-    private func fail(_ message: String) {
-        BridgeLog.socket.error(
-            "[\(self.diagnosticLabel, privacy: .public)] doubao failed: \(message, privacy: .public)"
-        )
+    func socketFailed(_ message: String) {
+        pauseTimer?.cancel()
         emit(.failed(message))
-        close()
-    }
-
-    private func startSweepTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + Self.sweepInterval,
-                       repeating: Self.sweepInterval, leeway: .milliseconds(500))
-        timer.setEventHandler { [weak self] in self?.sweep() }
-        sweepTimer = timer
-        timer.resume()
-    }
-
-    /// Pings the live socket and reopens one that stopped answering.
-    private func sweep() {
-        guard !isRetired, !isClosing, let task else { return }
-        let now = Date()
-        if let since = pingOutstandingSince {
-            if now.timeIntervalSince(since) >= Self.pongTimeout {
-                drop(reason: "no pong for \(Int(Self.pongTimeout))s")
-            }
-            return
-        }
-        guard now.timeIntervalSince(lastPingAt) >= Self.pingInterval else { return }
-        lastPingAt = now
-        pingOutstandingSince = now
-        let pinged = generation
-        task.sendPing { [weak self] error in
-            guard let self else { return }
-            self.queue.async {
-                guard pinged == self.generation else { return }
-                if let error {
-                    self.drop(reason: "ping failed: \(error.localizedDescription)")
-                } else {
-                    self.pingOutstandingSince = nil
-                }
-            }
-        }
-    }
-
-    // MARK: - sending
-
-    func sendAudio(_ pcm: Data) {
-        guard !pcm.isEmpty else { return }
-        queue.async { [self] in
-            guard !isRetired else { return }
-            lastAudioAt = Date()
-            guard isStarted, task != nil else {
-                hold(pcm)
-                if isDormant {
-                    isDormant = false
-                    scheduleReconnect(reason: "audio resumed", immediately: true)
-                }
-                return
-            }
-            enqueue(DoubaoProtocol.audioChunk(sessionID: sessionID, pcm: pcm),
-                    audioBytes: pcm.count)
-        }
-    }
-
-    private func hold(_ pcm: Data) {
-        heldAudio.append(pcm)
-        heldBytes += pcm.count
-        while heldBytes > Self.replayBudgetBytes, !heldAudio.isEmpty {
-            heldBytes -= heldAudio.removeFirst().count
-        }
-    }
-
-    private func enqueue(_ data: Data, audioBytes: Int) {
-        if audioBytes > 0 {
-            // Oldest audio goes first on a backlog: it is the part nobody is
-            // waiting for any more.
-            var queued = outbound.reduce(0) { $0 + $1.audioBytes }
-            while queued + audioBytes > Self.replayBudgetBytes,
-                  let stale = outbound.firstIndex(where: { $0.audioBytes > 0 }) {
-                queued -= outbound[stale].audioBytes
-                outbound.remove(at: stale)
-            }
-        }
-        outbound.append((data, audioBytes, generation))
-        pump()
-    }
-
-    private func pump() {
-        guard !sendInFlight else { return }
-        outbound.removeAll { $0.generation != generation }
-        guard !outbound.isEmpty, let task else { return }
-        // Taken off the queue as it goes out, so a reopen that rebuilds the
-        // queue underneath an in-flight send cannot lose its start frame.
-        let next = outbound.removeFirst()
-        sendInFlight = true
-        let sent = next.generation
-        task.send(.data(next.data)) { [weak self] error in
-            guard let self else { return }
-            self.queue.async {
-                self.sendInFlight = false
-                if let error, sent == self.generation, !self.isClosing {
-                    self.drop(reason: "send failed: \(error.localizedDescription)")
-                    return
-                }
-                self.pump()
-            }
-        }
     }
 
     // MARK: - receiving
 
-    private func receive(generation: Int) {
-        guard generation == self.generation, let task else { return }
-        task.receive { [weak self] result in
-            guard let self else { return }
-            self.queue.async {
-                guard generation == self.generation else { return }
-                switch result {
-                case .failure(let error):
-                    if self.isClosing { self.setFailed(true); self.resolveFinish(); return }
-                    // A refused handshake: retrying the same key cannot help.
-                    if !self.isStarted, let status = (task.response as? HTTPURLResponse)?.statusCode,
-                       (400..<500).contains(status), status != 408, status != 429 {
-                        self.fail("Doubao refused the connection (HTTP \(status)). Check the API key and that the service is enabled.")
-                        return
-                    }
-                    self.drop(reason: "receive failed: \(error.localizedDescription)")
-                case .success(let message):
-                    switch message {
-                    case .data(let data): self.handle(frame: data)
-                    case .string(let text): self.handle(text: text)
-                    @unknown default: break
-                    }
-                    self.receive(generation: generation)
-                }
-            }
-        }
-    }
-
     /// A text frame is the gateway's own error, sent as JSON before it closes.
     private func handle(text: String) {
         BridgeLog.socket.error(
-            "[\(self.diagnosticLabel, privacy: .public)] doubao text frame: \(String(text.prefix(600)), privacy: .public)"
+            "[\(self.diagnosticLabel)] doubao text frame: \(String(text.prefix(600)))"
         )
         handleServiceError(text)
     }
@@ -496,14 +188,14 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             response = try DoubaoProtocol.decodeResponse(frame)
         } catch {
             BridgeLog.socket.error(
-                "[\(self.diagnosticLabel, privacy: .public)] undecodable doubao frame: \(String(describing: error), privacy: .public)"
+                "[\(self.diagnosticLabel)] undecodable doubao frame: \(String(describing: error))"
             )
             return
         }
         if Self.tracesFrames {
             let line = "<< doubao event=\(response.event) status=\(response.statusCode) start=\(response.startTime) end=\(response.endTime) speaker=\(response.speakerChanged) muted=\(response.mutedDuration) text=\(response.text.prefix(200)) audio=\(response.data.count)B"
             FileHandle.standardError.write(Data((line + "\n").utf8))
-            BridgeLog.socket.notice("\(line, privacy: .public)")
+            BridgeLog.socket.notice("\(line)")
         }
         apply(response)
     }
@@ -516,36 +208,21 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             return
         }
         guard let kind = response.kind else {
-            BridgeLog.socket.notice("unhandled doubao event: \(response.event, privacy: .public)")
+            BridgeLog.socket.notice("unhandled doubao event: \(response.event)")
             return
         }
         switch kind {
         case .sessionStarted:
-            isStarted = true
-            everStarted = true
-            reconnectAttempts = 0
-            emit(.streamStarted(sessionID))
+            emit(.streamStarted(socket.sessionID))
             emit(.sessionReady)
-            resolveReady(true)
-            let carried = heldAudio
-            heldAudio.removeAll()
-            heldBytes = 0
-            for chunk in carried {
-                enqueue(DoubaoProtocol.audioChunk(sessionID: sessionID, pcm: chunk),
-                        audioBytes: chunk.count)
-            }
+            socket.sessionStarted()
 
         case .sessionFinished:
             emit(segmenter.finish())
             emit(.finished)
-            resolveFinish()
-            if !isClosing {
-                // The service ended an idle session on its own.
-                task?.cancel(with: .goingAway, reason: nil)
-                task = nil
-                isStarted = false
-                scheduleReconnect(reason: "service finished the session")
-            }
+            socket.sessionFinished()
+            // Unless we asked, the service ended an idle session on its own.
+            socket.drop(reason: "service finished the session")
 
         case .sessionFailed, .sessionCanceled:
             handleServiceError(response.message.isEmpty
@@ -594,7 +271,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
     private func emitAudio(_ data: Data) -> Bool {
         guard !data.isEmpty else { return true }
         guard let pcm = Self.playerPCM(from: data) else {
-            fail("Doubao returned an incomplete Float32 audio sample")
+            socket.fail("Doubao returned an incomplete Float32 audio sample")
             return false
         }
         emit(.audio(pcm))
@@ -628,7 +305,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             self.emit(self.segmenter.closeSource())
         }
         pauseTimer = timer
-        queue.asyncAfter(deadline: .now() + Self.pauseTimeout, execute: timer)
+        socket.queue.asyncAfter(deadline: .now() + Self.pauseTimeout, execute: timer)
     }
 
     /// The service's own "try again" answers: busy servers and packets that
@@ -638,10 +315,6 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         "55000031", "45000081", "busy", "timeout", "timed out", "try again",
     ]
 
-    /// How many times a session that never started is retried before the
-    /// lane gives up.
-    static let earlyRetryLimit = 3
-
     static func isTransient(_ message: String) -> Bool {
         let lowered = message.lowercased()
         return transientErrors.contains { lowered.contains($0) }
@@ -649,7 +322,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
 
     private func handleServiceError(_ message: String) {
         if Self.isTransient(message) {
-            drop(reason: "service error: \(message)")
+            socket.drop(reason: "service error: \(message)")
             return
         }
         let lowered = message.lowercased()
@@ -658,31 +331,29 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             "quota", "arrear", "insufficient", "not found", "resource", "license",
             "45000", "unsupported",
         ]
-        if !everStarted || fatal.contains(where: { lowered.contains($0) }) {
-            fail("Doubao: \(message)")
+        if !socket.everStarted || fatal.contains(where: { lowered.contains($0) }) {
+            socket.fail("Doubao: \(message)")
             return
         }
-        drop(reason: "service error: \(message)")
+        socket.drop(reason: "service error: \(message)")
     }
 
     // MARK: - events
 
-    private func emit(_ event: TranslationClient.Event) {
+    private func emit(_ event: TranslationEvent) {
         onEvent?(event)
     }
 
-    private func emit(_ events: [TranslationClient.Event]) {
+    private func emit(_ events: [TranslationEvent]) {
         for event in events { emit(event) }
     }
 
     #if DEBUG
     /// Runs `apply` on the client's queue, as a socket frame would.
     func applyForTesting(_ response: DoubaoProtocol.Response) {
-        queue.sync { apply(response) }
+        socket.queue.sync { apply(response) }
     }
 
-    func markStartedForTesting() {
-        queue.sync { everStarted = true; isStarted = true }
-    }
+    func markStartedForTesting() { socket.markStartedForTesting() }
     #endif
 }

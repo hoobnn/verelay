@@ -1,12 +1,11 @@
 import AppKit
 import Foundation
 import Network
-import os
 
 // MARK: - Gemini Live Translate Client
 
 /// Streams 16 kHz mono Int16 PCM to Google Gemini 4 Live Translate and emits
-/// `TranslationClient.Event`s compatible with `SubtitleModel`, `ResponseAudioRouter`,
+/// `TranslationEvent`s compatible with `SubtitleModel`, `ResponseAudioRouter`,
 /// `DiagnosticsModel`, and `CallAgent`.
 nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSession, URLSessionWebSocketDelegate, @unchecked Sendable {
     enum Auth: Sendable {
@@ -20,7 +19,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         var targetLanguage: String?
         var wantsAudio: Bool
         var phrases: [String: String] = [:]
-        var voice: TranslationClient.Config.Voice = .preset
+        var voice: TranslationVoice = .preset
         var presetVoiceName: String = GeminiLiveProtocol.defaultVoiceName
         var echoTargetLanguage: Bool = false
         #if DEBUG
@@ -49,13 +48,6 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private static let defaultGoAwayQuietInputWindow: TimeInterval = 3.0
     private static let maxSanitizedErrorLength = 240
 
-    private static let bearerTokenRegex = try! NSRegularExpression(
-        pattern: #"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*"#
-    )
-    private static let googleTokenRegex = try! NSRegularExpression(
-        pattern: #"(?:ya29\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})"#
-    )
-
     private let config: Config
     private let diagnosticLabel: String
     private let adcAuth: GoogleADCAuth?
@@ -68,7 +60,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private var failedFlag = false
     private var urlSession: URLSession!
 
-    var onEvent: (@Sendable (TranslationClient.Event) -> Void)?
+    var onEvent: (@Sendable (TranslationEvent) -> Void)?
 
     private var task: URLSessionWebSocketTask?
     private var generation = 0
@@ -420,7 +412,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         let modeDesc = config.targetLanguage == nil ? "transcribe" : "translate"
         let targetDesc = config.targetLanguage.map(GeminiLiveProtocol.mapLanguageCode) ?? "none"
         BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] connecting to gemini-4-live-translate (\(modeDesc, privacy: .public) \(self.config.sourceLanguage, privacy: .public)→\(targetDesc, privacy: .public))"
+            "[\(self.diagnosticLabel)] connecting to gemini-4-live-translate "
+                + "(\(modeDesc) \(self.config.sourceLanguage)→\(targetDesc))"
         )
 
         wsTask.resume()
@@ -462,7 +455,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         flushOpenAudioAndSegments(status: "interrupted")
 
         BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] gemini socket closed (\(String(describing: disposition), privacy: .public)): \(safeReason, privacy: .public)"
+            "[\(self.diagnosticLabel)] gemini socket closed (\(String(describing: disposition))): \(safeReason)"
         )
 
         switch disposition {
@@ -487,7 +480,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 isDormant = true
                 reconnectAttempts = 0
                 BridgeLog.socket.notice(
-                    "[\(self.diagnosticLabel, privacy: .public)] gemini idle close; dormant until speech resumes"
+                    "[\(self.diagnosticLabel)] gemini idle close; dormant until speech resumes"
                 )
                 return
             }
@@ -513,7 +506,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             isDormant = true
             reconnectAttempts = 0
             BridgeLog.socket.notice(
-                "[\(self.diagnosticLabel, privacy: .public)] no audio for \(Int(self.dormantAfter))s; leaving gemini socket dormant"
+                "[\(self.diagnosticLabel)] no audio for \(Int(self.dormantAfter))s; leaving gemini socket dormant"
             )
             return
         }
@@ -542,7 +535,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             return
         }
         BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] rotating gemini session after GoAway (forced=\(deadlineReached, privacy: .public))"
+            "[\(self.diagnosticLabel)] rotating gemini session after GoAway (forced=\(deadlineReached))"
         )
         pendingRotation = false
         rotationDeadline = nil
@@ -573,14 +566,14 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private func fail(_ message: String) {
         let safe = sanitizeError(message)
         BridgeLog.socket.error(
-            "[\(self.diagnosticLabel, privacy: .public)] gemini failed: \(safe, privacy: .public)"
+            "[\(self.diagnosticLabel)] gemini failed: \(safe)"
         )
         emit(.failed(safe))
         close()
     }
 
     /// Strips active credentials and Google token patterns before any error
-    /// reaches `BridgeLog` (`LogStore` renders `.private` in plaintext) or UI.
+    /// reaches `BridgeLog` (which is public) or UI.
     private func sanitizeError(_ raw: String) -> String {
         var result = raw
         if case .developerAPIKey(let key) = config.auth, !key.isEmpty {
@@ -589,14 +582,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         if let token = currentAccessToken, !token.isEmpty {
             result = result.replacingOccurrences(of: token, with: "[redacted]")
         }
-        let bearerRange = NSRange(result.startIndex..., in: result)
-        result = Self.bearerTokenRegex.stringByReplacingMatches(
-            in: result, range: bearerRange, withTemplate: "Bearer [redacted]"
-        )
-        let googleRange = NSRange(result.startIndex..., in: result)
-        result = Self.googleTokenRegex.stringByReplacingMatches(
-            in: result, range: googleRange, withTemplate: "[redacted]"
-        )
+        for (pattern, replacement) in [
+            (#"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*"#, "Bearer [redacted]"),
+            (#"(?:ya29\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})"#, "[redacted]"),
+        ] {
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
         result = result
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -809,7 +800,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
         case .goAway(let timeLeft):
             BridgeLog.socket.notice(
-                "[\(self.diagnosticLabel, privacy: .public)] gemini GoAway received (timeLeft=\(String(format: "%.1f", timeLeft), privacy: .public)s)"
+                "[\(self.diagnosticLabel)] gemini GoAway received (timeLeft=\(String(format: "%.1f", timeLeft))s)"
             )
             pendingRotation = true
             rotationDeadline = Date().addingTimeInterval(max(3, timeLeft - 5))
@@ -877,12 +868,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         }
     }
 
-    private func emit(_ event: TranslationClient.Event) {
+    private func emit(_ event: TranslationEvent) {
         onEvent?(event)
     }
 
-    private func emitAudioEvent(_ event: TranslationClient.Event, responseID: String) {
-        let identity = TranslationClient.EventIdentity(
+    private func emitAudioEvent(_ event: TranslationEvent, responseID: String) {
+        let identity = TranslationEvent.Identity(
             streamID: sessionID,
             itemID: nil,
             responseID: responseID

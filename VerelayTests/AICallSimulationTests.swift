@@ -120,7 +120,7 @@ struct AICallSimulationTests {
         model.ingestForTesting(.speechStarted, from: .local)
         #expect(model.agent.phase == .handedOver)
         #expect(player.queuedTranslationSeconds == 0)
-        let localID = TranslationClient.EventIdentity(streamID: "simulation", itemID: "local-1")
+        let localID = TranslationEvent.Identity(streamID: "simulation", itemID: "local-1")
         model.ingestForTesting(.identified(localID, .transcriptComplete("改成四点吧。")), from: .local)
         model.ingestForTesting(.identified(localID, .translationComplete("Four would be better.")), from: .local)
         model.ingestForTesting(.transcriptComplete("Is four now confirmed?"), from: .remote)

@@ -8,8 +8,8 @@ import Foundation
 /// follows bundle IDs, so it needs neither a running process nor a rebuild
 /// when playback pauses. The monitor only reports whether the app is
 /// rendering, and widens the tap if a helper with a new bundle ID appears.
-nonisolated public final class CallAudioSession: @unchecked Sendable {
-    public enum Direction: String, Sendable { case downlink, uplink }
+nonisolated final class CallAudioSession: @unchecked Sendable {
+    enum Direction: String, Sendable { case downlink, uplink }
     private let monitor: CallMonitor
     private let sourceBundleID: String
     private let downlink = DownlinkTap()
@@ -17,21 +17,21 @@ nonisolated public final class CallAudioSession: @unchecked Sendable {
     private let control = DispatchQueue(label: "call-audio-bridge.session", qos: .userInitiated)
     private var active = false
     private var generation = 0
-    public var capturesUplink = true
-    public var capturesDownlink = true
-    public var uplinkDevice: AudioInputDevice?
-    public var mutesDownlinkSource = false
-    public var onStateChange: (@Sendable (CallState) -> Void)?
-    public var onDownlink: (@Sendable (CapturedAudio) -> Void)?
-    public var onUplink: (@Sendable (CapturedAudio) -> Void)?
-    public var onError: (@Sendable (Error) -> Void)?
+    var capturesUplink = true
+    var capturesDownlink = true
+    var uplinkDevice: AudioInputDevice?
+    var mutesDownlinkSource = false
+    var onStateChange: (@Sendable (CallState) -> Void)?
+    var onDownlink: (@Sendable (CapturedAudio) -> Void)?
+    var onUplink: (@Sendable (CapturedAudio) -> Void)?
+    var onError: (@Sendable (Error) -> Void)?
 
-    public init(sourceBundleID: String = callAudioBundleID) {
+    init(sourceBundleID: String = callAudioBundleID) {
         self.sourceBundleID = sourceBundleID
         monitor = CallMonitor(targetBundleID: sourceBundleID)
     }
 
-    public func start() {
+    func start() {
         control.async { [weak self] in
             guard let self, !self.active else { return }
             self.active = true
@@ -85,7 +85,7 @@ nonisolated public final class CallAudioSession: @unchecked Sendable {
         catch { onError?(error) }
     }
 
-    public func stop() {
+    func stop() {
         control.sync {
             active = false
             generation &+= 1
@@ -95,5 +95,5 @@ nonisolated public final class CallAudioSession: @unchecked Sendable {
         }
     }
 
-    public var currentState: CallState { monitor.currentState }
+    var currentState: CallState { monitor.currentState }
 }

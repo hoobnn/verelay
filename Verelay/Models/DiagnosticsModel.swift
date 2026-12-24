@@ -2,7 +2,6 @@ import AVFoundation
 import Accelerate
 import Foundation
 import Observation
-import os
 import Synchronization
 
 /// Backs the debug panel, which replaces the old CLI's `status`, `levels`,
@@ -181,7 +180,7 @@ final class DiagnosticsModel {
             try tap.start(bundleIDs: AudioSourceApplication.tapBundleIDs(for: sourceBundleID))
             downlinkTap = tap
         } catch {
-            BridgeLog.tap.error("diagnostic downlink tap did not start: \("\(error)", privacy: .public)")
+            BridgeLog.tap.error("diagnostic downlink tap did not start: \("\(error)")")
         }
     }
 
@@ -229,7 +228,7 @@ final class DiagnosticsModel {
         case .undetermined:
             AudioCapturePermission.request { [weak self] granted in
                 BridgeLog.tap.notice(
-                    "microphone requestAccess returned \(granted, privacy: .public); status now \(AudioCapturePermission.rawDescription, privacy: .public)"
+                    "microphone requestAccess returned \(granted); status now \(AudioCapturePermission.rawDescription)"
                 )
                 guard granted else { return }
                 Task { @MainActor [weak self] in
@@ -239,7 +238,7 @@ final class DiagnosticsModel {
             }
         case .denied:
             BridgeLog.tap.error(
-                "microphone meter unavailable: permission status is \(AudioCapturePermission.rawDescription, privacy: .public)"
+                "microphone meter unavailable: permission status is \(AudioCapturePermission.rawDescription)"
             )
         }
     }
@@ -253,7 +252,7 @@ final class DiagnosticsModel {
             uplinkCapture = capture
             BridgeLog.audio.notice("microphone meter running")
         } catch {
-            BridgeLog.audio.error("microphone meter did not start: \("\(error)", privacy: .public)")
+            BridgeLog.audio.error("microphone meter did not start: \("\(error)")")
         }
     }
 
@@ -289,66 +288,64 @@ final class DiagnosticsModel {
     /// offline path that avoids having to place a call to test a change.
     func streamFile(at url: URL, using model: SubtitleModel) {
         guard !isStreamingFile else { return }
-        let credentials = CredentialStore.load(for: model.provider)
-        guard credentials.isComplete else {
-            fileLines = [FileLine(kind: .status,
-                                  text: t(model.provider.missingCredentialsKey),
-                                  isError: true)]
-            return
-        }
-
-        let target = Language.named(model.myLanguage)?.endonym
-            ?? model.myLanguage
+        // Taken now: the settings may change while the keychain answers.
+        let provider = model.provider, region = model.region
+        let source = model.theirLanguage, target = model.myLanguage
+        let phrases = model.glossary
         fileLines = [FileLine(
             kind: .status,
-            text: t("diagnostics.file.start", url.lastPathComponent, target)
+            text: t("diagnostics.file.start", url.lastPathComponent,
+                    Language.named(target)?.endonym ?? target)
         )]
         isStreamingFile = true
 
-        let client = TranslationProvider.makeSession(
-            credentials: credentials,
-            region: model.region,
-            sourceLanguage: model.theirLanguage,
-            targetLanguage: model.myLanguage,
-            wantsAudio: false,
-            phrases: model.glossary,
-            diagnosticLabel: "diagnostics-file"
-        )
-        client.onEvent = { [weak self] event in
-            Task { @MainActor [weak self] in self?.appendFileEvent(event) }
-        }
-
         fileTask = Task { [weak self] in
+            // The keychain may stop to ask the user, and Vertex reads a file.
+            let credentials = await Task.detached(priority: .userInitiated) {
+                let loaded = CredentialStore.load(for: provider)
+                return loaded.isComplete ? loaded : nil
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let credentials else {
+                self?.fileLines = [FileLine(kind: .status, text: t(provider.missingCredentialsKey),
+                                            isError: true)]
+                self?.isStreamingFile = false
+                return
+            }
+            let client = TranslationProvider.makeSession(
+                credentials: credentials,
+                region: region,
+                sourceLanguage: source,
+                targetLanguage: target,
+                wantsAudio: false,
+                phrases: phrases,
+                diagnosticLabel: "diagnostics-file"
+            )
+            client.onEvent = { [weak self] event in
+                Task { @MainActor [weak self] in self?.appendFileEvent(event) }
+            }
             client.connect()
             // Fail on a bad key here rather than after pacing out the whole
             // file into a socket that was never alive.
             guard await client.waitUntilReady() else {
-                await MainActor.run {
-                    self?.fileLines.append(FileLine(
-                        kind: .status,
-                        text: t("diagnostics.file.sessionFailed"),
-                        isError: true
-                    ))
-                    self?.isStreamingFile = false
-                }
+                self?.fileLines.append(FileLine(
+                    kind: .status, text: t("diagnostics.file.sessionFailed"), isError: true
+                ))
+                self?.isStreamingFile = false
                 client.close()
                 return
             }
             do {
                 try await Self.stream(url: url, into: client)
             } catch {
-                await MainActor.run {
-                    self?.fileLines.append(FileLine(
-                        kind: .status,
-                        text: t("diagnostics.file.readFailed", "\(error)"),
-                        isError: true
-                    ))
-                }
+                self?.fileLines.append(FileLine(
+                    kind: .status, text: t("diagnostics.file.readFailed", "\(error)"), isError: true
+                ))
             }
             // The service drops the last utterance unless the session is
             // closed properly.
             await client.finish()
-            await MainActor.run { self?.isStreamingFile = false }
+            self?.isStreamingFile = false
         }
     }
 
@@ -358,7 +355,7 @@ final class DiagnosticsModel {
         isStreamingFile = false
     }
 
-    private func appendFileEvent(_ event: TranslationClient.Event) {
+    private func appendFileEvent(_ event: TranslationEvent) {
         switch event.payload {
         case .transcriptComplete(let text):
             if !text.isEmpty { fileLines.append(FileLine(kind: .source, text: text)) }

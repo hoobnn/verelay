@@ -13,30 +13,30 @@ import OSLog
 /// and `LogStore`, which the app's own log pane reads live. `OSLogStore` could
 /// have served the pane too, but it is polled and rate-limited — a ring buffer
 /// written at the call site is both cheaper and immediate.
-nonisolated public enum BridgeLog {
+nonisolated enum BridgeLog {
     private static let subsystem = "com.ikuyu.verelay"
 
     /// Call detection: whether the audio daemon is seen going active.
-    public static let call = BridgeLogger(subsystem: subsystem, category: .call)
+    static let call = BridgeLogger(subsystem: subsystem, category: .call)
     /// Tap creation and the buffers it delivers.
-    public static let tap = BridgeLogger(subsystem: subsystem, category: .tap)
+    static let tap = BridgeLogger(subsystem: subsystem, category: .tap)
     /// Resampling and the bytes handed to the socket.
-    public static let audio = BridgeLogger(subsystem: subsystem, category: .audio)
+    static let audio = BridgeLogger(subsystem: subsystem, category: .audio)
     /// WebSocket lifecycle and the events coming back.
-    public static let socket = BridgeLogger(subsystem: subsystem, category: .socket)
+    static let socket = BridgeLogger(subsystem: subsystem, category: .socket)
 }
 
 /// One trace category, and the labels the log pane filters on.
-nonisolated public enum LogCategory: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum LogCategory: String, CaseIterable, Identifiable, Sendable {
     case call
     case tap
     case audio
     case socket
 
-    public var id: String { rawValue }
+    var id: String { rawValue }
 }
 
-nonisolated public enum LogLevel: String, Comparable, Sendable {
+nonisolated enum LogLevel: String, Comparable, Sendable {
     case info
     case notice
     case error
@@ -49,21 +49,20 @@ nonisolated public enum LogLevel: String, Comparable, Sendable {
         }
     }
 
-    public static func < (lhs: LogLevel, rhs: LogLevel) -> Bool {
+    static func < (lhs: LogLevel, rhs: LogLevel) -> Bool {
         lhs.rank < rhs.rank
     }
 }
 
 /// A logger that writes each line to the unified log *and* to `LogStore`.
 ///
-/// It takes a `BridgeLogMessage` rather than `OSLogMessage` so the rendered
+/// It takes a `String` rather than `OSLogMessage` so the rendered
 /// text is available to the app: `OSLogMessage` is opaque by design, and the
-/// only way to read a line back would be to query the log store for it. The
-/// interpolation accepts the same `privacy:` argument as `Logger` so the
-/// existing call sites read unchanged — the marker is honoured on the way to
-/// the unified log and ignored on the way to the in-app pane, which never
-/// leaves the process.
-nonisolated public struct BridgeLogger: Sendable {
+/// only way to read a line back would be to query the log store for it.
+///
+/// Every line is public, in the unified log too: never log a credential or
+/// what was said.
+nonisolated struct BridgeLogger: Sendable {
     private let logger: Logger
     private let category: LogCategory
 
@@ -72,71 +71,25 @@ nonisolated public struct BridgeLogger: Sendable {
         self.category = category
     }
 
-    public func info(_ message: BridgeLogMessage) {
+    func info(_ message: String) {
         emit(message, level: .info)
     }
 
-    public func notice(_ message: BridgeLogMessage) {
+    func notice(_ message: String) {
         emit(message, level: .notice)
     }
 
-    public func error(_ message: BridgeLogMessage) {
+    func error(_ message: String) {
         emit(message, level: .error)
     }
 
-    private func emit(_ message: BridgeLogMessage, level: LogLevel) {
-        let text = message.text
-        // `\(text, privacy: .public)` rather than the original literal: the
-        // message is already rendered, and its pieces carried their own
-        // privacy markers before they got here.
+    private func emit(_ message: String, level: LogLevel) {
         switch level {
-        case .info: logger.info("\(text, privacy: .public)")
-        case .notice: logger.notice("\(text, privacy: .public)")
-        case .error: logger.error("\(text, privacy: .public)")
+        case .info: logger.info("\(message, privacy: .public)")
+        case .notice: logger.notice("\(message, privacy: .public)")
+        case .error: logger.error("\(message, privacy: .public)")
         }
-        LogStore.shared.append(category: category, level: level, message: text)
-    }
-}
-
-/// The message a `BridgeLogger` takes, interpolated the way `Logger`'s is.
-nonisolated public struct BridgeLogMessage: ExpressibleByStringInterpolation, Sendable {
-    let text: String
-
-    public init(stringLiteral value: String) {
-        text = value
-    }
-
-    public init(stringInterpolation: StringInterpolation) {
-        text = stringInterpolation.parts
-    }
-
-    /// Mirrors the subset of `OSLogInterpolation` the call sites use. The
-    /// `privacy` argument is accepted and discarded: these lines stay inside
-    /// the process, and the unified-log copy is emitted as one public string.
-    nonisolated public struct StringInterpolation: StringInterpolationProtocol {
-        var parts: String = ""
-
-        public init(literalCapacity: Int, interpolationCount: Int) {
-            parts.reserveCapacity(literalCapacity + interpolationCount * 8)
-        }
-
-        public mutating func appendLiteral(_ literal: String) {
-            parts += literal
-        }
-
-        public mutating func appendInterpolation(
-            _ value: @autoclosure () -> String,
-            privacy: OSLogPrivacy = .auto
-        ) {
-            parts += value()
-        }
-
-        public mutating func appendInterpolation<T: CustomStringConvertible>(
-            _ value: @autoclosure () -> T,
-            privacy: OSLogPrivacy = .auto
-        ) {
-            parts += String(describing: value())
-        }
+        LogStore.shared.append(category: category, level: level, message: message)
     }
 }
 
@@ -146,16 +99,16 @@ nonisolated public struct BridgeLogMessage: ExpressibleByStringInterpolation, Se
 /// the buffer is guarded by a lock and the hop to the main actor is batched —
 /// a flush every 200 ms rather than a main-actor task per line, which at 48 kHz
 /// would be hundreds of hops a second.
-nonisolated public final class LogStore: @unchecked Sendable {
-    public static let shared = LogStore()
+nonisolated final class LogStore: @unchecked Sendable {
+    static let shared = LogStore()
 
     /// One rendered line.
-    public struct Line: Identifiable, Sendable, Equatable {
-        public let id: UInt64
-        public let date: Date
-        public let category: LogCategory
-        public let level: LogLevel
-        public let message: String
+    struct Line: Identifiable, Sendable, Equatable {
+        let id: UInt64
+        let date: Date
+        let category: LogCategory
+        let level: LogLevel
+        let message: String
     }
 
     /// Enough to cover a long call without letting a chatty socket grow the
@@ -171,7 +124,7 @@ nonisolated public final class LogStore: @unchecked Sendable {
     private var isFlushScheduled = false
 
     /// Called on the main actor whenever new lines have accumulated.
-    @MainActor public var onAppend: (([Line]) -> Void)?
+    @MainActor var onAppend: (([Line]) -> Void)?
 
     private init() {}
 
@@ -212,14 +165,14 @@ nonisolated public final class LogStore: @unchecked Sendable {
     }
 
     /// Everything still in the ring, for a pane that opens mid-session.
-    public func snapshot() -> [Line] {
+    func snapshot() -> [Line] {
         lock.lock(); defer { lock.unlock() }
         return (0..<bufferCount).compactMap {
             buffer[(bufferStart + $0) % Self.capacity]
         }
     }
 
-    public func clear() {
+    func clear() {
         lock.lock()
         buffer = Array(repeating: nil, count: Self.capacity)
         bufferStart = 0

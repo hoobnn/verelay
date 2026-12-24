@@ -40,7 +40,7 @@ struct OpenAITranslationTests {
         let speech = Data((0..<6_000).flatMap { _ in [UInt8(0x10), UInt8(0x27)] })
         let received = LockedBox<[String]>([])
         let server = try LoopbackWebSocketServer { _, connection in
-            func send(_ json: [String: Any]) {
+            @Sendable func send(_ json: [String: Any]) {
                 LoopbackWebSocketServer.send(connection, json: json, binary: false)
             }
             send(["type": "session.created"])
@@ -62,7 +62,7 @@ struct OpenAITranslationTests {
         }
         defer { server.stop() }
 
-        let events = LockedBox<[TranslationClient.Event]>([])
+        let events = LockedBox<[TranslationEvent]>([])
         let client = OpenAITranslationClient(
             config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"), diagnosticLabel: "test-openai"
         )
@@ -92,6 +92,39 @@ struct OpenAITranslationTests {
                           "So we ship on Tuesday.", "所以周二发货。"])
         #expect(audio == speech.count)
         #expect(finished == 1)
+    }
+
+    /// The first connection dies once running; what is said meanwhile must
+    /// reach the second.
+    @Test func aDroppedSessionReopensAndCarriesTheAudioAcross() async throws {
+        let audioOnSecond = LockedBox(0)
+        let server = try LoopbackWebSocketServer { index, connection in
+            LoopbackWebSocketServer.receiveText(connection) { text in
+                if text.contains("session.update") {
+                    LoopbackWebSocketServer.send(connection, json: ["type": "session.updated"], binary: false)
+                    if index == 0 {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { connection.cancel() }
+                    }
+                } else if index == 1, text.contains("input_audio_buffer.append") {
+                    audioOnSecond.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { server.stop() }
+        let starts = LockedBox(0), failures = LockedBox(0)
+        let client = OpenAITranslationClient(config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"))
+        client.onEvent = {
+            if case .streamStarted = $0.payload { starts.withLock { $0 += 1 } }
+            if case .failed = $0.payload { failures.withLock { $0 += 1 } }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        for _ in 0..<250 where !client.isFailed { try await Task.sleep(for: .milliseconds(10)) }
+        client.sendAudio(Data(count: 3_200))
+        for _ in 0..<250 where audioOnSecond.current == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(audioOnSecond.current == 1)
+        #expect(starts.current == 2 && failures.current == 0)
+        client.close()
     }
 
     @Test func anErrorBeforeTheSessionStartsIsReportedOnce() async throws {

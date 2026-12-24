@@ -10,37 +10,35 @@ import Foundation
 /// cannot install such a device itself — a HAL plug-in lives in
 /// `/Library/Audio/Plug-Ins/HAL` and needs its own signing and an admin install
 /// — so it enumerates what is there and lets the user point at one.
-nonisolated public struct AudioOutputDevice: Identifiable, Hashable, Sendable {
-    public let id: AudioDeviceID
-    public let name: String
-    public let uid: String?
+nonisolated struct AudioOutputDevice: Identifiable, Hashable, Sendable {
+    let id: AudioDeviceID
+    let name: String
+    let uid: String?
 
     /// Whether this device also presents input streams. A plain loudspeaker
     /// does not; a loopback device does, because its whole purpose is to hand
     /// what is written to it back as a recordable input.
-    public let hasInputStreams: Bool
+    let hasInputStreams: Bool
 
     /// Sub-devices when this is an aggregate or multi-output device.
-    public var members: [AudioDeviceMember] = []
-
-    public var isLoopbackCandidate: Bool { hasInputStreams && isKnownLoopback }
+    var members: [AudioDeviceMember] = []
 
     /// Duplex hardware is not necessarily a virtual loopback device. A
     /// multi-output device that includes one still reaches it.
-    public var isKnownLoopback: Bool {
+    var isKnownLoopback: Bool {
         AudioDeviceMember.isLoopbackLabel(name + " " + (uid ?? ""))
             || members.contains(where: \.isKnownLoopback)
     }
 
     /// Every device UID that audio played here actually reaches.
-    public var routeUIDs: Set<String> {
+    var routeUIDs: Set<String> {
         var uids = Set(members.map(\.uid))
         if let uid { uids.insert(uid) }
         return uids
     }
 
     /// Every device that can play audio, in the order Core Audio lists them.
-    public static func outputs() -> [AudioOutputDevice] {
+    static func outputs() -> [AudioOutputDevice] {
         AudioObject.objectList(
             AudioObjectID(kAudioObjectSystemObject),
             kAudioHardwarePropertyDevices
@@ -64,12 +62,12 @@ nonisolated public struct AudioOutputDevice: Identifiable, Hashable, Sendable {
     /// interface is unplugged, BlackHole is uninstalled — so a saved choice is
     /// a UID. Nil is unresolved; callers must not silently substitute a
     /// different device when a saved, explicit output has disappeared.
-    public static func named(uid: String?) -> AudioOutputDevice? {
+    static func named(uid: String?) -> AudioOutputDevice? {
         guard let uid, !uid.isEmpty else { return nil }
         return outputs().first { $0.uid == uid }
     }
 
-    public static var systemDefault: AudioOutputDevice? {
+    static var systemDefault: AudioOutputDevice? {
         let id = AudioObject.value(
             AudioObjectID(kAudioObjectSystemObject),
             kAudioHardwarePropertyDefaultOutputDevice,
@@ -77,19 +75,6 @@ nonisolated public struct AudioOutputDevice: Identifiable, Hashable, Sendable {
         )
         guard id != 0 else { return nil }
         return outputs().first { $0.id == id }
-    }
-
-    /// The device Continuity would currently read our microphone from. Shown in
-    /// the UI so the user can see at a glance whether their loopback device is
-    /// actually selected as the input.
-    public static var systemDefaultInputName: String? {
-        let id = AudioObject.value(
-            AudioObjectID(kAudioObjectSystemObject),
-            kAudioHardwarePropertyDefaultInputDevice,
-            default: AudioDeviceID(0)
-        )
-        guard id != 0 else { return nil }
-        return AudioObject.string(id, kAudioObjectPropertyName)
     }
 
     private static func streamCount(

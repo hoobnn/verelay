@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-/// Build with the production TranslationClient, CredentialStore, ServerItemLinks
+/// Build with the production QwenTranslationClient, CredentialStore, ServerItemLinks
 /// and BridgeLog sources (-D DEBUG). Input is 16 kHz mono signed little-endian PCM.
 @main struct ReplayTranslation {
     static func main() async throws {
@@ -11,13 +11,13 @@ import Synchronization
         guard args.count == 3 || ["text", "audio"].contains(args[3]) else { fatalError("Unknown output modality") }
         let voiceMode = args.count > 4 ? args[4] : "preset"
         guard ["preset", "once", "always"].contains(voiceMode) else { fatalError("Unknown voice mode") }
-        let voice: TranslationClient.Config.Voice = voiceMode == "once" ? .cloneOnce : voiceMode == "always" ? .cloneEachReply : .preset
+        let voice: TranslationVoice = voiceMode == "once" ? .cloneOnce : voiceMode == "always" ? .cloneEachReply : .preset
         let credentials = CredentialStore.load()
         guard credentials.isComplete else { fatalError("Model Studio credentials unavailable") }
         let pcm = try Data(contentsOf: URL(fileURLWithPath: args[1]))
-        let config = TranslationClient.Config(apiKey: credentials.apiKey, workspaceID: credentials.workspaceID,
+        let config = QwenTranslationClient.Config(apiKey: credentials.apiKey, workspaceID: credentials.workspaceID,
                                              targetLanguage: "zh", sourceLanguage: "en", wantsAudio: wantsAudio, voice: voice)
-        let client = TranslationClient(config: config, diagnosticLabel: "file-replay")
+        let client = QwenTranslationClient(config: config, diagnosticLabel: "file-replay")
         guard !FileManager.default.fileExists(atPath: args[2]) else { fatalError("Trace output already exists") }
         FileManager.default.createFile(atPath: args[2], contents: nil)
         let output = try FileHandle(forWritingTo: URL(fileURLWithPath: args[2]))

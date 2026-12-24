@@ -149,7 +149,7 @@ final class ProviderSettingsModel {
 
     /// Opens a real session with the draft, saved or not, and closes it
     /// without sending audio.
-    func test(_ provider: TranslationProvider, region: TranslationClient.Config.Region) {
+    func test(_ provider: TranslationProvider, region: QwenTranslationClient.Config.Region) {
         tests[provider]?.cancel()
         notices[provider] = .testing
         let credentials = drafts.credentials(for: provider)

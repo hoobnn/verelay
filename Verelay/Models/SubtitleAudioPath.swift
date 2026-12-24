@@ -1,4 +1,3 @@
-import os
 import AVFoundation
 import Foundation
 
@@ -155,7 +154,8 @@ extension SubtitleModel {
                 let released = gate!.admit(chunk)
                 if wasOpen != gate!.isOpen {
                     BridgeLog.audio.notice(
-                        "[\(self.direction.rawValue, privacy: .public)] upload \(wasOpen ? "paused after sustained silence" : "resumed with \(released.count - 1) pre-roll chunks", privacy: .public)"
+                        "[\(self.direction.rawValue)] upload "
+                            + "\(wasOpen ? "paused after sustained silence" : "resumed with \(released.count - 1) pre-roll chunks")"
                     )
                 }
                 for part in released { client.sendAudio(part) }
@@ -223,12 +223,13 @@ extension SubtitleModel {
                 ? 20 * log10(Double(loudest) / 32767.0) : -Double.infinity
             let side = direction.rawValue
             BridgeLog.audio.notice(
-                "[\(side, privacy: .public)] peak \(loudest, privacy: .public) (\(String(format: "%.1f", dbfs), privacy: .public) dBFS)\(loudest < 1000 ? " — near silence; check input level" : "", privacy: .public)"
+                "[\(side)] peak \(loudest) (\(String(format: "%.1f", dbfs)) "
+                    + "dBFS)\(loudest < 1000 ? " — near silence; check input level" : "")"
             )
             // "handed to the client", not "sent": the client may still be
             // queueing these behind an unfinished handshake.
             BridgeLog.audio.info(
-                "[\(side, privacy: .public)] resampled \(buffers, privacy: .public) buffers / \(bytes, privacy: .public) bytes of 16k PCM in the last second"
+                "[\(side)] resampled \(buffers) buffers / \(bytes) bytes of 16k PCM in the last second"
             )
         }
 
@@ -240,7 +241,7 @@ extension SubtitleModel {
             didReport = true
             lastReport = now
             BridgeLog.audio.error(
-                "[\(self.direction.rawValue, privacy: .public)] dropping tap audio: \(reason, privacy: .public)"
+                "[\(self.direction.rawValue)] dropping tap audio: \(reason)"
             )
         }
     }

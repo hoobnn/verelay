@@ -1,4 +1,3 @@
-import os
 import Accelerate
 import AVFoundation
 import CoreAudio
@@ -19,7 +18,7 @@ import Synchronization
 /// one-pole smoothing, so slider moves and ducks are click-free at any rate
 /// and gains above 100 % are plain multiplications ahead of the limiter.
 /// Every engine mutation stays serialized on `control`.
-nonisolated public final class TranslationPlayer: @unchecked Sendable {
+nonisolated final class TranslationPlayer: @unchecked Sendable {
     /// 24 kHz mono Int16 is the service's fixed output format.
     static let translationRate = 24_000.0
     /// Translation queued beyond this is dropped for the rest of the response.
@@ -70,11 +69,11 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
     private var statusTimer: DispatchSourceTimer?
     private var lastSpeechStop: ContinuousClock.Instant?
     private var lastMetric: ContinuousClock.Instant = .now
-    public var onPlaybackChange: (@Sendable (Bool) -> Void)?
-    public var onWarning: (@Sendable (String) -> Void)?
+    var onPlaybackChange: (@Sendable (Bool) -> Void)?
+    var onWarning: (@Sendable (String) -> Void)?
     /// Each piece of translated speech as it is queued to play, in the
     /// order it will be heard. Called on the control queue.
-    public var onTranslationQueued: (@Sendable (Data) -> Void)?
+    var onTranslationQueued: (@Sendable (Data) -> Void)?
 
     /// Shared between the control queue (writes targets, reads counters) and
     /// the render thread (reads targets, bumps counters).
@@ -94,7 +93,7 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
         init(gain: Float) { self.gain = gain }
     }
 
-    public convenience init() { self.init(manualRendering: false) }
+    convenience init() { self.init(manualRendering: false) }
 
     init(manualRendering: Bool) {
         self.manualRendering = manualRendering
@@ -103,7 +102,7 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
 
     deinit { stop() }
 
-    public func start(device: AudioOutputDevice?, originalVolume: Float = 1,
+    func start(device: AudioOutputDevice?, originalVolume: Float = 1,
                       translationVolume: Float = 1, ducksOriginal: Bool = false) throws {
         try withControl {
             guard !prepared else { return }
@@ -146,11 +145,11 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
             timePitch.bypass = true
             playbackRate = 1
             do {
-                engine.connect(originalNode, to: engine.mainMixerNode, format: original)
-                engine.connect(translationNode, to: timePitch, format: translation)
-                engine.connect(timePitch, to: engine.mainMixerNode, format: translation)
-                engine.connect(engine.mainMixerNode, to: limiter, format: outputFormat)
-                engine.connect(limiter, to: engine.outputNode, format: outputFormat)
+                try engine.connectNode(originalNode, to: engine.mainMixerNode, format: original)
+                try engine.connectNode(translationNode, to: timePitch, format: translation)
+                try engine.connectNode(timePitch, to: engine.mainMixerNode, format: translation)
+                try engine.connectNode(engine.mainMixerNode, to: limiter, format: outputFormat)
+                try engine.connectNode(limiter, to: engine.outputNode, format: outputFormat)
                 if manualRendering {
                     try engine.enableManualRenderingMode(.offline, format: outputFormat, maximumFrameCount: 4096)
                 }
@@ -174,22 +173,20 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
             responseActive = false
             reportedPlaying = false
             prepared = true
-            if !manualRendering { startStatusTimer() }
         }
     }
 
     /// Takes effect on the next render cycle; the render thread ramps to it.
-    public func setVolumes(original: Float, translation: Float) {
+    func setVolumes(original: Float, translation: Float) {
         mix.originalGain.value = Self.clamped(original)
         mix.translationGain.value = Self.clamped(translation)
     }
 
-    public func stop() {
+    func stop() {
         withControl {
             guard prepared else { return }
             prepared = false
-            statusTimer?.cancel()
-            statusTimer = nil
+            stopStatusTimer()
             engine.stop()
             if let originalNode { engine.detach(originalNode) }
             if let translationNode { engine.detach(translationNode) }
@@ -209,7 +206,7 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
 
     /// Bound the player queue as well as the network queue. On overload stop
     /// voice output through this response's end; subtitles continue intact.
-    public func enqueue(_ pcm: Data) {
+    func enqueue(_ pcm: Data) {
         withControl {
             guard prepared, !suppressResponse, let ring = translationRing,
                   !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
@@ -234,19 +231,23 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
             }
             onTranslationQueued?(pcm)
             if !reportedPlaying { reportedPlaying = true; onPlaybackChange?(true) }
+            startStatusTimer()
             if let stopped = lastSpeechStop {
-                BridgeLog.audio.notice("speech-stop to first audio received: \(String(describing: stopped.duration(to: .now)), privacy: .public); queued ahead \(ahead) s (not measured hardware latency)")
+                BridgeLog.audio.notice(
+                    "speech-stop to first audio received: \(String(describing: stopped.duration(to: .now))); "
+                        + "queued ahead \(ahead) s (not measured hardware latency)"
+                )
                 lastSpeechStop = nil
             }
             reportQueues()
         }
     }
 
-    public func responseEnded() {
+    func responseEnded() {
         withControl { suppressResponse = false; responseActive = false }
     }
 
-    public func speechStopped() {
+    func speechStopped() {
         withControl { lastSpeechStop = .now }
     }
 
@@ -265,7 +266,7 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
     }
 
     /// Interrupt translated speech without interrupting the original lane.
-    public func flush() {
+    func flush() {
         withControl {
             guard prepared else { return }
             translationRing?.discard()
@@ -274,8 +275,8 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
         }
     }
 
-    public var isPlaying: Bool { withControl { (translationRing?.availableFrames ?? 0) > 0 } }
-    public var queuedTranslationSeconds: Double {
+    var isPlaying: Bool { withControl { (translationRing?.availableFrames ?? 0) > 0 } }
+    var queuedTranslationSeconds: Double {
         withControl { Double(translationRing?.availableFrames ?? 0) / Self.translationRate }
     }
 
@@ -378,13 +379,21 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
 
     // MARK: - status
 
+    /// Runs only while translated speech is queued: a session is silent far
+    /// longer than it speaks, and 50 wakeups a second add up over a call.
     private func startStatusTimer() {
+        guard statusTimer == nil, !manualRendering else { return }
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20),
                        leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in self?.updatePlaybackState() }
         timer.resume()
         statusTimer = timer
+    }
+
+    private func stopStatusTimer() {
+        statusTimer?.cancel()
+        statusTimer = nil
     }
 
     /// Called on `control`. Reports drain transitions the render thread cannot.
@@ -396,6 +405,7 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
             reportedPlaying = playing
             onPlaybackChange?(playing)
         }
+        if !playing { stopStatusTimer() }
         reportQueues()
     }
 
@@ -413,7 +423,10 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
             rate = 1
         }
         guard rate != playbackRate else { return }
-        BridgeLog.audio.notice("translation backlog \(String(format: "%.1f", backlog), privacy: .public) s; playback rate \(playbackRate, privacy: .public) → \(rate, privacy: .public)")
+        BridgeLog.audio.notice(
+            "translation backlog \(String(format: "%.1f", backlog)) "
+                + "s; playback rate \(playbackRate) → \(rate)"
+        )
         playbackRate = rate
         timePitch.rate = rate
         timePitch.bypass = rate == 1
@@ -429,7 +442,10 @@ nonisolated public final class TranslationPlayer: @unchecked Sendable {
         let translation = Double(translationRing?.availableFrames ?? 0) / Self.translationRate
         let underruns = mix.underruns.exchange(0, ordering: .relaxed)
         let catchUps = mix.catchUps.exchange(0, ordering: .relaxed)
-        BridgeLog.audio.info("playback queue: original \(original) s, translation \(translation) s; original underruns \(underruns), catch-ups \(catchUps)")
+        BridgeLog.audio.info(
+            "playback queue: original \(original) s, translation \(translation) "
+                + "s; original underruns \(underruns), catch-ups \(catchUps)"
+        )
     }
 
     /// The last reference can be released by a timer on this queue.

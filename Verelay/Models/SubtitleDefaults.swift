@@ -94,10 +94,10 @@ extension SubtitleModel {
             set { store.set(newValue, forKey: theirsKey) }
         }
 
-        static var region: TranslationClient.Config.Region {
+        static var region: QwenTranslationClient.Config.Region {
             get {
                 store.string(forKey: regionKey)
-                    .flatMap(TranslationClient.Config.Region.init(rawValue:))
+                    .flatMap(QwenTranslationClient.Config.Region.init(rawValue:))
                     ?? .beijing
             }
             set { store.set(newValue.rawValue, forKey: regionKey) }

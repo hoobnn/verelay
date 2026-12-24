@@ -10,12 +10,12 @@ import CoreAudio
 /// buffer per channel are the two common shapes; an aggregate device's input
 /// is neither — several streams, each with several channels — and is read the
 /// same way.
-nonisolated public struct CapturedAudio: @unchecked Sendable {
-    public let buffers: UnsafePointer<AudioBufferList>
-    public let frameCount: Int
+nonisolated struct CapturedAudio: @unchecked Sendable {
+    let buffers: UnsafePointer<AudioBufferList>
+    let frameCount: Int
     /// Channels across every buffer, in buffer order.
-    public let channelCount: Int
-    public let sampleRate: Double
+    let channelCount: Int
+    let sampleRate: Double
 
     /// Validates every buffer against a common frame count, so a device that
     /// changes shape mid-stream is dropped rather than read out of bounds.
@@ -38,7 +38,7 @@ nonisolated public struct CapturedAudio: @unchecked Sendable {
     }
 
     /// Absolute peak over every channel. Allocation-free, safe on the IO thread.
-    public var peak: Float {
+    var peak: Float {
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
         var loudest: Float = 0
         for buffer in list {

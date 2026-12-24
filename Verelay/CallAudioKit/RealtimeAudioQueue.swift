@@ -138,7 +138,8 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
         if stride == 1 {
             destination.update(from: source, count: frames)
         } else {
-            cblas_scopy(Int32(frames), source, Int32(stride), destination, 1)
+            // One column out of a matrix `stride` wide.
+            vDSP_mmov(source, destination, 1, vDSP_Length(frames), vDSP_Length(stride), 1)
         }
     }
 

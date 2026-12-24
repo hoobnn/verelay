@@ -1,26 +1,25 @@
-import os
 import CoreAudio
 import Foundation
 
 /// The default source retained for existing installs. Users can replace it
 /// with any process registered with Core Audio.
-nonisolated public let callAudioBundleID = "com.apple.avconferenced"
+nonisolated let callAudioBundleID = "com.apple.avconferenced"
 
-nonisolated public struct CallAudioProcess: Sendable, Equatable {
-    public let objectID: AudioObjectID
-    public let pid: pid_t
-    public let bundleID: String?
-    public let isRunningInput: Bool
-    public let isRunningOutput: Bool
+nonisolated struct CallAudioProcess: Sendable, Equatable {
+    let objectID: AudioObjectID
+    let pid: pid_t
+    let bundleID: String?
+    let isRunningInput: Bool
+    let isRunningOutput: Bool
 
-    public var isActive: Bool { isRunningInput || isRunningOutput }
+    var isActive: Bool { isRunningInput || isRunningOutput }
 }
 
-nonisolated public enum CallState: Sendable, Equatable {
+nonisolated enum CallState: Sendable, Equatable {
     case idle
     case active(CallAudioProcess)
 
-    public var process: CallAudioProcess? {
+    var process: CallAudioProcess? {
         if case .active(let p) = self { return p }
         return nil
     }
@@ -33,8 +32,8 @@ nonisolated public enum CallState: Sendable, Equatable {
 /// starts/stops IO, so this listens rather than polls. A slow poll remains as a
 /// backstop because the IO-state notification is not guaranteed for every
 /// transition.
-nonisolated public final class CallMonitor: @unchecked Sendable {
-    public let targetBundleID: String
+nonisolated final class CallMonitor: @unchecked Sendable {
+    let targetBundleID: String
     private let queue = DispatchQueue(label: "call-audio-bridge.monitor")
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     private var watchedProcesses: [AudioObjectID] = []
@@ -43,13 +42,13 @@ nonisolated public final class CallMonitor: @unchecked Sendable {
     private var state: CallState = .idle
 
     /// Called on an internal queue whenever the call state changes.
-    public var onChange: (@Sendable (CallState) -> Void)?
+    var onChange: (@Sendable (CallState) -> Void)?
 
-    public init(targetBundleID: String = callAudioBundleID) {
+    init(targetBundleID: String = callAudioBundleID) {
         self.targetBundleID = targetBundleID
     }
 
-    public func start() {
+    func start() {
         queue.async { [weak self] in
             self?.installProcessListListener()
             self?.installPollBackstop()
@@ -57,7 +56,7 @@ nonisolated public final class CallMonitor: @unchecked Sendable {
         }
     }
 
-    public func stop() {
+    func stop() {
         queue.async { [weak self] in
             guard let self else { return }
             self.pollTimer?.cancel()
@@ -73,7 +72,7 @@ nonisolated public final class CallMonitor: @unchecked Sendable {
         }
     }
 
-    public var currentState: CallState {
+    var currentState: CallState {
         queue.sync { state }
     }
 
@@ -156,11 +155,11 @@ nonisolated public final class CallMonitor: @unchecked Sendable {
         switch newState {
         case .active(let process):
             BridgeLog.call.notice(
-                "call active: pid=\(process.pid, privacy: .public) input=\(process.isRunningInput, privacy: .public) output=\(process.isRunningOutput, privacy: .public)"
+                "call active: pid=\(process.pid) input=\(process.isRunningInput) output=\(process.isRunningOutput)"
             )
         case .idle:
             BridgeLog.call.notice(
-                "call idle (daemon \(found == nil ? "absent" : "present", privacy: .public))"
+                "call idle (daemon \(found == nil ? "absent" : "present"))"
             )
         }
         onChange?(newState)
@@ -168,14 +167,11 @@ nonisolated public final class CallMonitor: @unchecked Sendable {
 
     /// Resolved by bundle id, never by a cached pid: the daemon is restarted by
     /// launchd and its pid changes.
-    public static func findCallAudioProcess() -> CallAudioProcess? {
-        findAudioProcess(bundleID: callAudioBundleID)
-    }
-
+    ///
     /// Prefer an actively-rendering object when an app has several audio
     /// process objects — helpers included — but retain an idle one so
     /// listeners are attached before playback starts.
-    public static func findAudioProcess(bundleID: String) -> CallAudioProcess? {
+    static func findAudioProcess(bundleID: String) -> CallAudioProcess? {
         var fallback: CallAudioProcess?
         for object in AudioProcessObject.owned(by: bundleID) {
             let process = CallAudioProcess(

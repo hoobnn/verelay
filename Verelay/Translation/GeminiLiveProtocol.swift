@@ -95,7 +95,7 @@ nonisolated enum GeminiLiveProtocol {
         targetLanguage: String?,
         echoTargetLanguage: Bool,
         phrases: [String: String],
-        voice: TranslationClient.Config.Voice,
+        voice: TranslationVoice,
         presetVoiceName: String
     ) -> String {
         let translates = targetLanguage != nil

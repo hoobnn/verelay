@@ -3,12 +3,12 @@ import Foundation
 /// One direction of live translation, whichever service is behind it.
 ///
 /// The audio path, the subtitle board and the diagnostics replay only ever
-/// need these few calls, and they all speak `TranslationClient.Event` — the
+/// need these few calls, and they all speak `TranslationEvent` — the
 /// event vocabulary the board was built on. A provider that maps its own
 /// protocol onto those events can therefore stand in for Model Studio without
 /// the rest of the app knowing which one is running.
 nonisolated protocol LiveTranslationSession: AnyObject, Sendable {
-    var onEvent: (@Sendable (TranslationClient.Event) -> Void)? { get set }
+    var onEvent: (@Sendable (TranslationEvent) -> Void)? { get set }
 
     /// True once the session has failed or been closed; stop sending audio.
     var isFailed: Bool { get }
@@ -33,7 +33,7 @@ nonisolated extension LiveTranslationSession {
     func waitUntilReady() async -> Bool { await waitUntilReady(timeout: 15) }
 }
 
-nonisolated extension TranslationClient: LiveTranslationSession {}
+nonisolated extension QwenTranslationClient: LiveTranslationSession {}
 
 /// Which service translates. Stored by raw value, so the spellings are fixed.
 nonisolated enum TranslationProvider: String, CaseIterable, Identifiable, Sendable {

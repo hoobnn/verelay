@@ -8,15 +8,15 @@ import Foundation
 /// that is what Core Audio hands us untouched. The model's input layer is fixed
 /// at 16 kHz mono, so the conversion happens here rather than at the capture
 /// site, leaving the original stream available for playback or archiving.
-nonisolated public final class Resampler: @unchecked Sendable {
-    public static let targetSampleRate: Double = 16_000
+nonisolated final class Resampler: @unchecked Sendable {
+    static let targetSampleRate: Double = 16_000
 
     private let converter: AVAudioConverter
     private let sourceFormat: AVAudioFormat
     private let targetFormat: AVAudioFormat
     private let lock = NSLock()
 
-    public init(sourceFormat: AVAudioFormat) throws {
+    init(sourceFormat: AVAudioFormat) throws {
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: Self.targetSampleRate,
@@ -46,7 +46,7 @@ nonisolated public final class Resampler: @unchecked Sendable {
 
     /// Returns little-endian Int16 samples, which is the wire format for
     /// `input_audio_buffer.append`.
-    public func convert(_ buffer: AVAudioPCMBuffer) throws -> Data {
+    func convert(_ buffer: AVAudioPCMBuffer) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
         return try convertLocked(buffer)

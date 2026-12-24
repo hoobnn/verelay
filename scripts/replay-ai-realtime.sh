@@ -9,20 +9,5 @@ replay_tmp="$(mktemp -d "${TMPDIR:-/tmp}/verelay-ai-realtime.XXXXXX")"
 trap 'rm -rf "$replay_tmp"' EXIT
 ffmpeg -nostdin -v error -i "$1" -f s16le -ar 16000 -ac 1 "$replay_tmp/one.pcm"
 ffmpeg -nostdin -v error -i "$2" -f s16le -ar 16000 -ac 1 "$replay_tmp/two.pcm"
-swiftc -module-cache-path "$replay_tmp/cache" -default-isolation MainActor -D DEBUG -parse-as-library \
-  "$repo_dir/scripts/replay-ai-realtime.swift" \
-  "$repo_dir/Verelay/Agent/CallAgent.swift" \
-  "$repo_dir/Verelay/Agent/ChatCompletionClient.swift" \
-  "$repo_dir/Verelay/Agent/DoubaoVoiceServices.swift" \
-  "$repo_dir/Verelay/Agent/DoubaoRealtimeClient.swift" \
-  "$repo_dir/Verelay/Translation/TranslationClient.swift" \
-  "$repo_dir/Verelay/Translation/LiveTranslationSession.swift" \
-  "$repo_dir/Verelay/Translation/DoubaoTranslationClient.swift" \
-  "$repo_dir/Verelay/Translation/DoubaoProtocol.swift" \
-  "$repo_dir/Verelay/Translation/DoubaoSegmenter.swift" \
-  "$repo_dir/Verelay/Translation/SentenceBoundary.swift" \
-  "$repo_dir/Verelay/Translation/ServerItemLinks.swift" \
-  "$repo_dir/Verelay/Translation/CredentialStore.swift" \
-  "$repo_dir/Verelay/CallAudioKit/BridgeLog.swift" \
-  -o "$replay_tmp/replay"
+"$repo_dir/scripts/build-replay.sh" replay-ai-realtime "$replay_tmp/replay"
 "$replay_tmp/replay" "$replay_tmp/one.pcm" "$replay_tmp/two.pcm" "$3"

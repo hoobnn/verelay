@@ -625,7 +625,7 @@ final class CallAgent {
             raw = try await services.complete(messages, config.chat)
         } catch {
             guard generation == expected else { return }
-            BridgeLog.socket.error("agent chat failed: \(error.localizedDescription, privacy: .public)")
+            BridgeLog.socket.error("agent chat failed: \(error.localizedDescription)")
             replyTask = nil
             phase = .failed(error.localizedDescription)
             return
@@ -672,7 +672,7 @@ final class CallAgent {
         // still something we said. Before that, it was never said at all.
         if !heard { withdraw(turn, at: turnIndex) }
         if let failure {
-            BridgeLog.socket.error("agent speech failed: \(failure.localizedDescription, privacy: .public)")
+            BridgeLog.socket.error("agent speech failed: \(failure.localizedDescription)")
             replyTask = nil
             phase = .failed(failure.localizedDescription)
             return
@@ -749,6 +749,5 @@ final class CallAgent {
     var historyForTesting: [ChatCompletionClient.Message] { history }
     var unansweredForTesting: [String] { unanswered }
     var configForTesting: Config? { config }
-    var realtimeInstructionsForTesting: String? { config.map { realtimeInstructions($0) } }
     #endif
 }

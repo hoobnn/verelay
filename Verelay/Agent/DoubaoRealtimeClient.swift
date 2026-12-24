@@ -120,7 +120,6 @@ nonisolated final class DoubaoRealtimeClient: @unchecked Sendable {
     private var responseGate = false
     private var inputAfterCancel = false
     private var waitingForCancelAck = false
-    private var contextPair: ContextItem?
     #if DEBUG
     private var testSender: (@Sendable (JSONValue) -> Void)?
     #endif
@@ -264,18 +263,6 @@ nonisolated final class DoubaoRealtimeClient: @unchecked Sendable {
                 fail("Realtime context must contain 1–20 complete user/assistant pairs"); return
             }
             enqueue(Self.contextEvent(items))
-        }
-    }
-
-    /// Convenience for callers assembling one complete QA pair in order.
-    func appendConversation(role: ContextRole, text: String, id: String? = nil) {
-        queue.async { [self] in
-            guard state == .ready else { return }
-            let item = ContextItem(role: role, text: text, id: id)
-            if role == .user { contextPair = item; return }
-            guard let user = contextPair else { fail("Realtime assistant context requires a preceding user item"); return }
-            contextPair = nil
-            enqueue(Self.contextEvent([user, item]))
         }
     }
 
@@ -575,7 +562,7 @@ nonisolated final class DoubaoRealtimeClient: @unchecked Sendable {
         state = failed ? .failed : .closed
         invalidateAudioSchedule()
         responseGate = true
-        pendingPCM.removeAll(); outgoing.removeAll(); contextPair = nil
+        pendingPCM.removeAll(); outgoing.removeAll()
         socket?.cancel(with: .normalClosure, reason: nil); socket = nil
         urlSession.invalidateAndCancel()
         resolveReady(false)

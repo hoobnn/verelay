@@ -174,7 +174,7 @@ nonisolated struct StreamSegmentTracker: Sendable {
         outputText: String?,
         hadVoiceAudio: Bool,
         sampleCount: Int
-    ) -> [TranslationClient.Event] {
+    ) -> [TranslationEvent] {
         let input = GeminiLiveProtocol.normalizeSourceText(inputText ?? "", sourceLanguage: sourceLanguage)
         let output = targetLanguage != nil ? (outputText ?? "") : ""
 
@@ -213,23 +213,23 @@ nonisolated struct StreamSegmentTracker: Sendable {
     }
 
     /// Ends the stream's current utterance: nothing more is expected.
-    mutating func closeOpen(status: String) -> [TranslationClient.Event] {
+    mutating func closeOpen(status: String) -> [TranslationEvent] {
         quietSamples = 0
         isActive = false
         return closeCard(status: status)
     }
 
-    private mutating func openIfNeeded() -> [TranslationClient.Event] {
+    private mutating func openIfNeeded() -> [TranslationEvent] {
         guard !isOpen, !Self.trimmed(sourceText + translationText).isEmpty else { return [] }
         segmentIndex += 1
         isOpen = true
         return [identified(.speechStarted)]
     }
 
-    private mutating func closeCard(status: String) -> [TranslationClient.Event] {
+    private mutating func closeCard(status: String) -> [TranslationEvent] {
         guard isOpen else { return [] }
         isOpen = false
-        var events: [TranslationClient.Event] = [
+        var events: [TranslationEvent] = [
             identified(.speechStopped),
             identified(.transcriptComplete(Self.trimmed(sourceText))),
         ]
@@ -298,7 +298,7 @@ nonisolated struct StreamSegmentTracker: Sendable {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func identified(_ event: TranslationClient.Event) -> TranslationClient.Event {
+    private func identified(_ event: TranslationEvent) -> TranslationEvent {
         .identified(.init(streamID: streamID, itemID: "seg-\(segmentIndex)"), event)
     }
 }

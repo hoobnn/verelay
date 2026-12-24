@@ -101,10 +101,10 @@ nonisolated enum AudioObject {
     }
 }
 
-nonisolated public struct CallAudioError: Error, CustomStringConvertible {
-    public let message: String
-    public init(_ message: String) { self.message = message }
-    public var description: String { message }
+nonisolated struct CallAudioError: Error, CustomStringConvertible {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var description: String { message }
 
     static func status(_ what: String, _ status: OSStatus) -> CallAudioError {
         CallAudioError("\(what) failed: \(AudioObject.describe(status))")
@@ -112,11 +112,11 @@ nonisolated public struct CallAudioError: Error, CustomStringConvertible {
 }
 
 /// One device inside an aggregate.
-nonisolated public struct AudioDeviceMember: Hashable, Sendable {
-    public let uid: String
-    public let name: String
+nonisolated struct AudioDeviceMember: Hashable, Sendable {
+    let uid: String
+    let name: String
 
-    public init(uid: String, name: String) {
+    init(uid: String, name: String) {
         self.uid = uid
         self.name = name
     }

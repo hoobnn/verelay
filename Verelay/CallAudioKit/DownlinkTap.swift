@@ -1,4 +1,3 @@
-import os
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -17,7 +16,7 @@ import Foundation
 /// Everything here is built around making that impossible: the ids are torn
 /// down in `deinit`, on explicit `stop()`, and any stale aggregates left by a
 /// previous run are swept on the next `start()`.
-nonisolated public final class DownlinkTap: @unchecked Sendable {
+nonisolated final class DownlinkTap: @unchecked Sendable {
     private static let aggregatePrefix = "call-audio-bridge-agg"
     private static let tapNamePrefix = "call-audio-bridge-tap"
 
@@ -26,16 +25,16 @@ nonisolated public final class DownlinkTap: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private let lock = NSLock()
 
-    public private(set) var format: AVAudioFormat?
-    public private(set) var bundleIDs: [String] = []
+    private(set) var format: AVAudioFormat?
+    private(set) var bundleIDs: [String] = []
     /// Read once at `start()`; the IO block captures the handler directly so the
     /// realtime thread never touches this object.
-    public var onBuffer: (@Sendable (CapturedAudio) -> Void)?
+    var onBuffer: (@Sendable (CapturedAudio) -> Void)?
 
-    public init() {}
+    init() {}
     deinit { teardown() }
 
-    public func start(bundleIDs: [String], muteSource: Bool = false) throws {
+    func start(bundleIDs: [String], muteSource: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
         guard tapID == 0, !bundleIDs.isEmpty else { return }
@@ -139,11 +138,11 @@ nonisolated public final class DownlinkTap: @unchecked Sendable {
         }
         self.bundleIDs = bundleIDs
         BridgeLog.tap.notice(
-            "tap running for \(bundleIDs.joined(separator: ","), privacy: .public): \(sampleRate, privacy: .public) Hz \(channels, privacy: .public) ch"
+            "tap running for \(bundleIDs.joined(separator: ",")): \(sampleRate) Hz \(channels) ch"
         )
     }
 
-    public func stop() {
+    func stop() {
         lock.lock()
         defer { lock.unlock() }
         teardownLocked()
@@ -175,7 +174,7 @@ nonisolated public final class DownlinkTap: @unchecked Sendable {
 
     /// Removes aggregates this tool created in a previous run that died before
     /// it could clean up. Only our own prefix is touched.
-    public static func sweepStaleAggregates() {
+    static func sweepStaleAggregates() {
         let devices = AudioObject.objectList(
             AudioObjectID(kAudioObjectSystemObject),
             kAudioHardwarePropertyDevices

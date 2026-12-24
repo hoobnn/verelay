@@ -1,4 +1,3 @@
-import os
 import AVFoundation
 import Foundation
 
@@ -89,7 +88,7 @@ nonisolated final class SessionRecorder: @unchecked Sendable {
                 try write(pcm, frames: frames, to: file)
             } catch {
                 BridgeLog.audio.error(
-                    "[\(track.rawValue, privacy: .public)] recording write failed: \("\(error)", privacy: .public)"
+                    "[\(track.rawValue)] recording write failed: \("\(error)")"
                 )
             }
         }
@@ -162,7 +161,7 @@ nonisolated final class SessionRecorder: @unchecked Sendable {
         } catch {
             failed.insert(track)
             BridgeLog.audio.error(
-                "[\(track.rawValue, privacy: .public)] recording unavailable: \("\(error)", privacy: .public)"
+                "[\(track.rawValue)] recording unavailable: \("\(error)")"
             )
             return nil
         }

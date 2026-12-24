@@ -206,9 +206,9 @@ private struct QwenFields: View {
                 .autocorrectionDisabled()
             Picker(t("settings.translation.region"), selection: $model.region) {
                 Text(t("settings.translation.region.beijing"))
-                    .tag(TranslationClient.Config.Region.beijing)
+                    .tag(QwenTranslationClient.Config.Region.beijing)
                 Text(t("settings.translation.region.singapore"))
-                    .tag(TranslationClient.Config.Region.singapore)
+                    .tag(QwenTranslationClient.Config.Region.singapore)
             }
             .disabled(model.isRunning)
         } header: {

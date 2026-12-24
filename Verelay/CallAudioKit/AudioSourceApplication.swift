@@ -10,16 +10,16 @@ import Foundation
 /// inside the app bundle, and tapping the main process captures silence. The
 /// owner is therefore the outermost `.app` around the executable, which is
 /// where every nested helper lives.
-nonisolated public struct AudioProcessObject: Sendable, Equatable {
-    public let objectID: AudioObjectID
-    public let pid: pid_t
-    public let bundleID: String
-    public let ownerBundleID: String
-    public let ownerName: String?
-    public let isRunningInput: Bool
-    public let isRunningOutput: Bool
+nonisolated struct AudioProcessObject: Sendable, Equatable {
+    let objectID: AudioObjectID
+    let pid: pid_t
+    let bundleID: String
+    let ownerBundleID: String
+    let ownerName: String?
+    let isRunningInput: Bool
+    let isRunningOutput: Bool
 
-    public static func all() -> [AudioProcessObject] {
+    static func all() -> [AudioProcessObject] {
         AudioObject.objectList(
             AudioObjectID(kAudioObjectSystemObject),
             kAudioHardwarePropertyProcessObjectList
@@ -43,7 +43,7 @@ nonisolated public struct AudioProcessObject: Sendable, Equatable {
     }
 
     /// Every process object rendering for `bundleID`, including nested helpers.
-    public static func owned(by bundleID: String) -> [AudioProcessObject] {
+    static func owned(by bundleID: String) -> [AudioProcessObject] {
         all().filter { $0.ownerBundleID == bundleID }
     }
 }
@@ -89,14 +89,14 @@ nonisolated enum AppOwnership {
 /// A running application whose output Core Audio can expose through a process
 /// tap. The bundle identifier is the owning app's and is stable across
 /// relaunches; helper bundle IDs and object ids are resolved per session.
-nonisolated public struct AudioSourceApplication: Identifiable, Hashable, Sendable {
-    public let bundleID: String
-    public let name: String
-    public let isProducingAudio: Bool
+nonisolated struct AudioSourceApplication: Identifiable, Hashable, Sendable {
+    let bundleID: String
+    let name: String
+    let isProducingAudio: Bool
 
-    public var id: String { bundleID }
+    var id: String { bundleID }
 
-    public static func available() -> [AudioSourceApplication] {
+    static func available() -> [AudioSourceApplication] {
         let ownBundleID = Bundle.main.bundleIdentifier
         var byBundleID: [String: AudioSourceApplication] = [:]
 
@@ -130,7 +130,7 @@ nonisolated public struct AudioSourceApplication: Identifiable, Hashable, Sendab
     /// The bundle IDs a tap must follow to hear `bundleID`: the app itself and
     /// every helper currently rendering for it. The tap restores these by
     /// bundle ID when processes relaunch, so pids never need tracking.
-    public static func tapBundleIDs(for bundleID: String) -> [String] {
+    static func tapBundleIDs(for bundleID: String) -> [String] {
         var ids = [bundleID]
         for process in AudioProcessObject.owned(by: bundleID) where !ids.contains(process.bundleID) {
             ids.append(process.bundleID)

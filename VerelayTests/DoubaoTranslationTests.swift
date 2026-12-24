@@ -155,7 +155,7 @@ struct DoubaoProtocolTests {
 struct DoubaoConfigTests {
     private func config(
         target: String? = "en", wantsAudio: Bool = true,
-        voice: TranslationClient.Config.Voice = .preset, preset: String = ""
+        voice: TranslationVoice = .preset, preset: String = ""
     ) -> DoubaoTranslationClient.Config {
         .init(appID: "app", accessToken: "token", sourceLanguage: "zh",
               targetLanguage: target, wantsAudio: wantsAudio, voice: voice,
@@ -220,9 +220,9 @@ struct DoubaoConfigTests {
 /// Collects what the client reports, from whichever queue it reports on.
 private final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
-    private var events: [TranslationClient.Event] = []
-    func append(_ event: TranslationClient.Event) { lock.lock(); events.append(event); lock.unlock() }
-    var all: [TranslationClient.Event] { lock.lock(); defer { lock.unlock() }; return events }
+    private var events: [TranslationEvent] = []
+    func append(_ event: TranslationEvent) { lock.lock(); events.append(event); lock.unlock() }
+    var all: [TranslationEvent] { lock.lock(); defer { lock.unlock() }; return events }
 
     /// The identified text events, as "item:kind:text".
     var segments: [String] {

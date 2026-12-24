@@ -1,4 +1,3 @@
-import os
 import AppKit
 import Foundation
 import Network
@@ -12,73 +11,33 @@ import Network
 ///
 /// One client handles one direction. A call needs two: the far end translated
 /// into the user's language, and the user translated into the far end's.
-nonisolated public final class TranslationClient: NSObject, @unchecked Sendable {
-    public struct Config: Sendable {
-        public var apiKey: String
-        public var workspaceID: String
-        public var region: Region
+nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
+    struct Config: Sendable {
+        var apiKey: String
+        var workspaceID: String
+        var region: Region
         /// Language to translate into, e.g. "zh", "en". See the model's
         /// supported-language table.
         ///
         /// nil omits the translation configuration. Callers may display only
         /// ASR, but omission does not disable the service's default translation.
-        public var targetLanguage: String?
+        var targetLanguage: String?
         /// qwen3.5 source language; qwen3.8 always detects it automatically.
-        public var sourceLanguage: String?
+        var sourceLanguage: String?
         /// Synthesised speech of the translation. Off by default: playing it
         /// during a call feeds back into the microphone.
-        public var wantsAudio: Bool
+        var wantsAudio: Bool
         /// Term overrides, source term to preferred translation.
-        public var phrases: [String: String]
+        var phrases: [String: String]
         /// Whose voice the synthesised translation speaks in. Only has an
         /// effect when `wantsAudio` is on, since it is the audio it shapes.
-        public var voice: Voice
-        /// The service can speak the translation in the speaker's own voice
-        /// rather than a stock one.
-        ///
-        /// Available through q3.5's session schema. q3.8 uses a different
-        /// schema and does not document live voice cloning.
-        public enum Voice: Sendable, Equatable {
-            /// The stock voice, `Tina`. No clone fields are sent at all.
-            case preset
-            /// Clone once at the top of the session and reuse that timbre.
-            /// Suits one speaker holding the floor.
-            case cloneOnce
-            /// Re-clone before every reply, so the timbre tracks whoever is
-            /// currently talking. Suits two or more speakers on one stream.
-            case cloneEachReply
-            /// A timbre cloned ahead of time through the voice-cloning API,
-            /// named by its `qwen-translate-vc-…` ID.
-            case cloned(id: String)
-
-            /// The `frequency` the service expects, or nil for `.preset`,
-            /// which sends no clone configuration.
-            var frequency: String? {
-                switch self {
-                case .preset: return nil
-                case .cloneOnce: return "once"
-                case .cloneEachReply: return "always"
-                case .cloned: return "never"
-                }
-            }
-
-            /// The `voice` field. Server-side cloning requires the literal
-            /// `default`; a pre-cloned timbre names itself.
-            var name: String? {
-                switch self {
-                case .preset: return nil
-                case .cloneOnce, .cloneEachReply: return "default"
-                case .cloned(let id): return id
-                }
-            }
-        }
-
-        public enum Region: String, Sendable {
+        var voice: TranslationVoice
+        enum Region: String, Sendable {
             case beijing = "cn-beijing"
             case singapore = "ap-southeast-1"
         }
 
-        public init(
+        init(
             apiKey: String,
             workspaceID: String,
             region: Region = .beijing,
@@ -86,7 +45,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             sourceLanguage: String? = nil,
             wantsAudio: Bool = false,
             phrases: [String: String] = [:],
-            voice: Voice = .preset
+            voice: TranslationVoice = .preset
         ) {
             self.apiKey = apiKey
             self.workspaceID = workspaceID
@@ -98,7 +57,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             self.voice = voice
         }
 
-        var modelID: String { TranslationClient.model }
+        var modelID: String { QwenTranslationClient.model }
 
         var sessionUpdate: [String: Any] {
             var translation: [String: Any]?
@@ -141,60 +100,12 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         }
     }
 
-    public static let model = "qwen3.8-livetranslate-flash-realtime"
+    static let model = "qwen3.8-livetranslate-flash-realtime"
 
     /// Read once: `ProcessInfo.environment` builds a fresh dictionary on
     /// every access, and this is checked for every inbound frame.
     private static let tracesFrames =
         ProcessInfo.processInfo.environment["CALLAUDIO_DEBUG"] != nil
-
-    public struct EventIdentity: Sendable, Hashable {
-        public var streamID: String
-        public var itemID: String?
-        public var responseID: String?
-        public var audioMS: Int?
-        public init(streamID: String, itemID: String? = nil, responseID: String? = nil, audioMS: Int? = nil) {
-            self.streamID = streamID; self.itemID = itemID
-            self.responseID = responseID; self.audioMS = audioMS
-        }
-    }
-
-    public enum Event: Sendable {
-        indirect case identified(EventIdentity, Event)
-        case itemLinked(output: String, source: String)
-        case responseFinished(String)
-        case responseOpened
-        case streamStarted(String)
-
-        var payload: Event {
-            if case .identified(_, let event) = self { return event.payload }
-            return self
-        }
-
-        /// Cumulative source-language transcript; replaces what came before.
-        /// Only older models emit this; q3.8 sends `transcriptDelta`.
-        case transcript(String)
-        /// True incremental source-language transcript, appended to what came
-        /// before.
-        case transcriptDelta(String)
-        /// Final source-language transcript for one utterance.
-        case transcriptComplete(String)
-        /// Cumulative translation; replaces what came before. Only older models
-        /// emit this; q3.8 sends `translationDelta`.
-        case translation(String)
-        /// True incremental translation text, appended to what came before.
-        case translationDelta(String)
-        /// Final translation for one utterance.
-        case translationComplete(String)
-        /// Synthesised audio, 24 kHz mono Int16, only when `wantsAudio`.
-        case audio(Data)
-        case audioComplete
-        case speechStarted
-        case speechStopped
-        case sessionReady
-        case finished
-        case failed(String)
-    }
 
     /// Mutable only so a session can fall back to the stock voice when the
     /// service rejects the cloned one; see `handleServiceError`. Every other
@@ -218,8 +129,6 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     private var pendingAudioBytes = 0
     private var finishContinuation: CheckedContinuation<Void, Never>?
     private var readyContinuations: [CheckedContinuation<Bool, Never>] = []
-    private var readyCallbacks: [@Sendable (Bool) -> Void] = []
-    private var finishCallbacks: [@Sendable () -> Void] = []
     private var isDead = false
     /// Set once teardown starts. The socket errors out on the parked
     /// `receive` as soon as it is cancelled, which is expected rather than a
@@ -355,7 +264,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     private var sweepTimer: DispatchSourceTimer?
     private let sweepQueue = DispatchQueue(label: "call-audio-bridge.keepalive")
 
-    public var onEvent: (@Sendable (Event) -> Void)?
+    var onEvent: (@Sendable (TranslationEvent) -> Void)?
     #if DEBUG
     /// Opt-in protocol trace for deterministic file replay; never enabled by UI.
     var onRawFrameForTesting: (@Sendable (String) -> Void)?
@@ -363,43 +272,14 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
 
     /// True once the socket has failed or been closed; callers should stop
     /// sending audio.
-    public var isFailed: Bool {
+    var isFailed: Bool {
         lock.lock(); defer { lock.unlock() }
         return isDead
     }
 
-    /// Callback form of `waitUntilReady`, for synchronous callers such as a
-    /// plain `main.swift` where Swift concurrency is not running.
-    public func whenReady(
-        timeout: TimeInterval = 15,
-        _ completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        if let settled = readyStateNow() { completion(settled); return }
-        lock.lock()
-        readyCallbacks.append(completion)
-        lock.unlock()
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-            [weak self] in
-            self?.resumeReady(false)
-        }
-    }
-
-    /// Callback form of `finish`, for the same reason.
-    public func finish(_ completion: @escaping @Sendable () -> Void) {
-        guard isRunningNow else { close(); completion(); return }
-        lock.lock()
-        finishCallbacks.append(completion)
-        lock.unlock()
-        send(["type": "session.finish"])
-        beginClosing()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
-            self?.resumeFinish()
-        }
-    }
-
     /// Waits for `session.updated`. Returns false if the connection failed
     /// first, so a caller can abort instead of streaming into a dead socket.
-    public func waitUntilReady(timeout: TimeInterval = 15) async -> Bool {
+    func waitUntilReady(timeout: TimeInterval = 15) async -> Bool {
         if let settled = readyStateNow() { return settled }
 
         return await withCheckedContinuation {
@@ -430,12 +310,9 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     private func resumeReady(_ ready: Bool) {
         lock.lock()
         let waiting = readyContinuations
-        let callbacks = readyCallbacks
         readyContinuations.removeAll()
-        readyCallbacks.removeAll()
         lock.unlock()
         for continuation in waiting { continuation.resume(returning: ready) }
-        for callback in callbacks { callback(ready) }
     }
 
     /// Marks the session as winding down so the socket errors that follow a
@@ -475,7 +352,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         scheduleReconnect(reason: reason)
     }
 
-    public init(config: Config, diagnosticLabel: String = "unspecified") {
+    init(config: Config, diagnosticLabel: String = "unspecified") {
         self.diagnosticLabel = diagnosticLabel
         self.config = config
         let callbackQueue = OperationQueue()
@@ -495,7 +372,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
 
     // MARK: - lifecycle
 
-    public func connect() {
+    func connect() {
         lock.lock()
         guard task == nil, !isRetired else { lock.unlock(); return }
         lastAudioAt = Date()
@@ -532,7 +409,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         let opened = generation
 
         let host = config.url.host ?? "?"
-        BridgeLog.socket.notice("connecting to \(host, privacy: .public)")
+        BridgeLog.socket.notice("connecting to \(host)")
         task.resume()
         // Both reach for `lock` themselves, so they run after the caller has
         // released it. Hopping off keeps `openLocked` free of a re-entrant
@@ -580,7 +457,8 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             stale?.cancel(with: .goingAway, reason: nil)
             if !wasDormant {
                 BridgeLog.socket.notice(
-                    "[\(self.diagnosticLabel, privacy: .public)] no audio for \(Int(Self.dormantAfter))s; leaving the socket closed until speech resumes (\(reason, privacy: .public))"
+                    "[\(self.diagnosticLabel)] no audio for \(Int(Self.dormantAfter))s; "
+                        + "leaving the socket closed until speech resumes (\(reason))"
                 )
             }
             return
@@ -601,7 +479,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             pow(2, Double(attempt - 1)) * 0.25
         )
         BridgeLog.socket.notice(
-            "reconnecting in \(String(format: "%.2f", delay), privacy: .public)s (attempt \(attempt, privacy: .public)): \(reason, privacy: .public)"
+            "reconnecting in \(String(format: "%.2f", delay))s (attempt \(attempt)): \(reason)"
         )
 
         sweepQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -676,7 +554,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         }
         if pongOverdue {
             BridgeLog.socket.error(
-                "[\(self.diagnosticLabel, privacy: .public)] no pong for \(Int(Self.pongTimeout))s"
+                "[\(self.diagnosticLabel)] no pong for \(Int(Self.pongTimeout))s"
             )
             markDead(reason: "no pong for \(Int(Self.pongTimeout))s")
             return
@@ -742,7 +620,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         lock.unlock()
         guard !skip else { return }
         BridgeLog.socket.notice(
-            "[\(self.diagnosticLabel, privacy: .public)] reopening: \(reason, privacy: .public)"
+            "[\(self.diagnosticLabel)] reopening: \(reason)"
         )
         markDead(reason: reason)
     }
@@ -830,7 +708,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
 
     /// Sends `session.finish` and waits for `session.finished` before closing.
     /// The service drops the last utterance if the socket closes without it.
-    public func finish() async {
+    func finish() async {
         guard isRunningNow else { close(); return }
 
         send(["type": "session.finish"])
@@ -848,7 +726,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         close()
     }
 
-    public func close() {
+    func close() {
         lock.lock()
         let task = self.task
         let timer = sweepTimer
@@ -899,12 +777,9 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     private func resumeFinish() {
         lock.lock()
         let continuation = finishContinuation
-        let callbacks = finishCallbacks
         finishContinuation = nil
-        finishCallbacks.removeAll()
         lock.unlock()
         continuation?.resume()
-        for callback in callbacks { callback() }
     }
 
     // MARK: - sending
@@ -914,7 +789,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         let sessionConfig = config.sessionUpdate
         let keys = sessionConfig.keys.sorted().joined(separator: ",")
         BridgeLog.socket.notice(
-            "session.update \(config.modelID, privacy: .public) sending keys: \(keys, privacy: .public)"
+            "session.update \(config.modelID) sending keys: \(keys)"
         )
         // Named on its own line because it is the one setting whose effect
         // the user feels on every subtitle, and the one most worth checking
@@ -931,7 +806,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     /// Audio that arrives between a drop and the reopened session is held in
     /// `reconnectBuffer` rather than discarded, so the sentence being spoken
     /// across the gap is still translated once the new socket is configured.
-    public func sendAudio(_ pcm: Data) {
+    func sendAudio(_ pcm: Data) {
         guard !pcm.isEmpty else { return }
         lock.lock()
         // No socket and not coming back: the client is retired, so this is
@@ -948,7 +823,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             reconnectBufferedBytes += pcm.count
             lock.unlock()
             BridgeLog.socket.notice(
-                "[\(self.diagnosticLabel, privacy: .public)] audio resumed; reopening dormant socket"
+                "[\(self.diagnosticLabel)] audio resumed; reopening dormant socket"
             )
             scheduleReconnect(reason: "audio resumed", immediately: true)
             return
@@ -987,7 +862,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             // itself otherwise becomes the problem.
             if shouldLog {
                 BridgeLog.socket.error(
-                    "handshake audio queue capped at \(depth, privacy: .public) bytes; discarding oldest audio"
+                    "handshake audio queue capped at \(depth) bytes; discarding oldest audio"
                 )
             }
             return
@@ -1101,7 +976,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         guard isCurrent(generation) else { return }
         guard !isClosingNow else { markDead(); return }
         BridgeLog.socket.error(
-            "send failed: \(error.localizedDescription, privacy: .public)"
+            "send failed: \(error.localizedDescription)"
         )
         // Not reported as a session failure: the socket is about to be
         // reopened, and a red status for a drop the user never notices would
@@ -1128,7 +1003,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             case .failure(let error):
                 guard !self.isClosingNow else { self.markDead(); return }
                 BridgeLog.socket.error(
-                    "receive failed: \(error.localizedDescription, privacy: .public)"
+                    "receive failed: \(error.localizedDescription)"
                 )
                 self.markDead(reason: "receive failed: \(error.localizedDescription)")
             case .success(let message):
@@ -1159,7 +1034,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             // a running session can actually be read.
             let frame = String(text.prefix(600))
             FileHandle.standardError.write(Data("<< \(frame)\n".utf8))
-            BridgeLog.socket.notice("<< \(frame, privacy: .public)")
+            BridgeLog.socket.notice("<< \(frame)")
         }
         guard let data = text.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: data)
@@ -1176,11 +1051,11 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             eventIDOrder.append(id)
             if eventIDOrder.count > 4096 { receivedEventIDs.remove(eventIDOrder.removeFirst()) }
         }
-        let identity = EventIdentity(streamID: streamID,
+        let identity = TranslationEvent.Identity(streamID: streamID,
             itemID: event["item_id"] as? String,
             responseID: event["response_id"] as? String,
             audioMS: (event["audio_start_ms"] ?? event["audio_end_ms"]) as? Int)
-        func emit(_ value: Event) {
+        func emit(_ value: TranslationEvent) {
             // Never discard server identity. Events missing IDs keep the legacy
             // path for compatibility; they are not guessed onto a known turn.
             if identity.itemID != nil || identity.responseID != nil {
@@ -1191,7 +1066,10 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         for link in itemLinks.observe(type: type, event: event) {
             onEvent?(.identified(.init(streamID: streamID, itemID: link.output),
                 .itemLinked(output: link.output, source: link.source)))
-            BridgeLog.socket.notice("[\(self.diagnosticLabel, privacy: .public)] verified segment link stream=\(self.streamID, privacy: .public) output=\(link.output, privacy: .public) source=\(link.source, privacy: .public)")
+            BridgeLog.socket.notice(
+                "[\(self.diagnosticLabel)] verified segment link "
+                    + "stream=\(self.streamID) output=\(link.output) source=\(link.source)"
+            )
         }
         switch type {
         case "conversation.item.created", "response.output_item.added", "response.output_item.done":
@@ -1202,7 +1080,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
                 let outputs = response["output"] as? [[String: Any]] ?? []
                 for item in outputs {
                     guard let itemID = item["id"] as? String else { continue }
-                    let context = EventIdentity(streamID: streamID, itemID: itemID, responseID: id)
+                    let context = TranslationEvent.Identity(streamID: streamID, itemID: itemID, responseID: id)
                     for part in item["content"] as? [[String: Any]] ?? [] {
                         if let value = (part["transcript"] ?? part["text"]) as? String, !value.isEmpty {
                             onEvent?(.identified(context, .translationComplete(value)))
@@ -1211,7 +1089,10 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
                     onEvent?(.identified(context, .responseFinished(status)))
                 }
                 onEvent?(.identified(.init(streamID: streamID, responseID: id), .responseFinished(status)))
-                BridgeLog.socket.notice("[\(self.diagnosticLabel, privacy: .public)] response ended stream=\(self.streamID, privacy: .public) id=\(id, privacy: .public) status=\(status, privacy: .public)")
+                BridgeLog.socket.notice(
+                    "[\(self.diagnosticLabel)] response ended "
+                        + "stream=\(self.streamID) id=\(id) status=\(status)"
+                )
             }
         case "response.created":
             if let response = event["response"] as? [String: Any], let id = response["id"] as? String {
@@ -1221,7 +1102,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
              "input_audio_buffer.committed", "rate_limits.updated":
             // Named individually so the catch-all below stays meaningful:
             // these are routine and carry nothing the subtitles need.
-            BridgeLog.socket.notice("server event: \(type, privacy: .public)")
+            BridgeLog.socket.notice("server event: \(type)")
 
         case "session.created":
             itemLinks = ServerItemLinks()
@@ -1237,7 +1118,7 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             let defaults = (event["session"] as? [String: Any])
                 .map { $0.keys.sorted().joined(separator: ",") } ?? "?"
             BridgeLog.socket.notice(
-                "session.created; server session keys: \(defaults, privacy: .public)"
+                "session.created; server session keys: \(defaults)"
             )
 
         case "session.updated":
@@ -1263,7 +1144,10 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             if let accepted {
                 let detectionType = accepted["type"] as? String ?? "unknown"
                 let silence = (accepted["silence_duration_ms"] as? Int).map(String.init) ?? "not reported"
-                BridgeLog.socket.notice("[\(self.diagnosticLabel, privacy: .public)] segmentation echoed: model=\(currentConfig.modelID, privacy: .public) type=\(detectionType, privacy: .public) silence_ms=\(silence, privacy: .public)")
+                BridgeLog.socket.notice(
+                    "[\(self.diagnosticLabel)] segmentation echoed: "
+                        + "model=\(currentConfig.modelID) type=\(detectionType) silence_ms=\(silence)"
+                )
                 if detectionType != requestedType {
                     BridgeLog.socket.error("service segmentation type differs from request")
                 }
@@ -1294,11 +1178,12 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             let queued = pendingAudio.count
             lock.unlock()
             BridgeLog.socket.notice(
-                "session.updated; flushing \(queued, privacy: .public) queued buffers\(wasReconnect ? " (after reconnect, \(carried.count) carried)" : "", privacy: .public)"
+                "session.updated; flushing \(queued) queued "
+                    + "buffers\(wasReconnect ? " (after reconnect, \(carried.count) carried)" : "")"
             )
             if let recovery {
                 BridgeLog.socket.notice(
-                    "[\(self.diagnosticLabel, privacy: .public)] recovered in \(String(format: "%.2f", recovery), privacy: .public)s"
+                    "[\(self.diagnosticLabel)] recovered in \(String(format: "%.2f", recovery))s"
                 )
             }
             emit(.sessionReady)
@@ -1352,11 +1237,17 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
             emit(.audioComplete)
 
         case "input_audio_buffer.speech_started":
-            BridgeLog.socket.notice("[\(self.diagnosticLabel, privacy: .public)] speech started stream=\(self.streamID, privacy: .public) item=\(identity.itemID ?? "?", privacy: .public) audio_ms=\(identity.audioMS ?? -1)")
+            BridgeLog.socket.notice(
+                "[\(self.diagnosticLabel)] speech started stream=\(self.streamID) "
+                    + "item=\(identity.itemID ?? "?") audio_ms=\(identity.audioMS ?? -1)"
+            )
             emit(.speechStarted)
 
         case "input_audio_buffer.speech_stopped":
-            BridgeLog.socket.notice("[\(self.diagnosticLabel, privacy: .public)] speech stopped stream=\(self.streamID, privacy: .public) item=\(identity.itemID ?? "?", privacy: .public) audio_ms=\(identity.audioMS ?? -1)")
+            BridgeLog.socket.notice(
+                "[\(self.diagnosticLabel)] speech stopped stream=\(self.streamID) "
+                    + "item=\(identity.itemID ?? "?") audio_ms=\(identity.audioMS ?? -1)"
+            )
             emit(.speechStopped)
 
         case "session.finished":
@@ -1376,13 +1267,13 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
         case "error":
             let message = (event["error"] as? [String: Any])?["message"] as? String
                 ?? text
-            BridgeLog.socket.error("service error: \(message, privacy: .public)")
+            BridgeLog.socket.error("service error: \(message)")
             handleServiceError(message)
 
         default:
             // An event the parser does not know is indistinguishable from a
             // dead socket at the UI, so name it rather than dropping it.
-            BridgeLog.socket.notice("unhandled event: \(type, privacy: .public)")
+            BridgeLog.socket.notice("unhandled event: \(type)")
         }
     }
 
@@ -1446,4 +1337,28 @@ nonisolated public final class TranslationClient: NSObject, @unchecked Sendable 
     /// expectation in terms of the same budget rather than a copied literal.
     static var reconnectBufferBytesForTesting: Int { reconnectBufferBytes }
     #endif
+}
+
+/// How the service is asked for each voice.
+nonisolated extension TranslationVoice {
+    /// The `frequency` the service expects, or nil for `.preset`,
+    /// which sends no clone configuration.
+    var frequency: String? {
+        switch self {
+        case .preset: return nil
+        case .cloneOnce: return "once"
+        case .cloneEachReply: return "always"
+        case .cloned: return "never"
+        }
+    }
+
+    /// The `voice` field. Server-side cloning requires the literal
+    /// `default`; a pre-cloned timbre names itself.
+    var name: String? {
+        switch self {
+        case .preset: return nil
+        case .cloneOnce, .cloneEachReply: return "default"
+        case .cloned(let id): return id
+        }
+    }
 }

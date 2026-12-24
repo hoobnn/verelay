@@ -5,13 +5,13 @@ import Testing
 @testable import Verelay
 
 nonisolated private final class EventInbox: @unchecked Sendable {
-    let values = Mutex<[TranslationClient.Event]>([])
+    let values = Mutex<[TranslationEvent]>([])
 }
 
 @MainActor
 private final class ServerFixture {
     let model = SubtitleModel()
-    let client = TranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture", targetLanguage: "zh"))
+    let client = QwenTranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture", targetLanguage: "zh"))
     let events = EventInbox()
 
     init() {
@@ -44,7 +44,7 @@ private final class ServerFixture {
 @MainActor
 struct ServerSegmentationTests {
     @Test func cloneConfigurationMustBeConfirmedAtNestedOutput() throws {
-        let client = TranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture",
+        let client = QwenTranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture",
             targetLanguage: "zh", wantsAudio: true, voice: .cloneEachReply))
         let inbox = EventInbox()
         client.onEvent = { event in inbox.values.withLock { $0.append(event) } }
@@ -60,7 +60,7 @@ struct ServerSegmentationTests {
     }
 
     @Test func missingCloneIsReportedInsteadOfSilentVoiceFallback() throws {
-        let client = TranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture",
+        let client = QwenTranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture",
             targetLanguage: "zh", wantsAudio: true, voice: .cloneEachReply))
         let inbox = EventInbox()
         client.onEvent = { event in inbox.values.withLock { $0.append(event) } }
@@ -241,8 +241,8 @@ struct ResponseAudioRoutingTests {
         try player.start(device: nil)
         defer { player.stop() }
         let router = ResponseAudioRouter(player: player)
-        let a = TranslationClient.EventIdentity(streamID: "s", itemID: "oa", responseID: "a")
-        let b = TranslationClient.EventIdentity(streamID: "s", itemID: "ob", responseID: "b")
+        let a = TranslationEvent.Identity(streamID: "s", itemID: "oa", responseID: "a")
+        let b = TranslationEvent.Identity(streamID: "s", itemID: "ob", responseID: "b")
         router.accept(a, event: .audio(Data(repeating: 0, count: 4800)))
         router.accept(b, event: .audio(Data(repeating: 0, count: 9600)))
         #expect(router.activeResponseForTesting == "s/a")
@@ -260,8 +260,8 @@ struct ResponseAudioRoutingTests {
         try player.start(device: nil)
         defer { player.stop() }
         let router = ResponseAudioRouter(player: player)
-        let a = TranslationClient.EventIdentity(streamID: "s", responseID: "a")
-        let b = TranslationClient.EventIdentity(streamID: "s", responseID: "b")
+        let a = TranslationEvent.Identity(streamID: "s", responseID: "a")
+        let b = TranslationEvent.Identity(streamID: "s", responseID: "b")
         router.accept(a, event: .responseOpened)
         router.accept(b, event: .responseOpened)
         router.accept(b, event: .audio(Data(repeating: 0, count: 9600)))
@@ -278,8 +278,8 @@ struct ResponseAudioRoutingTests {
         try player.start(device: nil)
         defer { player.stop() }
         let router = ResponseAudioRouter(player: player)
-        let a = TranslationClient.EventIdentity(streamID: "s", responseID: "a")
-        let b = TranslationClient.EventIdentity(streamID: "s", responseID: "b")
+        let a = TranslationEvent.Identity(streamID: "s", responseID: "a")
+        let b = TranslationEvent.Identity(streamID: "s", responseID: "b")
         router.accept(a, event: .audio(Data(repeating: 0, count: 4800)))
         router.accept(b, event: .audio(Data(repeating: 0, count: 9600)))
         router.accept(a, event: .audioComplete)
@@ -297,8 +297,8 @@ struct ResponseAudioRoutingTests {
         try player.start(device: nil)
         defer { player.stop() }
         let router = ResponseAudioRouter(player: player)
-        let a = TranslationClient.EventIdentity(streamID: "s", responseID: "a")
-        let b = TranslationClient.EventIdentity(streamID: "s", responseID: "b")
+        let a = TranslationEvent.Identity(streamID: "s", responseID: "a")
+        let b = TranslationEvent.Identity(streamID: "s", responseID: "b")
         router.accept(a, event: .responseOpened)
         router.accept(b, event: .responseOpened)
         router.accept(b, event: .audio(Data(repeating: 0, count: 4800)))
@@ -312,8 +312,8 @@ struct ResponseAudioRoutingTests {
         try player.start(device: nil)
         defer { player.stop() }
         let router = ResponseAudioRouter(player: player)
-        let a = TranslationClient.EventIdentity(streamID: "s", responseID: "a")
-        let b = TranslationClient.EventIdentity(streamID: "s", responseID: "b")
+        let a = TranslationEvent.Identity(streamID: "s", responseID: "a")
+        let b = TranslationEvent.Identity(streamID: "s", responseID: "b")
         router.accept(a, event: .audio(Data(repeating: 0, count: 4800)))
         router.accept(b, event: .audio(Data(repeating: 0, count: 9600)))
         router.accept(b, event: .responseFinished("incomplete"))

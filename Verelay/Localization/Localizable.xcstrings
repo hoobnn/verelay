@@ -426,23 +426,6 @@
         }
       }
     },
-    "agent.noVoice" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The AI agent needs a trained or preset voice ID"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "AI 代聊需要声音复刻音色 ID 或预置音色 ID"
-          }
-        }
-      }
-    },
     "agent.outputMuted" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -647,23 +630,6 @@
         }
       }
     },
-    "agent.realtime.training.emptyID" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enter a voice ID."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请输入音色 ID。"
-          }
-        }
-      }
-    },
     "agent.realtime.training.en" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -728,40 +694,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "录音语言"
-          }
-        }
-      }
-    },
-    "agent.realtime.training.missingCredentials" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Doubao speech credentials are missing."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "尚未配置豆包语音凭据。"
-          }
-        }
-      }
-    },
-    "agent.realtime.training.noSample" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a recording first."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请先选择录音。"
           }
         }
       }
@@ -1119,23 +1051,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "录音文件超过 10 MB，请选择较小的样音。"
-          }
-        }
-      }
-    },
-    "agent.realtime.training.unknownQuota" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The service did not return a remaining attempt count."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "服务未返回剩余次数。"
           }
         }
       }
@@ -1684,23 +1599,6 @@
         }
       }
     },
-    "app.name" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verelay"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verelay"
-          }
-        }
-      }
-    },
     "audio.backlog" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -1935,23 +1833,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "会话结束"
-          }
-        }
-      }
-    },
-    "diagnostics.file.noCredentials" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "API Key and workspace ID are not configured"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "未配置 API Key 与业务空间 ID"
           }
         }
       }
@@ -2802,23 +2683,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "当前翻译服务不支持所选语言。豆包同声传译支持中文、英语、日语、法语、德语和西班牙语，且其中一方必须是中文或英语。"
-          }
-        }
-      }
-    },
-    "error.unsupportedOS" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Process taps require macOS 14.2 or later"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "进程 tap 需要 macOS 14.2 或更高版本"
           }
         }
       }
@@ -3810,40 +3674,6 @@
         }
       }
     },
-    "settings.display.footer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "These change only how subtitles are drawn, not what is recognised or translated, and can be adjusted mid-call."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这些设置只改变字幕的显示方式，不影响识别与翻译，通话中也可随时调整。"
-          }
-        }
-      }
-    },
-    "settings.display.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Subtitle display"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "字幕显示"
-          }
-        }
-      }
-    },
     "settings.doubao.accessToken" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4099,23 +3929,6 @@
         }
       }
     },
-    "settings.tab.display" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Display"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "显示"
-          }
-        }
-      }
-    },
     "settings.tab.general" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4167,23 +3980,6 @@
         }
       }
     },
-    "settings.translation.footer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Applies after the current session stops."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "停止当前会话后生效。"
-          }
-        }
-      }
-    },
     "settings.translation.languages" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4197,57 +3993,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "语言对"
-          }
-        }
-      }
-    },
-    "settings.translation.languages.current" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "I speak %1$@, they speak %2$@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "我说 %1$@，对方说 %2$@"
-          }
-        }
-      }
-    },
-    "settings.translation.languages.footer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The pair is set in the subtitle window and kept across launches. Reset it here if it was stored wrong."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "语言对在字幕窗口设置，并在重启后保留。如果存错了，可以在这里恢复默认。"
-          }
-        }
-      }
-    },
-    "settings.translation.languages.reset" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Reset to Chinese / English"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "恢复为中文 / 英文"
           }
         }
       }
@@ -4405,23 +4150,6 @@
         }
       }
     },
-    "settings.voice.currentInput" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Call reads its microphone from"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "通话的麦克风来自"
-          }
-        }
-      }
-    },
     "settings.voice.currentInput.unknown" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4435,23 +4163,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "未知"
-          }
-        }
-      }
-    },
-    "settings.voice.device" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Play into"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "播放到"
           }
         }
       }
@@ -4486,40 +4197,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "不播报，只显示字幕"
-          }
-        }
-      }
-    },
-    "settings.voice.footer" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Both directions of the call are always translated and subtitled. This only decides whether your side is also spoken aloud, and where. Continuity relay takes your side of the call from the system default input, so the far end hears the translation only if it is played into a loopback device that is also the default input."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "通话双向始终翻译并显示字幕。这里只决定你这一侧要不要同时播报、播到哪里。接力通话从系统默认输入设备读取你这一侧的声音，所以只有播到一个同时被设为默认输入的回环设备，对方才听得到译文。"
-          }
-        }
-      }
-    },
-    "settings.voice.howto" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Install a loopback device, set it as the default input in Sound settings, then pick it above."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "安装回环设备，在「声音」设置里把它设为默认输入，然后在上面选中它。"
           }
         }
       }
@@ -4622,23 +4299,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "当前未采集你的声音。"
-          }
-        }
-      }
-    },
-    "settings.voice.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Speaking my translation"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "播报我的译文"
           }
         }
       }

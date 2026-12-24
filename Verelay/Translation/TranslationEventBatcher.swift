@@ -5,17 +5,17 @@ import Foundation
 /// frame. Audio bypasses the batch entirely and goes straight to playback.
 nonisolated final class TranslationEventBatcher: @unchecked Sendable {
     private let queue: DispatchQueue
-    private let deliver: @Sendable ([TranslationClient.Event]) -> Void
+    private let deliver: @Sendable ([TranslationEvent]) -> Void
     private let deliverAudio: @Sendable (Data) -> Void
-    private let audioEvent: @Sendable (TranslationClient.Event) -> Void
-    private var pending: [TranslationClient.Event] = []
+    private let audioEvent: @Sendable (TranslationEvent) -> Void
+    private var pending: [TranslationEvent] = []
     private var scheduled = false
 
     init(
         label: String,
-        deliver: @escaping @Sendable ([TranslationClient.Event]) -> Void,
+        deliver: @escaping @Sendable ([TranslationEvent]) -> Void,
         deliverAudio: @escaping @Sendable (Data) -> Void,
-        audioEvent: @escaping @Sendable (TranslationClient.Event) -> Void = { _ in }
+        audioEvent: @escaping @Sendable (TranslationEvent) -> Void = { _ in }
     ) {
         queue = DispatchQueue(label: label, qos: .userInitiated)
         self.deliver = deliver
@@ -23,7 +23,7 @@ nonisolated final class TranslationEventBatcher: @unchecked Sendable {
         self.audioEvent = audioEvent
     }
 
-    func submit(_ event: TranslationClient.Event) {
+    func submit(_ event: TranslationEvent) {
         audioEvent(event)
         if case .audio(let data) = event.payload {
             if case .identified = event { return }
@@ -44,7 +44,7 @@ nonisolated final class TranslationEventBatcher: @unchecked Sendable {
         }
     }
 
-    private func isTerminal(_ event: TranslationClient.Event) -> Bool {
+    private func isTerminal(_ event: TranslationEvent) -> Bool {
         switch event.payload {
         case .transcriptComplete, .translationComplete, .failed,
              .finished, .sessionReady, .responseFinished, .itemLinked, .streamStarted:
@@ -127,7 +127,7 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         player?.enqueueStagedOriginal(buffer)
     }
 
-    func audioEvent(_ event: TranslationClient.Event, token: Int? = nil) {
+    func audioEvent(_ event: TranslationEvent, token: Int? = nil) {
         lock.lock()
         guard token == nil || token == generation else { lock.unlock(); return }
         let player = self.player

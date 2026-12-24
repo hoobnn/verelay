@@ -385,7 +385,7 @@ struct CaptureConversionTests {
     /// blocks becomes 40 ms chunks of 16 kHz mono Int16 at the same pitch
     /// and duration, in order.
     @Test func capturePathProducesPacedSixteenKilohertzChunks() throws {
-        let client = TranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "en"))
+        let client = QwenTranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "en"))
         client.simulateDropForTesting()
         let path = SubtitleModel.AudioPath(direction: .local)
         path.install(client: client)

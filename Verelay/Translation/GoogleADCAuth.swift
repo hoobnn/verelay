@@ -76,7 +76,8 @@ actor GoogleADCAuth {
             case .missingFields:
                 "ADC file is missing client_id, client_secret, or refresh_token."
             case .missingProject:
-                "No Google Cloud project configured. Set a Project ID in Settings or run `gcloud auth application-default set-quota-project`."
+                "No Google Cloud project configured. Set a Project ID in Settings "
+                    + "or run `gcloud auth application-default set-quota-project`."
             case .networkError:
                 "OAuth token request failed due to a network error."
             case .invalidResponse:

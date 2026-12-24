@@ -12,7 +12,7 @@ import Foundation
 /// and replaces them. Times are on the source audio's clock, and a clause's
 /// translation starts at the same time as the clause.
 nonisolated struct DoubaoSegmenter {
-    typealias Event = TranslationClient.Event
+    typealias Event = TranslationEvent
 
     /// A silence this long ends the card even mid-sentence. The service also
     /// reports silence itself, first after two seconds.

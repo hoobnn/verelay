@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 /// Streams the first response immediately. Interleaved later responses wait
 /// until its audio is complete and actually drained, so PCM never interleaves.
@@ -27,7 +26,7 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
         }
     }
 
-    func accept(_ identity: TranslationClient.EventIdentity, event: TranslationClient.Event) {
+    func accept(_ identity: TranslationEvent.Identity, event: TranslationEvent) {
         queue.sync {
             if case .itemLinked(let output, let source) = event {
                 if outputSources.count >= 2048 { outputSources.removeAll() }
@@ -54,7 +53,10 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                 if reported.insert(key).inserted, let output = identity.itemID,
                    let source = outputSources[identity.streamID + "/" + output],
                    let stopped = sourceStops[source] {
-                    BridgeLog.audio.notice("segment timing response=\(key, privacy: .public) source=\(source, privacy: .public) stop-event to first audio receipt=\(String(describing: stopped.duration(to: .now)), privacy: .public) (not hardware latency)")
+                    BridgeLog.audio.notice(
+                        "segment timing response=\(key) source=\(source) stop-event to first audio "
+                            + "receipt=\(String(describing: stopped.duration(to: .now))) (not hardware latency)"
+                    )
                 }
                 let playingBytes = Int((player?.queuedTranslationSeconds ?? 0) * 48_000)
                 guard pendingBytes + playingBytes + data.count <= Self.budget else {

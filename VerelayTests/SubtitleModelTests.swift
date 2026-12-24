@@ -13,8 +13,8 @@ import Testing
 struct TranslationVoiceConfigTests {
     private func config(
         wantsAudio: Bool,
-        voice: TranslationClient.Config.Voice
-    ) -> TranslationClient.Config {
+        voice: TranslationVoice
+    ) -> QwenTranslationClient.Config {
         .init(apiKey: "test", workspaceID: "test", targetLanguage: "zh",
               sourceLanguage: "en", wantsAudio: wantsAudio, voice: voice)
     }
@@ -22,7 +22,7 @@ struct TranslationVoiceConfigTests {
     @Test func selectedAppCloneKeepsQwen38AndPerReplyVoice() {
         let selected = config(wantsAudio: true, voice: .cloneEachReply)
         let session = selected.sessionUpdate
-        #expect(selected.modelID == TranslationClient.model)
+        #expect(selected.modelID == QwenTranslationClient.model)
         #expect(session["output_modalities"] as? [String] == ["text", "audio"])
         #expect(session["modalities"] == nil)
         #expect(session["turn_detection"] == nil)
@@ -41,7 +41,7 @@ struct TranslationVoiceConfigTests {
                 == "once")
 
         let textOnly = config(wantsAudio: false, voice: .cloneOnce)
-        #expect(textOnly.modelID == TranslationClient.model)
+        #expect(textOnly.modelID == QwenTranslationClient.model)
         #expect(textOnly.sessionUpdate["enable_voice_clone"] == nil)
         #expect(textOnly.sessionUpdate["output_modalities"] as? [String] == ["text"])
     }
@@ -1309,8 +1309,8 @@ struct RunGroupingTests {
 /// that costs them the words that prompted it.
 struct ReconnectBufferTests {
 
-    private func makeClient() -> TranslationClient {
-        TranslationClient(config: .init(
+    private func makeClient() -> QwenTranslationClient {
+        QwenTranslationClient(config: .init(
             apiKey: "test", workspaceID: "test", targetLanguage: "en",
             sourceLanguage: "zh"
         ))
@@ -1353,7 +1353,7 @@ struct ReconnectBufferTests {
         let client = makeClient()
         client.simulateDropForTesting()
 
-        let budget = TranslationClient.reconnectBufferBytesForTesting
+        let budget = QwenTranslationClient.reconnectBufferBytesForTesting
         let chunk = 3_200
         // Twice the budget's worth, in order.
         for _ in 0..<((budget / chunk) * 2) {
@@ -1371,7 +1371,7 @@ struct ReconnectBufferTests {
         let client = makeClient()
         client.simulateDropForTesting()
 
-        let budget = TranslationClient.reconnectBufferBytesForTesting
+        let budget = QwenTranslationClient.reconnectBufferBytesForTesting
         let chunk = 3_200
         let newest = Data(repeating: 0xFF, count: chunk)
         for _ in 0..<((budget / chunk) + 4) {
@@ -1418,25 +1418,25 @@ struct ReconnectBufferTests {
 /// the qwen3.5 fields.
 struct SessionConfigTests {
     private func config(
-        voice: TranslationClient.Config.Voice = .preset,
+        voice: TranslationVoice = .preset,
         phrases: [String: String] = [:]
-    ) -> TranslationClient.Config {
+    ) -> QwenTranslationClient.Config {
         .init(apiKey: "test", workspaceID: "test", targetLanguage: "zh",
               sourceLanguage: "en", wantsAudio: voice != .preset,
               phrases: phrases, voice: voice)
     }
 
     private func turnDetection(
-        _ config: TranslationClient.Config
+        _ config: QwenTranslationClient.Config
     ) -> [String: Any]? {
         let audio = config.sessionUpdate["audio"] as? [String: Any]
         return (audio?["input"] as? [String: Any])?["turn_detection"] as? [String: Any]
     }
 
     @Test func allVoiceModesUseQwen38SpeakerDetection() {
-        for voice in [TranslationClient.Config.Voice.preset, .cloneOnce, .cloneEachReply] {
+        for voice in [TranslationVoice.preset, .cloneOnce, .cloneEachReply] {
             let current = config(voice: voice)
-            #expect(current.modelID == TranslationClient.model)
+            #expect(current.modelID == QwenTranslationClient.model)
             #expect(turnDetection(current)?["type"] as? String == "speaker_detection")
             #expect(turnDetection(current)?["threshold"] as? Double == 0.5)
             #expect(current.sessionUpdate["turn_detection"] == nil)
