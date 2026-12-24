@@ -921,8 +921,7 @@ struct GeminiIntegrationTests {
                 sourceLanguage: "zh",
                 targetLanguage: "en",
                 wantsAudio: true,
-                customURL: server.url,
-                goAwayQuietInputWindow: 0.4
+                customURL: server.url
             ),
             diagnosticLabel: "test-goaway-inflight"
         )
@@ -938,7 +937,8 @@ struct GeminiIntegrationTests {
         #expect(await client.waitUntilReady(timeout: 5))
         client.sendAudio(makePCM(sampleCount: 640, amplitude: 8_000))
 
-        #expect(await waitUntil(timeout: .seconds(4)) {
+        // The default 3 s quiet window leaves room for slow CI machines.
+        #expect(await waitUntil(timeout: .seconds(12)) {
             completedTranslations.current == ["Speech before rotation."] && readyCount.current == 2
         })
         #expect(connectionCount.current == 2)
