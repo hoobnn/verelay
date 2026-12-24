@@ -1,0 +1,191 @@
+import Foundation
+import Observation
+
+/// Backs the translation service settings: one editable draft per service,
+/// next to what the keychain holds, so looking at another service neither
+/// switches to it nor loses what was typed.
+@MainActor @Observable
+final class ProviderSettingsModel {
+    nonisolated struct Drafts: Equatable, Sendable {
+        var qwen = CredentialStore.Credentials(apiKey: "", workspaceID: "")
+        var doubao = CredentialStore.DoubaoCredentials(appID: "", accessToken: "")
+        var gemini = CredentialStore.GeminiCredentials()
+
+        func credentials(for provider: TranslationProvider) -> CredentialStore.ForProvider {
+            switch provider {
+            case .qwen: .qwen(.init(apiKey: qwen.apiKey.trimmed, workspaceID: qwen.workspaceID.trimmed))
+            case .doubao: .doubao(.init(
+                appID: doubao.appID.trimmed, accessToken: doubao.accessToken.trimmed,
+                speakerID: doubao.speakerID.trimmed, cloneSpeakerID: doubao.cloneSpeakerID
+            ))
+            case .gemini: .gemini(.init(
+                authMode: gemini.authMode, projectID: gemini.projectID.trimmed,
+                apiKey: gemini.apiKey.trimmed, voiceName: gemini.voiceName.trimmed,
+                echoTargetLanguage: gemini.echoTargetLanguage
+            ))
+            }
+        }
+
+        mutating func set(_ credentials: CredentialStore.ForProvider) {
+            switch credentials {
+            case .qwen(let value): qwen = value
+            case .doubao(let value): doubao = value
+            case .gemini(let value): gemini = value
+            }
+        }
+    }
+
+    /// The last thing done to a service's settings, shown beside the buttons.
+    enum Notice: Equatable {
+        case saved, cleared, keychainFailed
+        case testing, testPassed, testFailed(String)
+    }
+
+    var drafts = Drafts() {
+        didSet {
+            for provider in TranslationProvider.allCases
+            where drafts.credentials(for: provider) != oldValue.credentials(for: provider) {
+                notices[provider] = nil
+                tests.removeValue(forKey: provider)?.cancel()
+            }
+        }
+    }
+    private(set) var notices: [TranslationProvider: Notice] = [:]
+    /// Services whose saved settings are enough to start a session.
+    private(set) var configured: Set<TranslationProvider> = []
+    private(set) var isLoaded = false
+
+    private var saved = Drafts()
+    @ObservationIgnored private var tests: [TranslationProvider: Task<Void, Never>] = [:]
+
+    func isDirty(_ provider: TranslationProvider) -> Bool {
+        drafts.credentials(for: provider) != saved.credentials(for: provider)
+    }
+
+    /// Whether there is anything stored to clear.
+    func hasSaved(_ provider: TranslationProvider) -> Bool {
+        saved.credentials(for: provider) != Drafts().credentials(for: provider)
+            || (provider == .gemini && saved.gemini.keychainReadFailed)
+    }
+
+    /// Whether the draft has every required field.
+    func canSave(_ provider: TranslationProvider) -> Bool {
+        switch drafts.credentials(for: provider) {
+        case .qwen(let value): value.isComplete
+        case .doubao(let value): value.isComplete
+        case .gemini(let value): value.authMode == .vertexADC || !value.apiKey.isEmpty
+        }
+    }
+
+    /// Re-reads the keychain, keeping whatever is being edited.
+    func load() async {
+        let stored = await Task.detached(priority: .userInitiated) {
+            var drafts = Drafts()
+            drafts.qwen = CredentialStore.load()
+            drafts.doubao = CredentialStore.loadDoubao()
+            drafts.gemini = CredentialStore.loadStoredGemini()
+            return drafts
+        }.value
+        adopt(stored)
+        await refreshConfigured()
+        isLoaded = true
+    }
+
+    func adopt(_ stored: Drafts) {
+        var next = drafts
+        for provider in TranslationProvider.allCases where !isDirty(provider) {
+            next.set(stored.credentials(for: provider))
+        }
+        // The trained voice shares the Doubao item but is edited with the AI
+        // agent, so the stored one always wins.
+        next.doubao.cloneSpeakerID = stored.doubao.cloneSpeakerID
+        saved = stored
+        drafts = next
+    }
+
+    func save(_ provider: TranslationProvider) async {
+        let credentials = drafts.credentials(for: provider)
+        let ok = await Task.detached(priority: .userInitiated) {
+            switch credentials {
+            case .qwen(let value): return CredentialStore.save(value)
+            case .gemini(let value): return CredentialStore.saveGemini(value)
+            case .doubao(var value):
+                value.cloneSpeakerID = CredentialStore.loadDoubao().cloneSpeakerID
+                return CredentialStore.saveDoubao(value)
+            }
+        }.value
+        if ok { saved.set(credentials) }
+        notices[provider] = ok ? .saved : .keychainFailed
+        await refreshConfigured()
+    }
+
+    func revert(_ provider: TranslationProvider) {
+        drafts.set(saved.credentials(for: provider))
+    }
+
+    func clear(_ provider: TranslationProvider) async {
+        let ok = await Task.detached(priority: .userInitiated) {
+            switch provider {
+            case .qwen: CredentialStore.clear()
+            case .doubao: CredentialStore.clearDoubao()
+            case .gemini: CredentialStore.clearGemini()
+            }
+        }.value
+        if ok {
+            let empty = Drafts().credentials(for: provider)
+            saved.set(empty)
+            drafts.set(empty)
+        }
+        notices[provider] = ok ? .cleared : .keychainFailed
+        await refreshConfigured()
+    }
+
+    /// Opens a real session with the draft, saved or not, and closes it
+    /// without sending audio.
+    func test(_ provider: TranslationProvider, region: TranslationClient.Config.Region) {
+        tests[provider]?.cancel()
+        notices[provider] = .testing
+        let credentials = drafts.credentials(for: provider)
+        tests[provider] = Task {
+            let session = TranslationProvider.makeSession(
+                credentials: credentials, region: region,
+                sourceLanguage: "en", targetLanguage: "zh", wantsAudio: false,
+                diagnosticLabel: "settings-test"
+            )
+            let failure = FailureBox()
+            session.onEvent = { event in
+                if case .failed(let message) = event.payload { failure.set(message) }
+            }
+            session.connect()
+            let ready = await session.waitUntilReady(timeout: 15)
+            session.close()
+            guard !Task.isCancelled else { return }
+            notices[provider] = ready ? .testPassed
+                : .testFailed(failure.message ?? t("settings.provider.test.timeout"))
+            tests[provider] = nil
+        }
+    }
+
+    private func refreshConfigured() async {
+        let stored = saved
+        configured = await Task.detached(priority: .userInitiated) {
+            // An unreadable item is refused at start rather than guessed at.
+            Set(TranslationProvider.allCases.filter {
+                stored.credentials(for: $0).isComplete
+                    && !($0 == .gemini && stored.gemini.keychainReadFailed)
+            })
+        }.value
+    }
+
+    /// The failure arrives on the session's own queue.
+    private nonisolated final class FailureBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: String?
+        func set(_ message: String) { lock.withLock { value = value ?? message } }
+        var message: String? { lock.withLock { value } }
+    }
+}
+
+private extension String {
+    nonisolated var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}

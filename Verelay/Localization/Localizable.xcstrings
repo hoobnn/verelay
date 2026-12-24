@@ -211,13 +211,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The AI listens to the other side and answers in their language using the material below. Speak or press Take Over at any time. This mode currently supports Chinese and English and uses a realtime preset voice. Set your Doubao API key in Settings › Credentials; a separate chat model is not required. The realtime voice is configured separately. Taking over uses the translation voice, so the voice may change."
+            "value" : "The AI listens to the other side and answers in their language using the material below. Speak or press Take Over at any time. This mode currently supports Chinese and English and uses a realtime preset voice. Set your Doubao API key in Settings › Services; a separate chat model is not required. The realtime voice is configured separately. Taking over uses the translation voice, so the voice may change."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "AI 根据下面的资料直接听取对方语音，并用对方的语言应答。你随时开口或点「接管」即可介入。当前仅支持中文和英语，使用豆包实时预置音色。在 设置 › 凭据 中配置豆包 API Key，无需独立 Chat 模型。 实时音色独立设置；人工接管使用翻译音色，音色可能变化。"
+            "value" : "AI 根据下面的资料直接听取对方语音，并用对方的语言应答。你随时开口或点「接管」即可介入。当前仅支持中文和英语，使用豆包实时预置音色。在 设置 › 翻译服务 中配置豆包 API Key，无需独立 Chat 模型。 实时音色独立设置；人工接管使用翻译音色，音色可能变化。"
           }
         }
       }
@@ -500,13 +500,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Realtime speech requires a Doubao API Key; leave App ID empty in Credentials."
+            "value" : "Realtime speech requires a Doubao API Key; leave App ID empty in Services."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "实时语音需要新版豆包 API Key；请在凭据页将 App ID 留空。"
+            "value" : "实时语音需要新版豆包 API Key；请在「翻译服务」页将 App ID 留空。"
           }
         }
       }
@@ -585,13 +585,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save your Doubao speech API Key in Credentials first. This flow does not require an App ID."
+            "value" : "Save your Doubao speech API Key in Services first. This flow does not require an App ID."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先在「凭据」保存豆包语音 API Key。此流程不需要 App ID。"
+            "value" : "请先在「翻译服务」保存豆包语音 API Key。此流程不需要 App ID。"
           }
         }
       }
@@ -1197,13 +1197,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter a Doubao API key with Realtime Speech Model access in Settings › Credentials. This mode supports Chinese and English, with a preset or V3 cloned voice. No separate chat model is required. To clone your voice, use the training section below with voice and Voice Cloning access. Taking over uses the translation voice, so the voice may change."
+            "value" : "Enter a Doubao API key with Realtime Speech Model access in Settings › Services. This mode supports Chinese and English, with a preset or V3 cloned voice. No separate chat model is required. To clone your voice, use the training section below with voice and Voice Cloning access. Taking over uses the translation voice, so the voice may change."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在 设置 › 凭据 中填写已开通「实时语音大模型」的豆包 API Key。当前支持中文和英语，可用预置或 V3 复刻音色，无需另配 Chat 模型。复刻本人声音请在下方训练区操作，需另有音色服务和声音复刻权限；人工接管使用翻译音色，音色可能变化。"
+            "value" : "请在 设置 › 翻译服务 中填写已开通「实时语音大模型」的豆包 API Key。当前支持中文和英语，可用预置或 V3 复刻音色，无需另配 Chat 模型。复刻本人声音请在下方训练区操作，需另有音色服务和声音复刻权限；人工接管使用翻译音色，音色可能变化。"
           }
         }
       }
@@ -3731,13 +3731,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stored in the login keychain, never written to the project directory."
+            "value" : "Keys are stored only in this Mac's login keychain."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "存入登录钥匙串，不写入项目目录。"
+            "value" : "密钥只保存在本机的登录钥匙串中。"
           }
         }
       }
@@ -3789,23 +3789,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已保存"
-          }
-        }
-      }
-    },
-    "settings.credentials.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Model Studio Credentials"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "百炼凭据"
           }
         }
       }
@@ -3946,23 +3929,6 @@
         }
       }
     },
-    "settings.doubao.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Doubao Speech credentials"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "豆包语音凭据"
-          }
-        }
-      }
-    },
     "settings.doubao.speakerID" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4065,23 +4031,6 @@
         }
       }
     },
-    "settings.provider" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Translation service"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "翻译服务"
-          }
-        }
-      }
-    },
     "settings.provider.doubao" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4105,13 +4054,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alibaba Model Studio · Qwen LiveTranslate"
+            "value" : "Alibaba Cloud · Qwen3.8 LiveTranslate"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "阿里云百炼 · Qwen LiveTranslate"
+            "value" : "Qwen3.8 LiveTranslate"
           }
         }
       }
@@ -4122,13 +4071,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Translation and voice cloning both use Doubao Simultaneous Interpretation 2.0. The service splits source and translation into sentences; subtitles keep updating until each sentence ends."
+            "value" : "The service splits at clauses and Verelay joins them into sentences; a 2-second pause or a new speaker starts a new card"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "翻译和音色复刻均使用豆包同声传译 2.0。由服务端按句切分原文与译文，字幕在一句结束前持续更新。"
+            "value" : "服务端按短句切分，Verelay 合并成整句；停顿 2 秒或换人说话时另起一段"
           }
         }
       }
@@ -4146,40 +4095,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "断句"
-          }
-        }
-      }
-    },
-    "settings.segmentation.models" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Translation and voice cloning both use qwen3.8. The server detects speakers and segments speech automatically; text streams continuously before a segment ends."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "翻译和音色复刻均使用 qwen3.8。由服务端自动检测说话人并分段，文字在语音段结束前持续更新。"
-          }
-        }
-      }
-    },
-    "settings.tab.credentials" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Credentials"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "凭据"
           }
         }
       }
@@ -4224,13 +4139,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Service"
+            "value" : "Translation"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务"
+            "value" : "翻译"
           }
         }
       }
@@ -4384,23 +4299,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新加坡"
-          }
-        }
-      }
-    },
-    "settings.translation.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Service region"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "服务区域"
           }
         }
       }
@@ -5391,23 +5289,6 @@
         }
       }
     },
-    "ux.credentials.clear.message" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "You will need to enter your API key and workspace ID again before starting another session."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "再次开始会话前，需要重新填写 API Key 和工作空间 ID。"
-          }
-        }
-      }
-    },
     "ux.credentials.clear.title" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6281,13 +6162,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No usable Gemini credentials found. Run `gcloud auth application-default login`, or enter a Gemini API key in Settings › Credentials."
+            "value" : "No usable Gemini credentials found. Run `gcloud auth application-default login`, or enter a Gemini API key in Settings › Services."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未检测到可用的 Gemini 凭据，请运行 `gcloud auth application-default login`，或在「设置 › 凭据」填写 Gemini API Key"
+            "value" : "未检测到可用的 Gemini 凭据，请运行 `gcloud auth application-default login`，或在「设置 › 翻译服务」填写 Gemini API Key"
           }
         }
       }
@@ -6305,23 +6186,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Google · Gemini 4 Live Translate"
-          }
-        }
-      }
-    },
-    "settings.gemini.section" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gemini 4 Live Translate settings"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gemini 4 Live Translate 配置"
           }
         }
       }
@@ -6536,13 +6400,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Translation and instant voice replication use Google Gemini 4 Live Translate (continuous stream with silence-based card splits and 8 s tail drain)."
+            "value" : "The service does not split. Verelay cuts at sentence ends and matches source to translation; 2.5 seconds of silence closes the card"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "翻译与即时音色复刻均使用 Google Gemini 4 Live Translate（连续实时语音流，静默时自动切卡，静音门控保持 8 秒以排空句尾）。"
+            "value" : "服务端不分句，Verelay 按句末标点切分并对齐原文与译文；静默 2.5 秒时收尾"
           }
         }
       }
@@ -6559,7 +6423,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开启后使用 Gemini 4 Live Translate 默认即时音色复刻；关闭后使用凭据页指定的预置音色（默认 Fola）。"
+            "value" : "开启后使用 Gemini 4 Live Translate 默认即时音色复刻；关闭后使用「翻译服务」页指定的预置音色（默认 Fola）。"
           }
         }
       }
@@ -6815,6 +6679,465 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "转录模式不播报译声（Gemini 服务端仍会生成音频并计费）。"
+          }
+        }
+      }
+    },
+    "settings.tab.services" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Services"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "翻译服务"
+          }
+        }
+      }
+    },
+    "settings.provider.qwen.short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model Studio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "阿里云百炼"
+          }
+        }
+      }
+    },
+    "settings.provider.doubao.short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doubao"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "豆包"
+          }
+        }
+      }
+    },
+    "settings.provider.gemini.short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini"
+          }
+        }
+      }
+    },
+    "settings.provider.active" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In use"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用中"
+          }
+        }
+      }
+    },
+    "settings.provider.configured" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configured"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已配置"
+          }
+        }
+      }
+    },
+    "settings.provider.notConfigured" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not configured"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置"
+          }
+        }
+      }
+    },
+    "settings.provider.unsaved" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsaved changes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有未保存的修改"
+          }
+        }
+      }
+    },
+    "settings.provider.use" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use This Service"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用此服务"
+          }
+        }
+      }
+    },
+    "settings.provider.running" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop the current session to switch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止当前会话后才能切换"
+          }
+        }
+      }
+    },
+    "settings.provider.account" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账号"
+          }
+        }
+      }
+    },
+    "settings.provider.voice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translated speech"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "译声"
+          }
+        }
+      }
+    },
+    "settings.provider.about" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "About this service"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务说明"
+          }
+        }
+      }
+    },
+    "settings.provider.languages" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Languages"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语言"
+          }
+        }
+      }
+    },
+    "settings.provider.languages.qwen" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Any pair of the 8 languages in the menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "菜单中的 8 种语言任意互译"
+          }
+        }
+      }
+    },
+    "settings.provider.languages.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Any pair of the 8 languages in the menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "菜单中的 8 种语言任意互译"
+          }
+        }
+      }
+    },
+    "settings.provider.languages.doubao" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chinese, English, Japanese, French, German and Spanish; one side must be Chinese or English"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "中、英、日、法、德、西；其中一方须为中文或英文"
+          }
+        }
+      }
+    },
+    "settings.provider.languages.unsupported" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This service does not support the current language pair. Change it in the subtitle window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此服务不支持当前选择的语言对，请在字幕窗口更换语言。"
+          }
+        }
+      }
+    },
+    "settings.provider.test" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Test Connection"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试连接"
+          }
+        }
+      }
+    },
+    "settings.provider.testing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Testing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在测试"
+          }
+        }
+      }
+    },
+    "settings.provider.test.passed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接正常"
+          }
+        }
+      }
+    },
+    "settings.provider.test.timeout" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No connection within 15 seconds. Check the network and credentials."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "15 秒内没有连上，请检查网络和凭据"
+          }
+        }
+      }
+    },
+    "settings.provider.revert" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revert"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还原"
+          }
+        }
+      }
+    },
+    "settings.provider.clear.message" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The %@ credentials and options saved on this Mac will be deleted. You will need to enter them again to use this service."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将删除保存在本机的%@凭据和选项，再次使用前需要重新填写。"
+          }
+        }
+      }
+    },
+    "settings.segmentation.qwen" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The service detects speakers and splits their speech"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "由服务端识别说话人并分段"
+          }
+        }
+      }
+    },
+    "settings.voice.clone.footer.doubao" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When on, translations use each speaker's own voice, or your trained voice for your side if you have one. When off, the preset voice set in Services is used."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启后，译文用说话人自己的音色播放；你这一侧如已训练复刻音色，则使用该音色。关闭后使用「翻译服务」中填写的预置音色。"
+          }
+        }
+      }
+    },
+    "settings.provider.loading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading keychain"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取钥匙串"
           }
         }
       }

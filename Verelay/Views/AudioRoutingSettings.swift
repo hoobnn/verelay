@@ -183,14 +183,20 @@ struct AudioRoutingSettings: View {
         }
     }
 
+    private var cloneFooterKey: String {
+        switch model.provider {
+        case .qwen: "settings.voice.clone.footer"
+        case .doubao: "settings.voice.clone.footer.doubao"
+        case .gemini: "settings.voice.clone.footer.gemini"
+        }
+    }
+
     private var voiceCloneSection: some View {
         Section {
             Toggle(t("settings.voice.clone"), isOn: $model.clonesVoice)
                 .disabled(model.isRunning || model.mode == .transcribe)
         } footer: {
-            Text(t(model.provider == .gemini
-                   ? "settings.voice.clone.footer.gemini"
-                   : "settings.voice.clone.footer"))
+            Text(t(cloneFooterKey))
                 .font(.App.caption)
                 .foregroundStyle(.secondary)
         }

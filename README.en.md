@@ -77,7 +77,7 @@ Homebrew users can run `brew update` followed by `brew upgrade --cask verelay`; 
 ## First run
 
 1. Get an API key and workspace ID from [Alibaba Cloud Model Studio](https://modelstudio.console.alibabacloud.com/) (international) or [Bailian](https://bailian.console.aliyun.com/) (mainland China).
-2. Open Settings (⌘,) and enter both; they're stored in your login keychain. Under Service, pick the region your account belongs to: Singapore or China North 2 (Beijing).
+2. Open Settings (⌘,) and enter both; they're stored in your login keychain. On the same page, pick the region your account belongs to: Singapore or China North 2 (Beijing).
 3. In Audio Routing, choose the audio source, the microphone and the output devices for both sides.
 4. Go back to Subtitles, pick the two languages and click Start. The first time, macOS asks for system audio recording and microphone access.
 
@@ -86,7 +86,7 @@ Homebrew users can run `brew update` followed by `brew upgrade --cask verelay`; 
 You can switch to Volcengine's [Doubao Simultaneous Interpretation 2.0](https://www.volcengine.com/docs/6561/1756902) (Seed LiveInterpret 2.0):
 
 1. Enable Simultaneous Interpretation 2.0 in the [Doubao Speech console](https://console.volcengine.com/speech/app).
-2. In Settings › Credentials, set Translation service to "Volcengine · Doubao Simultaneous Interpretation 2.0". The classic console gives an App ID and Access Token; the new console gives a single API key, so leave App ID empty.
+2. In Settings › Services, select Doubao, fill it in and click Use This Service. The classic console gives an App ID and Access Token; the new console gives a single API key, so leave App ID empty.
 3. With voice cloning on, translations are spoken in each speaker's own voice; with it off, the preset voice ID you enter is used (empty uses a default multilingual voice).
 
 Doubao translates between Chinese, English, Japanese, French, German and Spanish, with Chinese or English on one side; Korean and Russian aren't supported. When debugging, `DOUBAO_APP_ID`, `DOUBAO_ACCESS_TOKEN` (or `DOUBAO_API_KEY`) and `DOUBAO_SPEAKER_ID` override the keychain.
@@ -95,17 +95,17 @@ Doubao translates between Chinese, English, Japanese, French, German and Spanish
 
 You can also use Google's [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate) (`gemini-4-live-translate`) with Vertex AI ADC (default) or a Gemini Developer API key:
 
-1. **Vertex AI (ADC, default)**: run `gcloud auth application-default login` on your Mac and enable the Vertex AI API (`aiplatform.googleapis.com`) on a billing-enabled Google Cloud project. In Settings › Credentials, switch the translation service to "Google · Gemini 4 Live Translate"; Authentication defaults to "Vertex AI · Local ADC". Project ID prefers the value entered in Settings; when left empty, it falls back to `GOOGLE_CLOUD_PROJECT`, then the ADC file's `quota_project_id`.
+1. **Vertex AI (ADC, default)**: run `gcloud auth application-default login` on your Mac and enable the Vertex AI API (`aiplatform.googleapis.com`) on a billing-enabled Google Cloud project. In Settings › Services, select Gemini and click Use This Service; Authentication defaults to "Vertex AI · Local ADC". Project ID prefers the value entered in Settings; when left empty, it falls back to `GOOGLE_CLOUD_PROJECT`, then the ADC file's `quota_project_id`.
 2. **Gemini Developer API Key**: set Authentication to "Gemini Developer API · API Key" and enter your key from Google AI Studio (stored in the login keychain). Note that Gemini Developer API free-tier requests may be used by Google to improve products unless linked to a paid billing account.
 3. With "Use each speaker's voice" on, Gemini replicates the speaker's voice natively without pre-enrollment; with it off, it speaks with the configured preset voice (default `Fola`). Turning on "Echo speech already in target language" repeats speech already in the target language instead of staying silent.
 
-Gemini covers all 8 languages in the menu and every pair. Unlike Model Studio and Doubao, Gemini always generates audio server-side and bills continuous audio tokens during silence — even in transcription mode (where returned audio is discarded locally) or when translation volume is 0. Enabling "Pause microphone upload during long silences" in Settings › Service is recommended when using Gemini. For debugging, `GEMINI_API_KEY` temporarily overrides the authentication mode at runtime (preserving saved voice and echo preferences without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
+Gemini covers all 8 languages in the menu and every pair. Unlike Model Studio and Doubao, Gemini always generates audio server-side and bills continuous audio tokens during silence — even in transcription mode (where returned audio is discarded locally) or when translation volume is 0. Enabling "Pause microphone upload during long silences" in Settings › Translation is recommended when using Gemini. For debugging, `GEMINI_API_KEY` temporarily overrides the authentication mode at runtime (preserving saved voice and echo preferences without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
 
 ### AI agent
 
 The AI answers in the other side's language using your goal and reference material. Doubao end-to-end realtime speech is the default: it understands speech, generates answers and produces speech without a separate chat model. This integration currently supports Chinese–English calls. AI subtitles show the spoken language only; the translation service still provides bilingual subtitles for the caller.
 
-1. Settings › Credentials: enter a Doubao Speech API key with End-to-end Realtime Speech 3.0 access, leaving App ID empty. Select Doubao as the translation service too if you use it for simultaneous interpretation.
+1. Settings › Services: enter a Doubao Speech API key with End-to-end Realtime Speech 3.0 access, leaving App ID empty. Select Doubao as the translation service too if you use it for simultaneous interpretation.
 2. Settings › AI agent: select Doubao end-to-end realtime speech. Jupiter is the default voice; you can enter another voice ID supported by this service. Its voice is configured separately from interpretation and voice cloning.
 3. On the board, open AI agent, write the goal and the material, turn on "Let the AI hold this call", and start the session. A "What others hear" output device is required (see below).
 

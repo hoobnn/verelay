@@ -77,7 +77,7 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 ## 首次使用
 
 1. 在[阿里云百炼](https://bailian.console.aliyun.com/)（国内）或 [Alibaba Cloud Model Studio](https://modelstudio.console.alibabacloud.com/)（国际）获取 API Key 和业务空间 ID。
-2. 打开设置（⌘,）填写这两项，凭据会保存在登录钥匙串中。在「服务」中选择账号所属地域：华北2（北京）或新加坡。
+2. 打开设置（⌘,）填写这两项，凭据会保存在登录钥匙串中。在同一页的「接入区域」选择账号所属地域：华北2（北京）或新加坡。
 3. 在「音频路由」中选择声音来源、麦克风和两侧的输出设备。
 4. 回到字幕页，选择两种语言后点击「开始」。首次使用时，macOS 会请求系统音频录制和麦克风权限。
 
@@ -86,7 +86,7 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 也可以改用火山引擎的[豆包同声传译 2.0](https://www.volcengine.com/docs/6561/1756902)（Seed LiveInterpret 2.0）：
 
 1. 在[豆包语音控制台](https://console.volcengine.com/speech/app)开通「同声传译 2.0」。
-2. 设置 › 凭据 中把「翻译服务」切换为「火山引擎 · 豆包同声传译 2.0」。旧版控制台填 App ID 和 Access Token；新版控制台只填 API Key，App ID 留空。
+2. 设置 › 翻译服务 中选中「豆包」，填写后点「使用此服务」。旧版控制台填 App ID 和 Access Token；新版控制台只填 API Key，App ID 留空。
 3. 打开「克隆声音」后，译文用说话人自己的音色播放；关闭时使用填写的预置音色 ID（留空则用默认的多语种音色）。
 
 豆包支持中文、英语、日语、法语、德语、西班牙语之间互译（其中一方须为中文或英语），不支持韩语和俄语。调试时可用环境变量 `DOUBAO_APP_ID`、`DOUBAO_ACCESS_TOKEN`（或 `DOUBAO_API_KEY`）、`DOUBAO_SPEAKER_ID` 覆盖钥匙串中的凭据。
@@ -95,17 +95,17 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 
 也可以使用 Google 的 [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate)（`gemini-4-live-translate`），支持 Vertex AI ADC（默认）和 Gemini Developer API Key 两种认证方式：
 
-1. **Vertex AI（本机 ADC，默认）**：在 Mac 上执行 `gcloud auth application-default login`，并在已启用计费的 Google Cloud 项目中开通 Vertex AI API（`aiplatform.googleapis.com`）。在 设置 › 凭据 中把「翻译服务」切换为「Google · Gemini 4 Live Translate」，认证方式默认就是「Vertex AI · 本地 ADC」。项目 ID 优先读取设置里的填写值；留空时依次回退到 `GOOGLE_CLOUD_PROJECT` 和 ADC 文件里的 `quota_project_id`。
+1. **Vertex AI（本机 ADC，默认）**：在 Mac 上执行 `gcloud auth application-default login`，并在已启用计费的 Google Cloud 项目中开通 Vertex AI API（`aiplatform.googleapis.com`）。在 设置 › 翻译服务 中选中「Gemini」并点「使用此服务」，认证方式默认就是「Vertex AI · 本地 ADC」。项目 ID 优先读取设置里的填写值；留空时依次回退到 `GOOGLE_CLOUD_PROJECT` 和 ADC 文件里的 `quota_project_id`。
 2. **Gemini Developer API Key**：把认证方式改为「Gemini Developer API · API Key」并填写 Google AI Studio 的密钥（保存在登录钥匙串）。注意：未绑定付费账单的 Gemini Developer API 免费层级请求可能会被 Google 用于产品改进。
 3. 打开「用原说话人的音色播报」后，Gemini 会即时复刻说话人音色（无需预先训练）；关闭时使用填写的预置音色名（默认 `Fola`）。开启「原声已是目标语言时仍转述」后，说话人说出目标语言时也会复述，否则保持静音。
 
-Gemini 支持菜单中的全部 8 种语言任意互译。与百炼和豆包不同，Gemini 服务端始终生成音频并在静音时持续按音频 token 计费——包括转录模式（本机直接丢弃译声）以及译声音量为 0 时。使用 Gemini 时建议在 设置 › 服务 中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与回声设置，不会写回钥匙串）；在未填写设置项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。
+Gemini 支持菜单中的全部 8 种语言任意互译。与百炼和豆包不同，Gemini 服务端始终生成音频并在静音时持续按音频 token 计费——包括转录模式（本机直接丢弃译声）以及译声音量为 0 时。使用 Gemini 时建议在 设置 › 翻译 中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与回声设置，不会写回钥匙串）；在未填写设置项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。
 
 ### AI 代聊
 
 开启后，AI 会根据通话目标和参考资料，用对方的语言应答。默认使用豆包端到端实时语音，直接完成语音理解、回答和语音生成，无需另外配置 Chat 模型。当前集成支持中英通话，AI 回答字幕只显示所说语言；对方原话仍由翻译服务提供双语字幕。
 
-1. 设置 › 凭据：填写已开通「端到端实时语音 3.0」权限的豆包语音 API Key，App ID 留空。同声传译也使用豆包时，把翻译服务切换为豆包。
+1. 设置 › 翻译服务：填写已开通「端到端实时语音 3.0」权限的豆包语音 API Key，App ID 留空。同声传译也使用豆包时，把翻译服务切换为豆包。
 2. 设置 › AI 代聊：选择「豆包端到端实时语音」。默认使用 Jupiter 音色，也可填写此服务支持的音色 ID；它与同传音色、声音复刻音色分别配置。
 3. 在字幕页点「AI 代聊」，填写通话目标和参考资料，打开「本次会话由 AI 代聊」，然后开始会话。需要设置「对方听到」的输出设备（见下文）。
 
