@@ -142,9 +142,9 @@ struct AudioRoutingSettings: View {
     private var outgoingSection: some View {
         Section {
             if model.mode == .transcribe {
-                Label(t(model.provider == .gemini
-                        ? "settings.voice.transcribe.gemini"
-                        : "settings.voice.transcribe"),
+                Label(t(model.provider.supportsTextOnlyMode
+                        ? "settings.voice.transcribe"
+                        : "settings.voice.transcribe.alwaysSpeaks"),
                       systemImage: "info.circle")
                     .font(.App.caption)
                     .foregroundStyle(.secondary)
@@ -188,6 +188,7 @@ struct AudioRoutingSettings: View {
         case .qwen: "settings.voice.clone.footer"
         case .doubao: "settings.voice.clone.footer.doubao"
         case .gemini: "settings.voice.clone.footer.gemini"
+        case .openai: "settings.voice.clone.footer.openai"
         }
     }
 

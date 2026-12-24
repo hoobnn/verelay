@@ -94,7 +94,7 @@ private func waitUntil(
 }
 
 /// Thread-safe box for test assertions across async and callback threads.
-private nonisolated final class LockedBox<T>: @unchecked Sendable {
+nonisolated final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
 
@@ -111,7 +111,7 @@ private nonisolated final class LockedBox<T>: @unchecked Sendable {
 
 /// Loopback WebSocket server backed by `NWListener` so client tests exercise
 /// real `URLSessionWebSocketTask` framing, close codes, and reconnects.
-private nonisolated final class LoopbackWebSocketServer: @unchecked Sendable {
+nonisolated final class LoopbackWebSocketServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "verelay.test.ws-server")
     private let lock = NSLock()
@@ -521,7 +521,7 @@ struct GoogleADCAuthTests {
 
 struct GeminiAudioAndSegmentationTests {
     @Test func outputAudioGateSuppressesNearSilenceAndCountsSamplesNotWallClock() {
-        var gate = GeminiOutputAudioGate()
+        var gate = OutputAudioGate()
         // 24 kHz: 250 ms = 6,000 samples = 12,000 bytes.
         let nearSilence = makePCM(sampleCount: 6_000, amplitude: 62)
         let speech = makePCM(sampleCount: 6_000, amplitude: 8_000)
@@ -563,7 +563,7 @@ struct GeminiAudioAndSegmentationTests {
     }
 
     @Test func segmentTrackerSplitsOnSampleSilenceAndEmitsFullCompleteText() {
-        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
+        var tracker = StreamSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
         let openEvents = tracker.accept(inputText: "今天我們討論", outputText: "Today we discuss", hadVoiceAudio: true, sampleCount: 6_000)
         #expect(openEvents.contains { if case .speechStarted = $0.payload { return true }; return false })
         let deltas = openEvents.compactMap { event -> String? in
@@ -593,7 +593,7 @@ struct GeminiAudioAndSegmentationTests {
     private func cards(
         _ chunks: [(String?, String?)], source: String = "en", target: String? = "zh"
     ) -> [[String]] {
-        var tracker = GeminiSegmentTracker(sourceLanguage: source, targetLanguage: target)
+        var tracker = StreamSegmentTracker(sourceLanguage: source, targetLanguage: target)
         var events = chunks.flatMap {
             tracker.accept(inputText: $0.0, outputText: $0.1, hadVoiceAudio: true, sampleCount: 24_000)
         }
@@ -639,7 +639,7 @@ struct GeminiAudioAndSegmentationTests {
     }
 
     @Test func aClosedSentenceStillCountsAsActiveUntilQuiet() {
-        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
+        var tracker = StreamSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
         _ = tracker.accept(inputText: "可以。", outputText: "Sure.", hadVoiceAudio: true, sampleCount: 6_000)
         #expect(!tracker.isOpen && tracker.isActive)
         _ = tracker.accept(inputText: nil, outputText: nil, hadVoiceAudio: false, sampleCount: 60_000)
@@ -647,7 +647,7 @@ struct GeminiAudioAndSegmentationTests {
     }
 
     @Test func segmentTrackerSplitsLongTranscribeMonologueWithoutTranslation() {
-        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: nil)
+        var tracker = StreamSegmentTracker(sourceLanguage: "zh", targetLanguage: nil)
         let longText = String(repeating: "测试语音转写内容", count: 11) + "。" // 89 chars > 80 CJK threshold
         let events = tracker.accept(inputText: longText, outputText: nil, hadVoiceAudio: false, sampleCount: 6_000)
         let completed = events.compactMap { e -> String? in

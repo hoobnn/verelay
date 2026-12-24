@@ -45,7 +45,7 @@ For example: the other person speaks English, you read and hear Chinese; you spe
 - Voice cloning: optionally speak translations in each speaker's own voice.
 - Aggregate devices: an aggregate device or multi-channel interface works as the microphone, and every channel is captured. Loopback members still trigger the feedback-loop guard.
 - Glossary: one `term = translation` per line, so names and product terms come out the same every time.
-- Lower usage: uploads pause while the far end is silent, and optionally during long microphone silence. On Model Studio and Doubao, setting a side's translated volume to 0 requests text only (Gemini always generates audio server-side).
+- Lower usage: uploads pause while the far end is silent, and optionally during long microphone silence. On Model Studio and Doubao, setting a side's translated volume to 0 requests text only (Gemini and OpenAI always generate audio).
 - Session history: each session's subtitles are saved locally (`~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`) and can be reread, searched and deleted on the History tab. Turn it off in Settings › General.
 - Session recordings: turn on "Also save audio recordings" in Settings › General and each side's original voice and the translated speech played for it are kept as separate `.m4a` files (mono AAC, 16 kHz originals, 24 kHz translations) on one shared timeline, so they can be laid over each other; the waveform button on the History tab shows it in Finder. Off by default; deleting a session deletes its recordings too.
 - Export the current board or any saved session to Markdown, plain text or Word (.docx) from File › Export as Document… (⇧⌘E).
@@ -101,6 +101,12 @@ You can also use Google's [Gemini 4 Live Translate](https://ai.google.dev/gemini
 
 Gemini covers all 8 languages in the menu and every pair. Unlike Model Studio and Doubao, Gemini always generates audio server-side and bills continuous audio tokens during silence — even in transcription mode (where returned audio is discarded locally) or when translation volume is 0. Enabling "Pause microphone upload during long silences" in Settings › Translation is recommended when using Gemini. For debugging, `GEMINI_API_KEY` temporarily overrides the authentication mode at runtime (preserving saved voice and echo preferences without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
 
+### Switching to OpenAI
+
+You can also use OpenAI's [GPT-Realtime-Translate](https://developers.openai.com/api/docs/guides/realtime-translation) (`gpt-realtime-translate`): in Settings › Services, select OpenAI, enter your API key and click Use This Service. Set a base URL only for a gateway, which must forward `/realtime/translations`.
+
+It covers every pair of the 8 languages in the menu, and translated speech follows the speaker's voice. You can't choose a voice, and the glossary isn't supported. Like Gemini, it always generates audio and bills by audio duration, including in transcription mode and at zero translation volume, so turning on "Pause microphone upload during long silences" in Settings › Translation is recommended. When debugging, `OPENAI_API_KEY` and `OPENAI_BASE_URL` override the keychain.
+
 ### AI agent
 
 The AI answers in the other side's language using your goal and reference material. Doubao end-to-end realtime speech is the default: it understands speech, generates answers and produces speech without a separate chat model. This integration currently supports Chinese–English calls. AI subtitles show the spoken language only; the translation service still provides bilingual subtitles for the caller.
@@ -113,7 +119,7 @@ To use your own voice, enter a console-allocated `S_…` voice ID in the trainin
 
 Speak or press Take Over to step in; your words continue to be translated. Hand Back briefly connects a fresh speech session with recent complete conversation pairs and the manual takeover notes, then resumes listening. Goal and material edits made during a call apply on the next handback. The AI and translated human speech may use different voices.
 
-The Chat + Doubao TTS option remains available with an OpenAI-compatible `chat/completions` endpoint, API key and model name. It provides a Chinese gloss for AI replies and supports separately trained voice clones. See the [realtime speech validation report](docs/doubao-realtime-integration-validation-2026-10-23.md) for real-service simulation with no speaker playback.
+The Chat + Doubao TTS option remains available: pick a platform (Volcengine Ark, Alibaba Model Studio, DeepSeek, MiniMax, OpenAI, or any other `chat/completions` service), enter its API key and choose a model. Each platform keeps its own key. It provides a Chinese gloss for AI replies and supports separately trained voice clones. See the [realtime speech validation report](docs/doubao-realtime-integration-validation-2026-10-23.md) for real-service simulation with no speaker playback.
 
 ## Sending translated speech into a meeting or call
 
@@ -130,16 +136,16 @@ You need a loopback audio device such as [BlackHole](https://existential.audio/b
 Yes. Audio is captured per app, not through any meeting-app integration, so just pick the meeting app (or the browser it runs in) as the source. Continuity calls are played by the system process `avconferenced`, which is the default source (see the [call audio findings](docs/findings.md), in Chinese).
 
 **Does it record calls? Where does my data go?**
-Not by default. Audio is streamed to your selected Model Studio, Doubao, or Google Gemini (Vertex AI / Developer API) service. The AI agent uses Doubao realtime speech or your configured Chat/TTS services, depending on the mode. By default only subtitle text stays on your Mac, and you can turn that off or delete it anytime. Audio is saved locally only if you turn on "Also save audio recordings".
+Not by default. Audio is streamed to your selected Model Studio, Doubao, Google Gemini (Vertex AI / Developer API), or OpenAI service. The AI agent uses Doubao realtime speech or your configured Chat/TTS services, depending on the mode. By default only subtitle text stays on your Mac, and you can turn that off or delete it anytime. Audio is saved locally only if you turn on "Also save audio recordings".
 
 **How much delay is there?**
 Translated speech is 1–3 seconds behind the original and speeds up when it falls behind.
 
 **Is it free?**
-The app is free and open source. Translation is billed to your own Model Studio, Doubao, or Google Cloud / Gemini account at the model's standard rates. Pausing on silence reduces usage; requesting text only also cuts usage on Model Studio and Doubao (Gemini always generates audio server-side).
+The app is free and open source. Translation is billed to your own Model Studio, Doubao, Google Cloud / Gemini, or OpenAI account at the model's standard rates. Pausing on silence reduces usage; requesting text only also cuts usage on Model Studio and Doubao (Gemini and OpenAI always generate audio).
 
 **Which account do I need? Does it work offline?**
-You need your own Alibaba Cloud Model Studio, Volcengine Doubao Speech, or Google Cloud (Vertex AI ADC) / Gemini API account; API keys entered in Settings are kept in your login keychain, while Vertex AI ADC refreshes tokens directly from your local gcloud ADC file. Audio is sent to the selected cloud service for translation, so an internet connection is required and offline use isn't possible.
+You need your own Alibaba Cloud Model Studio, Volcengine Doubao Speech, Google Cloud (Vertex AI ADC) / Gemini API, or OpenAI account; API keys entered in Settings are kept in your login keychain, while Vertex AI ADC refreshes tokens directly from your local gcloud ADC file. Audio is sent to the selected cloud service for translation, so an internet connection is required and offline use isn't possible.
 
 **Which languages are supported?**
 Chinese, English, Japanese, Korean, French, German, Spanish and Russian, picked separately for each side. With Doubao simultaneous interpretation, Korean and Russian are not supported, and one side must be Chinese or English.

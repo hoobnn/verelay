@@ -92,13 +92,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Volcengine Ark console"
+            "value" : "Open console"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "火山方舟控制台"
+            "value" : "打开控制台"
           }
         }
       }
@@ -109,13 +109,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Any OpenAI-compatible chat/completions service works. The default is Volcengine Ark; enter a Doubao model name or an ep- endpoint ID."
+            "value" : "Each platform keeps its own API key. Pick a model from the list, or type a model name or endpoint ID. Thinking is turned off to shorten the wait; models that cannot turn it off, such as GLM-5.4 and MiniMax, answer more slowly."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "兼容 OpenAI chat/completions 的任意服务均可；默认是火山方舟，模型填豆包模型名或 ep- 开头的接入点 ID。"
+            "value" : "各平台的 API Key 分别保存。模型可从列表选择，也可直接填写模型名或接入点 ID。代聊默认关闭思考以缩短等待；GLM-5.4、MiniMax 等无法关闭思考的模型回答较慢。"
           }
         }
       }
@@ -6632,57 +6632,6 @@
         }
       }
     },
-    "settings.upload.footer.gemini" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The far end already pauses its upload while completely silent, after an 8-second tail so Gemini finishes speaking. Gemini bills continuous audio tokens during silence, so turning this on is recommended: the microphone then pauses after 8 seconds below −50 dBFS and resumes on the next sound, including the preceding 0.5 seconds."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对方一侧在完全静音时会自动暂停上传（保留 8 秒尾音以便 Gemini 说完）。Gemini 在静音期间也会持续按音频 token 计费，建议开启此项：麦克风低于 −50 dBFS 持续 8 秒后会暂停上传，一出声就恢复并补发之前 0.5 秒。"
-          }
-        }
-      }
-    },
-    "mode.transcribe.explanation.gemini" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Displays source speech only with no translated text or playback. Gemini Live Translate still synthesizes audio server-side and bills output audio tokens (discarded locally)."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "只显示原话字幕，不展示译文也不播报。但 Gemini 同声传译在服务端仍会生成译声并计入音频输出用量（本机直接丢弃）。"
-          }
-        }
-      }
-    },
-    "settings.voice.transcribe.gemini" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Transcription mode does not play translated speech (Gemini still generates and bills audio server-side)."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "转录模式不播报译声（Gemini 服务端仍会生成音频并计费）。"
-          }
-        }
-      }
-    },
     "settings.tab.services" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7138,6 +7087,363 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在读取钥匙串"
+          }
+        }
+      }
+    },
+    "settings.voice.transcribe.alwaysSpeaks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription mode does not play translated speech (this service still generates and bills the audio)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转录模式不播报译声（此服务仍会生成音频并计费）。"
+          }
+        }
+      }
+    },
+    "settings.upload.footer.alwaysSpeaks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The far end already pauses its upload while completely silent, after an 8-second tail so the service finishes speaking. It keeps billing during silence, so turning this on is recommended: the microphone then pauses after 8 seconds below −50 dBFS and resumes on the next sound, including the preceding 0.5 seconds."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对方一侧在完全静音时会自动暂停上传（保留 8 秒尾音以便译声说完）。此服务在静音期间也会持续计费，建议开启此项：麦克风低于 −50 dBFS 持续 8 秒后会暂停上传，一出声就恢复并补发之前 0.5 秒。"
+          }
+        }
+      }
+    },
+    "mode.transcribe.explanation.alwaysSpeaks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Displays source speech only with no translated text or playback. This service still synthesizes and bills the translated audio, which is discarded locally."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只显示原话字幕，不展示译文也不播报。但此服务仍会生成译声并计费（本机直接丢弃）。"
+          }
+        }
+      }
+    },
+    "settings.provider.openai.short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI"
+          }
+        }
+      }
+    },
+    "settings.provider.openai" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPT-Realtime-Translate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPT-Realtime-Translate"
+          }
+        }
+      }
+    },
+    "settings.provider.languages.openai" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Any pair of the 8 languages in the menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "菜单中的 8 种语言任意互译"
+          }
+        }
+      }
+    },
+    "settings.segmentation.openai" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The service does not split. Verelay cuts at sentence ends and matches source to translation; 2.5 seconds of silence closes the card"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务端不分句，Verelay 按句末标点切分并对齐原文与译文；静默 2.5 秒时收尾"
+          }
+        }
+      }
+    },
+    "settings.openai.baseURL" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Base URL (optional)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接口地址（可选）"
+          }
+        }
+      }
+    },
+    "settings.openai.footer.baseURL" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set a base URL only for a gateway, which must forward /realtime/translations. Leave it empty to connect to OpenAI directly."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用中转网关时填写接口地址，网关需支持 /realtime/translations；留空则直连 OpenAI。"
+          }
+        }
+      }
+    },
+    "settings.openai.footer.limits" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translated speech follows the speaker's voice and cannot be set to another; the glossary is not supported. Billed by audio duration, in transcription mode too."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "译声自动贴近说话人的音色，不能指定音色；不支持术语表。按音频时长计费，转录模式同样计费。"
+          }
+        }
+      }
+    },
+    "settings.openai.console" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI console"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI 控制台"
+          }
+        }
+      }
+    },
+    "settings.voice.clone.footer.openai" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI's translated speech always follows the speaker's voice; this switch has no effect on it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI 的译声始终贴近说话人的音色，此开关对它不起作用。"
+          }
+        }
+      }
+    },
+    "error.noOpenAICredentials" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI API key is not set"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置 OpenAI API Key"
+          }
+        }
+      }
+    },
+    "agent.chat.platform" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Platform"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型平台"
+          }
+        }
+      }
+    },
+    "agent.chat.models" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a model"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择模型"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.ark" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Volcengine Ark"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "火山方舟"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.bailian" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alibaba Model Studio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "阿里云百炼"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.deepseek" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DeepSeek"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DeepSeek"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.minimax" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MiniMax"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MiniMax"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.openai" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenAI"
+          }
+        }
+      }
+    },
+    "agent.chat.platform.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Other OpenAI-compatible service"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "其他 OpenAI 兼容服务"
           }
         }
       }

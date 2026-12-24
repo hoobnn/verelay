@@ -790,8 +790,8 @@ private struct SessionSetupPopover: View {
     @Bindable var model: SubtitleModel
 
     private var modeExplanation: String {
-        if model.mode == .transcribe, model.provider == .gemini {
-            return t("mode.transcribe.explanation.gemini")
+        if model.mode == .transcribe, !model.provider.supportsTextOnlyMode {
+            return t("mode.transcribe.explanation.alwaysSpeaks")
         }
         return model.mode.explanation
     }

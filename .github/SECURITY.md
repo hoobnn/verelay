@@ -3,13 +3,13 @@
 Verelay captures app and microphone audio, stores API keys in the login
 keychain (or refreshes OAuth tokens from your local Google Cloud ADC file when
 using Vertex AI), and streams audio to your selected cloud provider (Alibaba
-Cloud Model Studio, Volcengine Doubao, or Google Vertex AI / Gemini API).
+Cloud Model Studio, Volcengine Doubao, Google Vertex AI / Gemini API, or OpenAI).
 Problems that could leak credentials, audio or transcripts should be reported
 privately.
 
 Verelay 会采集应用与麦克风声音，将 API 密钥保存在登录钥匙串（选用 Vertex AI
 时从本机 Google Cloud ADC 文件刷新 OAuth 令牌），并把音频发送到你选择的云端服务
-（阿里云百炼、火山引擎豆包或 Google Vertex AI / Gemini API）。可能泄露密钥、
+（阿里云百炼、火山引擎豆包、Google Vertex AI / Gemini API 或 OpenAI）。可能泄露密钥、
 音频或字幕内容的问题，请私下报告。
 
 ## Reporting a vulnerability · 报告漏洞

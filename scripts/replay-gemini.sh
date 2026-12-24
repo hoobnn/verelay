@@ -21,6 +21,7 @@ swiftc -swift-version 5 -default-isolation MainActor -enable-upcoming-feature Me
   "$repo_dir/Verelay/Localization/AppLanguage.swift" \
   "$repo_dir/Verelay/Translation/GeminiLiveProtocol.swift" \
   "$repo_dir/Verelay/Translation/GeminiTranslationClient.swift" \
+  "$repo_dir/Verelay/Translation/ContinuousStream.swift" \
   "$repo_dir/Verelay/Translation/TranslationClient.swift" \
   "$repo_dir/Verelay/Translation/LiveTranslationSession.swift" \
   "$repo_dir/Verelay/Translation/DoubaoTranslationClient.swift" \

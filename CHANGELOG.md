@@ -9,6 +9,8 @@
 ### 新增
 
 - **Google Gemini 4 Live Translate**：「设置 › 翻译服务」新增「Google · Gemini 4 Live Translate」翻译服务，默认使用本机 Vertex AI ADC（自动刷新 OAuth 令牌、无需保存静态密钥），也可改用 Gemini Developer API Key；支持全部 8 种语言互译、零样本即时音色复刻、预置音色、术语表及目标语回声开关。
+- **OpenAI GPT-Realtime-Translate**：新增第四个翻译服务，支持全部 8 种语言互译，译声贴近说话人的音色；可填写中转网关地址。不支持指定音色和术语表。
+- **AI 代聊可选更多模型**：「对话模型 + 语音合成」模式新增模型平台选择，内置火山方舟、阿里云百炼、DeepSeek、MiniMax 和 OpenAI 的地址与推荐模型，各平台的 API Key 分别保存。默认关闭模型思考，缩短应答等待。
 - **测试连接**：在翻译服务页可用当前填写的内容（无需先保存）实际连接一次，并显示失败原因。
 
 ### 变更

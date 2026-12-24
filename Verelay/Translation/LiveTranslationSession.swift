@@ -43,26 +43,28 @@ nonisolated enum TranslationProvider: String, CaseIterable, Identifiable, Sendab
     case doubao
     /// Google Gemini 4 Live Translate (Vertex AI ADC or Gemini Developer API).
     case gemini
+    /// OpenAI gpt-realtime-translate.
+    case openai
 
     var id: String { rawValue }
 
     /// Whether the provider can both recognise and translate into `code`.
     /// A pair outside this set is refused before connecting, rather than left
-    /// for the service to reject mid-handshake. Model Studio and Gemini cover
+    /// for the service to reject mid-handshake. All but Doubao cover
     /// the whole menu in `Language.common`.
     func supports(_ code: String) -> Bool {
         switch self {
-        case .qwen, .gemini: true
+        case .qwen, .gemini, .openai: true
         case .doubao: DoubaoTranslationClient.supportedLanguages.contains(code)
         }
     }
 
-    /// Whether the provider translates between these two. Model Studio and
-    /// Gemini cover every pair; Doubao pivots on Chinese or English: one side
-    /// of every pair must be one of them.
+    /// Whether the provider translates between these two. Doubao pivots on
+    /// Chinese or English, so one side of every pair must be one of them;
+    /// the others cover every pair.
     func supportsPair(_ first: String, _ second: String) -> Bool {
         switch self {
-        case .qwen, .gemini: true
+        case .qwen, .gemini, .openai: true
         case .doubao: ["zh", "en"].contains(first) || ["zh", "en"].contains(second)
         }
     }
@@ -72,16 +74,16 @@ nonisolated enum TranslationProvider: String, CaseIterable, Identifiable, Sendab
     /// turns within 3 s.
     var silenceHangoverSeconds: Double {
         switch self {
-        case .gemini: 8
+        case .gemini, .openai: 8
         case .qwen, .doubao: 3
         }
     }
 
     /// Whether the provider can omit audio generation to save cost when a
-    /// side's translation volume starts at zero. Gemini always requires AUDIO.
+    /// side's translation volume starts at zero. Gemini and OpenAI always speak.
     var supportsTextOnlyMode: Bool {
         switch self {
-        case .gemini: false
+        case .gemini, .openai: false
         case .qwen, .doubao: true
         }
     }
@@ -91,6 +93,7 @@ nonisolated enum TranslationProvider: String, CaseIterable, Identifiable, Sendab
         case .qwen: "error.noCredentials"
         case .doubao: "error.noDoubaoCredentials"
         case .gemini: "error.noGeminiCredentials"
+        case .openai: "error.noOpenAICredentials"
         }
     }
 }

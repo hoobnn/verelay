@@ -142,9 +142,9 @@ private struct TranslationSettings: View {
             } header: {
                 Text(t("settings.upload.section"))
             } footer: {
-                Text(t(model.provider == .gemini
-                       ? "settings.upload.footer.gemini"
-                       : "settings.upload.footer"))
+                Text(t(model.provider.supportsTextOnlyMode
+                       ? "settings.upload.footer"
+                       : "settings.upload.footer.alwaysSpeaks"))
                     .font(.App.caption)
                     .foregroundStyle(.secondary)
             }

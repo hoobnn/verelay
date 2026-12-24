@@ -8,6 +8,7 @@ extension CredentialStore.ForProvider {
         case .gemini(let credentials): credentials.isComplete
         case .qwen(let credentials): credentials.isComplete
         case .doubao(let credentials): credentials.isComplete
+        case .openai(let credentials): credentials.isComplete
         }
     }
 }
@@ -94,6 +95,17 @@ extension TranslationProvider {
             config.customURL = geminiCustomURL
             #endif
             return GeminiTranslationClient(config: config, diagnosticLabel: diagnosticLabel)
+        case .openai(let openai):
+            return OpenAITranslationClient(
+                config: .init(
+                    apiKey: openai.apiKey,
+                    baseURL: openai.baseURL,
+                    sourceLanguage: sourceLanguage,
+                    targetLanguage: targetLanguage,
+                    wantsAudio: wantsAudio
+                ),
+                diagnosticLabel: diagnosticLabel
+            )
         case .qwen(let qwen):
             return TranslationClient(
                 config: TranslationClient.Config(

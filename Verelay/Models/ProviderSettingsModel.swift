@@ -10,6 +10,7 @@ final class ProviderSettingsModel {
         var qwen = CredentialStore.Credentials(apiKey: "", workspaceID: "")
         var doubao = CredentialStore.DoubaoCredentials(appID: "", accessToken: "")
         var gemini = CredentialStore.GeminiCredentials()
+        var openai = CredentialStore.OpenAICredentials()
 
         func credentials(for provider: TranslationProvider) -> CredentialStore.ForProvider {
             switch provider {
@@ -18,6 +19,7 @@ final class ProviderSettingsModel {
                 appID: doubao.appID.trimmed, accessToken: doubao.accessToken.trimmed,
                 speakerID: doubao.speakerID.trimmed, cloneSpeakerID: doubao.cloneSpeakerID
             ))
+            case .openai: .openai(.init(apiKey: openai.apiKey.trimmed, baseURL: openai.baseURL.trimmed))
             case .gemini: .gemini(.init(
                 authMode: gemini.authMode, projectID: gemini.projectID.trimmed,
                 apiKey: gemini.apiKey.trimmed, voiceName: gemini.voiceName.trimmed,
@@ -31,6 +33,7 @@ final class ProviderSettingsModel {
             case .qwen(let value): qwen = value
             case .doubao(let value): doubao = value
             case .gemini(let value): gemini = value
+            case .openai(let value): openai = value
             }
         }
     }
@@ -73,6 +76,7 @@ final class ProviderSettingsModel {
         switch drafts.credentials(for: provider) {
         case .qwen(let value): value.isComplete
         case .doubao(let value): value.isComplete
+        case .openai(let value): value.isComplete
         case .gemini(let value): value.authMode == .vertexADC || !value.apiKey.isEmpty
         }
     }
@@ -84,6 +88,7 @@ final class ProviderSettingsModel {
             drafts.qwen = CredentialStore.load()
             drafts.doubao = CredentialStore.loadDoubao()
             drafts.gemini = CredentialStore.loadStoredGemini()
+            drafts.openai = CredentialStore.loadStoredOpenAI()
             return drafts
         }.value
         adopt(stored)
@@ -109,6 +114,7 @@ final class ProviderSettingsModel {
             switch credentials {
             case .qwen(let value): return CredentialStore.save(value)
             case .gemini(let value): return CredentialStore.saveGemini(value)
+            case .openai(let value): return CredentialStore.saveOpenAI(value)
             case .doubao(var value):
                 value.cloneSpeakerID = CredentialStore.loadDoubao().cloneSpeakerID
                 return CredentialStore.saveDoubao(value)
@@ -129,6 +135,7 @@ final class ProviderSettingsModel {
             case .qwen: CredentialStore.clear()
             case .doubao: CredentialStore.clearDoubao()
             case .gemini: CredentialStore.clearGemini()
+            case .openai: CredentialStore.clearOpenAI()
             }
         }.value
         if ok {

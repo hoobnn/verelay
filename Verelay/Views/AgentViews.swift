@@ -176,18 +176,39 @@ struct AgentSettings: View {
 
             if model.agentBackend == .chatAndTTS {
                 Section {
-                    TextField(t("agent.chat.baseURL"), text: $chat.baseURL)
-                        .autocorrectionDisabled()
+                    Picker(t("agent.chat.platform"), selection: Binding(
+                        get: { chat.platform }, set: { chat.select($0) }
+                    )) {
+                        ForEach(ChatPlatform.allCases) { platform in
+                            Text(t("agent.chat.platform.\(platform.rawValue)")).tag(platform)
+                        }
+                    }
                     SecureField(t("agent.chat.apiKey"), text: $chat.apiKey)
-                    TextField(t("agent.chat.model"), text: $chat.model)
+                    HStack(spacing: Theme.spacing6) {
+                        TextField(t("agent.chat.model"), text: $chat.model)
+                            .autocorrectionDisabled()
+                        if !chat.platform.models.isEmpty {
+                            Menu(t("agent.chat.models"), systemImage: "chevron.up.chevron.down") {
+                                ForEach(chat.platform.models, id: \.self) { model in
+                                    Button(model) { chat.model = model }
+                                }
+                            }
+                            .labelStyle(.iconOnly)
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                        }
+                    }
+                    TextField(t("agent.chat.baseURL"), text: $chat.baseURL)
                         .autocorrectionDisabled()
                 } header: {
                     Text(t("agent.chat.section"))
                 } footer: {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(t("agent.chat.footer"))
-                        Link(t("agent.chat.console"),
-                             destination: URL(string: "https://console.volcengine.com/ark")!)
+                        if let console = chat.platform.console {
+                            Link(t("agent.chat.console"), destination: console)
+                        }
                     }
                     .font(.App.caption)
                     .foregroundStyle(.secondary)

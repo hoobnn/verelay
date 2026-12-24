@@ -89,6 +89,7 @@ private struct ProviderDetail: View {
                 case .qwen: QwenFields(draft: $settings.drafts.qwen, model: model)
                 case .doubao: DoubaoFields(draft: $settings.drafts.doubao)
                 case .gemini: GeminiFields(draft: $settings.drafts.gemini)
+                case .openai: OpenAIFields(draft: $settings.drafts.openai)
                 }
                 Section(t("settings.provider.about")) {
                     LabeledContent(t("settings.provider.languages"),
@@ -321,6 +322,29 @@ private struct GeminiFields: View {
               systemImage: info.isUsable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
             .font(.App.caption)
             .foregroundStyle(info.isUsable ? Theme.live : Theme.pending)
+    }
+}
+
+private struct OpenAIFields: View {
+    @Binding var draft: CredentialStore.OpenAICredentials
+
+    var body: some View {
+        Section {
+            SecureField(t("settings.credentials.apiKey"), text: $draft.apiKey)
+            TextField(t("settings.openai.baseURL"), text: $draft.baseURL,
+                      prompt: Text(verbatim: OpenAITranslationClient.defaultBaseURL))
+                .autocorrectionDisabled()
+        } header: {
+            Text(t("settings.provider.account"))
+        } footer: {
+            SettingsFooter {
+                Text(t("settings.openai.footer.baseURL"))
+                Text(t("settings.openai.footer.limits"))
+                Text(t("settings.credentials.footer.keychain"))
+                Link(t("settings.openai.console"),
+                     destination: URL(string: "https://platform.openai.com/api-keys")!)
+            }
+        }
     }
 }
 
