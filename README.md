@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="Verelay/Assets.xcassets/VerelayIcon.appiconset/VerelayIcon-256.png" width="112" alt="Verelay 应用图标">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/Verelay-AppIcon-dark-256.png">
+  <img src="docs/assets/Verelay-AppIcon-256.png" width="112" height="112" alt="Verelay 应用图标，一对引号围住两道高低错落的声波">
+</picture>
 
 # Verelay
 

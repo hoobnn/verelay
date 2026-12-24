@@ -7,26 +7,28 @@
 <meta name="description" content="Verelay 是免费开源（MIT）的 macOS 实时语音翻译与双语字幕工具：采集通话、会议或任意 App 的声音和你的麦克风，出中英等 8 种语言的双向字幕，也能把译文念出来。基于阿里云百炼 Qwen LiveTranslate，仅支持 macOS 27+ 的 Apple Silicon。">
 <link rel="canonical" href="https://hoobnn.github.io/verelay/">
 <link rel="icon" href="icon.png">
+<link rel="icon" href="icon-dark.png" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Verelay：macOS 实时语音翻译与双语字幕">
 <meta property="og:description" content="Verelay 是免费开源（MIT）的 macOS 实时语音翻译与双语字幕工具：采集通话、会议或任意 App 的声音和你的麦克风，出中英等 8 种语言的双向字幕，也能把译文念出来。基于阿里云百炼 Qwen LiveTranslate，仅支持 macOS 27+ 的 Apple Silicon。">
 <meta property="og:url" content="https://hoobnn.github.io/verelay/">
 <meta property="og:image" content="https://hoobnn.github.io/verelay/social-preview.jpg">
 <meta property="og:site_name" content="Verelay">
-<meta property="og:image:alt" content="Verelay：薄荷青与珊瑚色交织的 V 标识">
+<meta property="og:image:alt" content="Verelay 实时语音翻译，墨灰和雾蓝的弯引号围住两道声波">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:locale:alternate" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Verelay：macOS 实时语音翻译与双语字幕">
 <meta name="twitter:description" content="Verelay 是免费开源（MIT）的 macOS 实时语音翻译与双语字幕工具：采集通话、会议或任意 App 的声音和你的麦克风，出中英等 8 种语言的双向字幕，也能把译文念出来。基于阿里云百炼 Qwen LiveTranslate，仅支持 macOS 27+ 的 Apple Silicon。">
 <meta name="twitter:image" content="https://hoobnn.github.io/verelay/social-preview.jpg">
+<meta name="twitter:image:alt" content="Verelay 实时语音翻译，墨灰和雾蓝的弯引号围住两道声波">
 <script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "Verelay", "alternateName": ["Verelay macOS 实时翻译"], "operatingSystem": "macOS 27+", "applicationCategory": "UtilitiesApplication", "description": "Verelay 是免费开源（MIT）的 macOS 实时语音翻译与双语字幕工具：采集通话、会议或任意 App 的声音和你的麦克风，出中英等 8 种语言的双向字幕，也能把译文念出来。基于阿里云百炼 Qwen LiveTranslate，仅支持 macOS 27+ 的 Apple Silicon。", "url": "https://hoobnn.github.io/verelay/", "downloadUrl": "https://github.com/hoobnn/verelay/releases/latest", "softwareVersion": "__VERSION__", "license": "https://opensource.org/licenses/MIT", "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "image": "https://hoobnn.github.io/verelay/social-preview.jpg", "codeRepository": "https://github.com/hoobnn/verelay", "sameAs": ["https://github.com/hoobnn/verelay"], "inLanguage": ["zh-Hans", "en"], "author": {"@type": "Person", "name": "hoobnn", "url": "https://github.com/hoobnn", "sameAs": ["https://github.com/hoobnn", "https://www.ikuyu.com"]}}, {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "收费吗？", "acceptedAnswer": {"@type": "Answer", "text": "App 免费开源（MIT）。翻译按你自己百炼、豆包、Google Cloud / Gemini 或 OpenAI 账号的标准价格计费；静音时暂停上传可节省用量，使用百炼和豆包时只请求文字结果也能节省用量。"}}, {"@type": "Question", "name": "需要什么账号？能离线用吗？", "acceptedAnswer": {"@type": "Answer", "text": "需要你自己的阿里云百炼、火山引擎豆包语音、Google Cloud（Vertex AI ADC）/ Gemini API 或 OpenAI 账号；设置里填写的 API Key 保存在登录钥匙串，Vertex AI 模式直接复用本机 gcloud ADC。音频要发送到所选的云端服务做翻译，所以必须联网，不能离线使用。"}}, {"@type": "Question", "name": "Zoom、腾讯会议、Teams 能用吗？", "acceptedAnswer": {"@type": "Answer", "text": "可以。App 按应用采集声音，不依赖特定会议软件，在「声音源」中选择对应应用即可。"}}, {"@type": "Question", "name": "会录音吗？数据存在哪里？", "acceptedAnswer": {"@type": "Answer", "text": "默认不录音。音频以流式方式发送到你选择的云端翻译服务，本机默认只保存字幕文字，可随时关闭或删除。只有手动开启「同时保存录音」后才会在本机保存音频。"}}, {"@type": "Question", "name": "延迟多少？", "acceptedAnswer": {"@type": "Answer", "text": "译声比原话晚 1–3 秒，积压时会自动加快播放。"}}, {"@type": "Question", "name": "支持哪些语言？", "acceptedAnswer": {"@type": "Answer", "text": "中文、英语、日语、韩语、法语、德语、西班牙语、俄语，两侧可分别选择。改用豆包同声传译时不支持韩语和俄语。"}}, {"@type": "Question", "name": "Intel Mac 或旧版 macOS 能用吗？", "acceptedAnswer": {"@type": "Answer", "text": "不能。目前只支持 macOS 27 及以上的 Apple Silicon Mac。"}}, {"@type": "Question", "name": "怎么卸载？", "acceptedAnswer": {"@type": "Answer", "text": "用 Homebrew 安装的执行 brew uninstall --cask verelay，或直接从「应用程序」删除。会话历史可以在 App 的「历史」页删除，API Key 保存在登录钥匙串里。"}}]}]}</script>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--card:#fff;--line:rgba(0,0,0,.09);--acc:#34695f;--code:#f2f1ed}
 @media (prefers-color-scheme:dark){:root{--bg:#111214;--fg:#f2f2f4;--mut:#a1a1a8;--card:#1b1c1f;--line:rgba(255,255,255,.1);--code:#1f2023;--acc:#8ee4c5}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
 main{max-width:920px;margin:0 auto;padding:0 20px 80px}
-header{text-align:center;padding:72px 0 40px}header img.icon{width:104px;height:104px;border-radius:22px}
+header{text-align:center;padding:72px 0 40px}header img.icon{width:104px;height:104px}
 h1{font-size:44px;line-height:1.15;margin:18px 0 10px;letter-spacing:-.5px}h1 small{display:block;font-size:22px;font-weight:500;color:var(--mut);margin-top:10px;letter-spacing:0}
 .btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px}
 .btn{display:inline-block;padding:11px 22px;border-radius:12px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg);background:var(--card)}
@@ -44,7 +46,10 @@ a{color:var(--acc)}footer{color:var(--mut);font-size:14px;border-top:1px solid v
 <body>
 <main>
 <header>
-<img class="icon" src="icon.png" alt="Verelay 图标" width="104" height="104">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
+  <img class="icon" src="icon.png" alt="Verelay 图标，一对引号围住两道高低错落的声波" width="104" height="104">
+</picture>
 <h1>Verelay<small>macOS 实时语音翻译与双语字幕</small></h1>
 <div class="btns"><a class="btn p" href="https://github.com/hoobnn/verelay/releases/latest">下载 DMG</a><a class="btn" href="https://github.com/hoobnn/verelay">GitHub</a><a class="btn" href="#en" hreflang="en">English</a></div>
 <div class="meta">macOS 27 及以上 · Apple Silicon · 免费开源（MIT） · 当前版本 __VERSION__</div>

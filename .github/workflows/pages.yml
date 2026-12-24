@@ -36,7 +36,8 @@ jobs:
           mkdir -p _site
           cp site/* _site/
           cp docs/assets/product/app-subtitles-light.jpg docs/assets/product/app-subtitles-dark.jpg docs/assets/product/social-preview.jpg _site/
-          cp Verelay/Assets.xcassets/VerelayIcon.appiconset/VerelayIcon-256.png _site/icon.png
+          cp docs/assets/Verelay-AppIcon-256.png _site/icon.png
+          cp docs/assets/Verelay-AppIcon-dark-256.png _site/icon-dark.png
           version=$(gh release view --json tagName --jq '.tagName | ltrimstr("v")')
           sed -i "s/__VERSION__/${version}/g" _site/index.html
       # Sparkle 的更新源，从 GitHub Releases 生成，不进版本库。
