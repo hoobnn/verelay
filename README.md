@@ -45,7 +45,7 @@ Verelay 是免费开源（MIT）的 macOS 实时语音翻译与双语字幕工�
 - 音色复刻：可使用说话人自己的音色播报译文。
 - 聚合设备：麦克风可选择聚合设备或多声道声卡，所有声道都会被采集；聚合设备中包含回环设备时，同样会触发防回灌检查。
 - 术语表：每行一条「原词 = 译词」，确保人名、产品名等专有名词译法一致。
-- 节省用量：对方静音时暂停上传，麦克风长时间静音时也可选择暂停；某一侧译声音量设为 0 时，只请求文字结果。
+- 节省用量：对方静音时暂停上传，麦克风长时间静音时也可选择暂停；使用百炼或豆包时，某一侧译声音量设为 0 只请求文字结果（Gemini 服务端始终生成音频）。
 - 会话历史：每次会话的字幕保存在本机（`~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`），可在「历史」页回看、搜索和删除，也可在「设置 › 通用」中关闭。
 - 会话录音：在「设置 › 通用」中开启「同时保存录音」后，两侧的原声和播放的译声各保存为一个 `.m4a` 文件（原声 16 kHz、译声 24 kHz，单声道 AAC）。四个文件共用同一条时间轴，可叠加回放；在「历史」页点击波形按钮即可在访达中定位。该功能默认关闭，删除会话时录音一并删除。
 - 导出：当前字幕或任意历史会话均可通过「文件 › 导出为文档…」（⇧⌘E）导出为 Markdown、纯文本或 Word（.docx）。
@@ -91,6 +91,16 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 
 豆包支持中文、英语、日语、法语、德语、西班牙语之间互译（其中一方须为中文或英语），不支持韩语和俄语。调试时可用环境变量 `DOUBAO_APP_ID`、`DOUBAO_ACCESS_TOKEN`（或 `DOUBAO_API_KEY`）、`DOUBAO_SPEAKER_ID` 覆盖钥匙串中的凭据。
 
+### 改用 Gemini 4 Live Translate
+
+也可以使用 Google 的 [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate)（`gemini-4-live-translate`），支持 Vertex AI ADC 和 Gemini Developer API Key 两种认证方式：
+
+1. **Vertex AI（本机 ADC，推荐）**：在 Mac 上执行 `gcloud auth application-default login`，并在已启用计费的 Google Cloud 项目中开通 Vertex AI API（`aiplatform.googleapis.com`）。在 设置 › 凭据 中把「翻译服务」切换为「Google · Gemini 4 Live Translate」并选择「Vertex AI（本机 ADC）」。项目 ID 优先读取设置里的填写值；留空时依次回退到 `GOOGLE_CLOUD_PROJECT` 和 ADC 文件里的 `quota_project_id`。
+2. **Gemini Developer API Key**：选择「Gemini Developer API Key」并填写 Google AI Studio 的密钥（保存在登录钥匙串）。注意：未绑定付费账单的 Gemini Developer API 免费层级请求可能会被 Google 用于产品改进。
+3. 打开「用原说话人的音色播报」后，Gemini 会即时复刻说话人音色（无需预先训练）；关闭时使用填写的预置音色名（默认 `Fola`）。开启「原声已是目标语言时仍转述」后，说话人说出目标语言时也会复述，否则保持静音。
+
+Gemini 支持菜单中的全部 8 种语言任意互译。与百炼和豆包不同，Gemini 服务端始终生成音频并在静音时持续按音频 token 计费——包括转录模式（本机直接丢弃译声）以及译声音量为 0 时。使用 Gemini 时建议在 设置 › 服务 中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与回声设置，不会写回钥匙串）；在未填写设置项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。
+
 ### AI 代聊
 
 开启后，AI 会根据通话目标和参考资料，用对方的语言应答。默认使用豆包端到端实时语音，直接完成语音理解、回答和语音生成，无需另外配置 Chat 模型。当前集成支持中英通话，AI 回答字幕只显示所说语言；对方原话仍由翻译服务提供双语字幕。
@@ -120,16 +130,16 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 可以。App 按应用采集声音，不依赖特定会议软件，在「声音源」中选择对应应用即可。iPhone 接力通话的声音由系统进程 `avconferenced` 播放，这也是默认声音源（实测记录见[接力通话音频实测](docs/findings.md)）。
 
 **会录音吗？数据存在哪里？**
-默认不录音。音频以流式方式发送到你选择的百炼或豆包服务；AI 代聊按所选模式调用豆包实时语音或配置的 Chat/TTS 服务。本机默认只保存字幕文字，可随时关闭或删除；只有手动开启「同时保存录音」后，才会在本机保存音频。
+默认不录音。音频以流式方式发送到你选择的百炼、豆包或 Google Gemini（Vertex AI / Developer API）服务；AI 代聊按所选模式调用豆包实时语音或配置的 Chat/TTS 服务。本机默认只保存字幕文字，可随时关闭或删除；只有手动开启「同时保存录音」后，才会在本机保存音频。
 
 **译声延迟多少？**
 比原话晚 1–3 秒，出现积压时会自动加速播放。
 
 **收费吗？**
-App 免费开源。翻译费用由你自己的百炼账号按模型标准价格结算。静音时暂停上传、只请求文字结果，都可以节省用量。
+App 免费开源。翻译费用由你自己的百炼、豆包或 Google Cloud / Gemini 账号按模型标准价格结算。静音时暂停上传可节省用量；使用百炼和豆包时只请求文字结果也能节省用量（Gemini 服务端始终生成音频）。
 
 **需要什么账号？能离线用吗？**
-需要你自己的阿里云百炼（或火山引擎豆包语音）账号，在设置里填 API Key，凭据保存在登录钥匙串。音频要发送到所选的云端服务做翻译，所以必须联网，不能离线使用。
+需要你自己的阿里云百炼、火山引擎豆包语音或 Google Cloud（Vertex AI ADC）/ Gemini API 账号；设置里填写的 API Key 保存在登录钥匙串，Vertex AI 模式直接复用本机 gcloud ADC 文件刷新令牌。音频要发送到所选的云端服务做翻译，所以必须联网，不能离线使用。
 
 **支持哪些语言？**
 中文、英语、日语、韩语、法语、德语、西班牙语、俄语，两侧可分别选择。改用豆包同声传译时不支持韩语和俄语，且其中一方须为中文或英语。

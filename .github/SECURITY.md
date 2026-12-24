@@ -1,11 +1,16 @@
 # Security Policy · 安全策略
 
-Verelay captures app and microphone audio, stores your Model Studio
-API key in the login keychain and streams audio to Alibaba Cloud. Problems that
-could leak credentials, audio or transcripts should be reported privately.
+Verelay captures app and microphone audio, stores API keys in the login
+keychain (or refreshes OAuth tokens from your local Google Cloud ADC file when
+using Vertex AI), and streams audio to your selected cloud provider (Alibaba
+Cloud Model Studio, Volcengine Doubao, or Google Vertex AI / Gemini API).
+Problems that could leak credentials, audio or transcripts should be reported
+privately.
 
-Verelay 会采集应用与麦克风声音，把 Model Studio 密钥存在登录钥匙串，
-并把音频发送到阿里云。可能泄露密钥、音频或字幕内容的问题，请私下报告。
+Verelay 会采集应用与麦克风声音，将 API 密钥保存在登录钥匙串（选用 Vertex AI
+时从本机 Google Cloud ADC 文件刷新 OAuth 令牌），并把音频发送到你选择的云端服务
+（阿里云百炼、火山引擎豆包或 Google Vertex AI / Gemini API）。可能泄露密钥、
+音频或字幕内容的问题，请私下报告。
 
 ## Reporting a vulnerability · 报告漏洞
 

@@ -789,6 +789,13 @@ private struct SessionSummaryButton: View {
 private struct SessionSetupPopover: View {
     @Bindable var model: SubtitleModel
 
+    private var modeExplanation: String {
+        if model.mode == .transcribe, model.provider == .gemini {
+            return t("mode.transcribe.explanation.gemini")
+        }
+        return model.mode.explanation
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.spacing20) {
             Text(t("subtitles.setup"))
@@ -799,7 +806,7 @@ private struct SessionSetupPopover: View {
                 LanguagePair(model: model)
             }
 
-            field(t("subtitles.mode"), note: model.mode.explanation) {
+            field(t("subtitles.mode"), note: modeExplanation) {
                 ModePicker(model: model)
             }
 

@@ -142,7 +142,10 @@ struct AudioRoutingSettings: View {
     private var outgoingSection: some View {
         Section {
             if model.mode == .transcribe {
-                Label(t("settings.voice.transcribe"), systemImage: "info.circle")
+                Label(t(model.provider == .gemini
+                        ? "settings.voice.transcribe.gemini"
+                        : "settings.voice.transcribe"),
+                      systemImage: "info.circle")
                     .font(.App.caption)
                     .foregroundStyle(.secondary)
             } else if model.scope == .remoteOnly {
@@ -185,7 +188,9 @@ struct AudioRoutingSettings: View {
             Toggle(t("settings.voice.clone"), isOn: $model.clonesVoice)
                 .disabled(model.isRunning || model.mode == .transcribe)
         } footer: {
-            Text(t("settings.voice.clone.footer"))
+            Text(t(model.provider == .gemini
+                   ? "settings.voice.clone.footer.gemini"
+                   : "settings.voice.clone.footer"))
                 .font(.App.caption)
                 .foregroundStyle(.secondary)
         }

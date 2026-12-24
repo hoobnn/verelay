@@ -26,14 +26,14 @@ nonisolated struct SilenceGate {
 
     /// Exact digital silence, allowing for rounding in the resampler. Safe for
     /// any source: a tap on an app that is not playing reads zeros.
-    static func digitalSilence() -> SilenceGate {
-        SilenceGate(threshold: 8, hangoverSeconds: 3, prerollSeconds: 0.5)
+    static func digitalSilence(hangoverSeconds: Double = 3) -> SilenceGate {
+        SilenceGate(threshold: 8, hangoverSeconds: hangoverSeconds, prerollSeconds: 0.5)
     }
 
     /// A microphone never reads zeros, so it is gated on level instead:
     /// −50 dBFS sits above a quiet room and well below speech.
-    static func microphone() -> SilenceGate {
-        SilenceGate(threshold: 104, hangoverSeconds: 3, prerollSeconds: 0.5)
+    static func microphone(hangoverSeconds: Double = 3) -> SilenceGate {
+        SilenceGate(threshold: 104, hangoverSeconds: hangoverSeconds, prerollSeconds: 0.5)
     }
 
     init(threshold: Int16, hangoverSeconds: Double, prerollSeconds: Double) {

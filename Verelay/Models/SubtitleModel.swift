@@ -316,8 +316,6 @@ final class SubtitleModel {
     /// errors arrive as text and stay as text; these are the app's own, so
     /// they carry a key and get localized at display time.
     enum StartFailure: String, Equatable, Sendable {
-        case missingCredentials = "error.noCredentials"
-        case missingDoubaoCredentials = "error.noDoubaoCredentials"
         case unsupportedSystem = "error.unsupportedOS"
         case sameLanguages = "error.sameLanguages"
         case unsupportedLanguage = "error.unsupportedLanguage"
@@ -980,27 +978,30 @@ final class SubtitleModel {
         let provider = provider
         startupTask = Task { [weak self] in
             let prepared = await Task.detached(priority: .userInitiated) {
-                (
-                    CredentialStore.load(for: provider),
+                let credentials = CredentialStore.load(for: provider)
+                // Evaluate completeness off the main actor because Vertex ADC
+                // inspection reads the local credentials file.
+                let credentialsReady = credentials.isComplete
+                return (
+                    credentials,
+                    credentialsReady,
                     inputUID.isEmpty ? AudioInputDevice.systemDefault : AudioInputDevice.named(uid: inputUID),
                     AudioOutputDevice.named(uid: outputUID),
                     remoteOutputUID.isEmpty ? AudioOutputDevice.systemDefault : AudioOutputDevice.named(uid: remoteOutputUID)
                 )
             }.value
             guard !Task.isCancelled, let self, self.isRunning else { return }
-            guard prepared.0.isComplete else {
+            guard prepared.1 else {
                 self.isRunning = false
                 self.stopWatchingRoutes()
-                self.status = .failed(provider == .doubao
-                    ? StartFailure.missingDoubaoCredentials.message
-                    : StartFailure.missingCredentials.message)
+                self.status = .failed(t(provider.missingCredentialsKey))
                 return
             }
             await self.startPrepared(
                 credentials: prepared.0,
-                inputDevice: prepared.1,
-                localOutputDevice: prepared.2,
-                remoteOutputDevice: prepared.3,
+                inputDevice: prepared.2,
+                localOutputDevice: prepared.3,
+                remoteOutputDevice: prepared.4,
                 preserveTranscript: preserveTranscript
             )
         }
@@ -1069,15 +1070,20 @@ final class SubtitleModel {
         guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
         startupTask = nil
         textOnlyLanes = []
-        if translates, remoteRouteReady, gains.remoteTranslation == 0 {
-            textOnlyLanes.insert(.remote)
-        }
-        if translates, localRouteReady, gains.localTranslation == 0 {
-            textOnlyLanes.insert(.local)
+        if provider.supportsTextOnlyMode {
+            if translates, remoteRouteReady, gains.remoteTranslation == 0 {
+                textOnlyLanes.insert(.remote)
+            }
+            if translates, localRouteReady, gains.localTranslation == 0 {
+                textOnlyLanes.insert(.local)
+            }
         }
 
+        let hangoverSeconds = provider.silenceHangoverSeconds
+
         if scope.captures(.remote) {
-            let wantsAudio = translates && remoteRouteReady && gains.remoteTranslation > 0
+            let wantsAudio = translates && remoteRouteReady
+                && (!provider.supportsTextOnlyMode || gains.remoteTranslation > 0)
             let downlink = makeClient(
                 direction: .remote,
                 credentials: credentials,
@@ -1087,7 +1093,7 @@ final class SubtitleModel {
                 voice: clonesVoice && wantsAudio ? .cloneEachReply : .preset
             )
             clients[.remote] = downlink
-            downlinkPath.install(client: downlink)
+            downlinkPath.install(client: downlink, hangoverSeconds: hangoverSeconds)
             downlink.connect()
         }
 
@@ -1095,9 +1101,10 @@ final class SubtitleModel {
         // Audio is requested only when a device was chosen to play it into,
         // never while transcribing — there is no translation to speak — never
         // when our own side is not captured in the first place, and not while
-        // its volume is zero (see `textOnlyLanes`).
+        // its volume is zero on providers that support text-only mode.
         if scope.captures(.local) {
-            let wantsAudio = translates && localRouteReady && gains.localTranslation > 0
+            let wantsAudio = translates && localRouteReady
+                && (!provider.supportsTextOnlyMode || gains.localTranslation > 0)
             let uplink = makeClient(
                 direction: .local,
                 credentials: credentials,
@@ -1112,7 +1119,11 @@ final class SubtitleModel {
                 voice: wantsAudio ? localVoice(credentials) : .preset
             )
             clients[.local] = uplink
-            uplinkPath.install(client: uplink, gatesMicrophone: gatesMicrophoneSilence)
+            uplinkPath.install(
+                client: uplink,
+                gatesMicrophone: gatesMicrophoneSilence,
+                hangoverSeconds: hangoverSeconds
+            )
             uplink.connect()
         }
 
@@ -1454,34 +1465,17 @@ final class SubtitleModel {
         wantsAudio: Bool,
         voice: TranslationClient.Config.Voice = .preset
     ) -> any LiveTranslationSession {
-        let client: any LiveTranslationSession
-        switch credentials {
-        case .qwen(let credentials):
-            let config = TranslationClient.Config(
-                apiKey: credentials.apiKey,
-                workspaceID: credentials.workspaceID,
-                region: region,
-                targetLanguage: targetLanguage,
-                sourceLanguage: sourceLanguage,
-                wantsAudio: wantsAudio,
-                phrases: glossary,
-                voice: voice
-            )
-            client = TranslationClient(config: config, diagnosticLabel: direction.rawValue)
-        case .doubao(let credentials):
-            let config = DoubaoTranslationClient.Config(
-                appID: credentials.appID,
-                accessToken: credentials.accessToken,
-                // Doubao does not detect the source; the pair always names it.
-                sourceLanguage: sourceLanguage ?? (direction == .remote ? theirLanguage : myLanguage),
-                targetLanguage: targetLanguage,
-                wantsAudio: wantsAudio,
-                phrases: glossary,
-                voice: voice,
-                presetSpeakerID: credentials.speakerID
-            )
-            client = DoubaoTranslationClient(config: config, diagnosticLabel: direction.rawValue)
-        }
+        let resolvedSource = sourceLanguage ?? (direction == .remote ? theirLanguage : myLanguage)
+        let client = TranslationProvider.makeSession(
+            credentials: credentials,
+            region: region,
+            sourceLanguage: resolvedSource,
+            targetLanguage: targetLanguage,
+            wantsAudio: wantsAudio,
+            phrases: glossary,
+            voice: voice,
+            diagnosticLabel: direction.rawValue
+        )
         let generation = sessionGeneration
         let playback = playbackPath(for: direction)
         let playbackToken = playback.token
@@ -1960,10 +1954,12 @@ extension SubtitleModel {
         guard translates, scope.captures(.remote), scope.captures(.local) else {
             audioNotice = t("agent.needsTranslation"); return
         }
-        // Our own translated speech has to come out in the agent's voice,
-        // and only Doubao's interpretation can speak a Doubao-trained one.
-        if agentBackend == .chatAndTTS, case .qwen = credentials {
-            audioNotice = t("agent.needsDoubao"); return
+        // Chat + Doubao TTS shares a Doubao-trained voice with translated
+        // human speech, so only Doubao translation supports it.
+        if agentBackend == .chatAndTTS {
+            guard case .doubao = credentials else {
+                audioNotice = t("agent.needsDoubao"); return
+            }
         }
         guard localRouteReady else { audioNotice = t("agent.needsOutput"); return }
         // Replies go through the same channel as our translation; at zero
