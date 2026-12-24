@@ -6281,13 +6281,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No usable Gemini credentials found. Run `gcloud auth application-default login` or enter a Gemini API key."
+            "value" : "No usable Gemini credentials found. Enter a Gemini API key in Settings › Credentials, or switch to Vertex AI (local ADC)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未检测到可用的 Gemini 凭据（请先执行 gcloud auth application-default login 或配置 Gemini API Key）"
+            "value" : "未检测到可用的 Gemini 凭据，请在「设置 › 凭据」填写 Gemini API Key，或改用 Vertex AI（本机 ADC）"
           }
         }
       }
@@ -6349,13 +6349,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vertex AI · Local ADC (Recommended)"
+            "value" : "Vertex AI · Local ADC (Advanced)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vertex AI · 本地 ADC（推荐）"
+            "value" : "Vertex AI · 本地 ADC（高级）"
           }
         }
       }
@@ -6468,13 +6468,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses local Application Default Credentials to connect to Vertex AI global endpoint; no API key required."
+            "value" : "Reads the Google Cloud credentials created by `gcloud auth application-default login` (default: ~/.config/gcloud/application_default_credentials.json) to connect to the Vertex AI global endpoint. These credentials usually grant broader Google Cloud access than Gemini alone; Verelay only uses them to call Gemini and never copies them to the keychain."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "直接读取本机 Application Default Credentials 换发 OAuth Token 连接 Vertex AI global 端点；无需填写密钥。"
+            "value" : "读取 `gcloud auth application-default login` 生成的 Google Cloud 凭据（默认位于 ~/.config/gcloud/application_default_credentials.json）连接 Vertex AI global 端点。这份凭据的权限通常不限于 Gemini；Verelay 只用它调用 Gemini，不会复制到钥匙串。"
           }
         }
       }

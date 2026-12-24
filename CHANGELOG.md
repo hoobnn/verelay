@@ -8,7 +8,7 @@
 
 ### 新增
 
-- **Google Gemini 4 Live Translate**：「设置 › 凭据」新增「Google · Gemini 4 Live Translate」翻译服务，支持本机 Vertex AI ADC（自动刷新 OAuth 令牌、无需保存静态密钥）和 Gemini Developer API Key 两种认证方式；支持全部 8 种语言互译、零样本即时音色复刻、预置音色、术语表及目标语回声开关。
+- **Google Gemini 4 Live Translate**：「设置 › 凭据」新增「Google · Gemini 4 Live Translate」翻译服务，默认使用 Gemini Developer API Key，也可改用本机 Vertex AI ADC（自动刷新 OAuth 令牌、无需保存静态密钥）；支持全部 8 种语言互译、零样本即时音色复刻、预置音色、术语表及目标语回声开关。
 
 ## [1.3.0] - 2026-11-12
 

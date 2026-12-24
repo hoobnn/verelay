@@ -151,7 +151,7 @@ private struct ProviderCredentialSettings: View {
 }
 
 private struct GeminiCredentialSettings: View {
-    @State private var authMode: CredentialStore.GeminiCredentials.AuthMode = .vertexADC
+    @State private var authMode: CredentialStore.GeminiCredentials.AuthMode = .apiKey
     @State private var projectID = ""
     @State private var apiKey = ""
     @State private var voiceName = GeminiLiveProtocol.defaultVoiceName
@@ -176,10 +176,10 @@ private struct GeminiCredentialSettings: View {
                     get: { authMode },
                     set: { authMode = $0; saveResult = nil; refreshInspection() }
                 )) {
-                    Text(t("settings.gemini.authMode.adc"))
-                        .tag(CredentialStore.GeminiCredentials.AuthMode.vertexADC)
                     Text(t("settings.gemini.authMode.apiKey"))
                         .tag(CredentialStore.GeminiCredentials.AuthMode.apiKey)
+                    Text(t("settings.gemini.authMode.adc"))
+                        .tag(CredentialStore.GeminiCredentials.AuthMode.vertexADC)
                 }
 
                 if CredentialStore.geminiAPIKeyFromEnvironment {
@@ -279,7 +279,12 @@ private struct GeminiCredentialSettings: View {
         }
     }
 
+    /// Reads the local ADC file only after the user has chosen that mode.
     private func refreshInspection() {
+        guard authMode == .vertexADC else {
+            adcInspection = nil
+            return
+        }
         let overrideProject = projectID
         Task.detached(priority: .userInitiated) {
             let info = GoogleADCAuth.inspect(projectOverride: overrideProject)
@@ -313,7 +318,7 @@ private struct GeminiCredentialSettings: View {
                 CredentialStore.clearGemini()
             }.value
             if ok {
-                authMode = .vertexADC
+                authMode = .apiKey
                 projectID = ""
                 apiKey = ""
                 voiceName = GeminiLiveProtocol.defaultVoiceName

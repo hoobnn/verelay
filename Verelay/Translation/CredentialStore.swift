@@ -69,12 +69,12 @@ nonisolated struct CredentialStore {
         static let defaultVoiceName = "Fola"
 
         enum AuthMode: String, CaseIterable, Identifiable, Sendable, Codable {
-            case vertexADC
             case apiKey
+            case vertexADC
             var id: String { rawValue }
         }
 
-        var authMode: AuthMode = .vertexADC
+        var authMode: AuthMode = .apiKey
         /// Optional Google Cloud Resource Project override; empty uses
         /// `GOOGLE_CLOUD_PROJECT` or the ADC file's `quota_project_id`.
         var projectID: String = ""
@@ -93,7 +93,7 @@ nonisolated struct CredentialStore {
         }
 
         init(
-            authMode: AuthMode = .vertexADC,
+            authMode: AuthMode = .apiKey,
             projectID: String = "",
             apiKey: String = "",
             voiceName: String = GeminiCredentials.defaultVoiceName,
@@ -110,7 +110,7 @@ nonisolated struct CredentialStore {
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            authMode = try container.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .vertexADC
+            authMode = try container.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .apiKey
             projectID = try container.decodeIfPresent(String.self, forKey: .projectID) ?? ""
             apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
             voiceName = try container.decodeIfPresent(String.self, forKey: .voiceName)
@@ -143,11 +143,11 @@ nonisolated struct CredentialStore {
 
     static func decodeGeminiKeychainItem(status: OSStatus, data: Data?) -> GeminiCredentials {
         if status == errSecItemNotFound {
-            return GeminiCredentials(authMode: .vertexADC)
+            return GeminiCredentials(authMode: .apiKey)
         }
         guard status == errSecSuccess, let data,
               let decoded = try? JSONDecoder().decode(GeminiCredentials.self, from: data) else {
-            return GeminiCredentials(authMode: .vertexADC, keychainReadFailed: true)
+            return GeminiCredentials(authMode: .apiKey, keychainReadFailed: true)
         }
         return decoded
     }

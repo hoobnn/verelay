@@ -996,6 +996,48 @@ struct GeminiIntegrationTests {
         #expect(sawFailed.current)
     }
 
+    /// Fails if `finish()` reports success when the socket stalls and queued
+    /// speech is discarded once the drain budget runs out.
+    @Test func finishWithStalledSendDoesNotEmitFinished() async throws {
+        let server = try LoopbackWebSocketServer { _, conn in
+            // Read only the setup message, then stop so TCP backpressure stalls the client.
+            conn.receiveMessage { _, _, _, _ in
+                LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+            }
+        }
+        defer { server.stop() }
+
+        let sawFinished = LockedBox(false)
+        let failure = LockedBox<String?>(nil)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-finish-stalled"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: sawFinished.withLock { $0 = true }
+            case .failed(let message): failure.withLock { $0 = message }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        // Each message far exceeds the loopback socket buffers.
+        for _ in 0..<4 {
+            client.sendAudio(makePCM(sampleCount: 8_000_000, amplitude: 6_000))
+        }
+
+        await client.finish()
+        #expect(!sawFinished.current)
+        #expect(failure.current == "Gemini session ended before all audio was sent.")
+    }
+
     /// Fails if WS 1011 carrying a quota message is treated as transient and
     /// loops reconnects instead of failing fast.
     @Test func close1011WithQuotaMessageFailsFast() async throws {
@@ -1334,7 +1376,8 @@ struct GeminiIntegrationTests {
             data: nil
         )
         #expect(!decodedAbsent.keychainReadFailed)
-        #expect(decodedAbsent.authMode == .vertexADC)
+        #expect(decodedAbsent.authMode == .apiKey)
+        #expect(!decodedAbsent.isComplete)
 
         let stored = CredentialStore.GeminiCredentials(
             authMode: .vertexADC,

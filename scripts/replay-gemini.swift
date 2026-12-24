@@ -149,7 +149,7 @@ private struct ReplayError: LocalizedError {
 
         let credentials = CredentialStore.loadGemini()
         guard credentials.isComplete else {
-            throw ReplayError(message: "Gemini credentials unavailable; run `gcloud auth application-default login` or set GEMINI_API_KEY")
+            throw ReplayError(message: "Gemini credentials unavailable; set GEMINI_API_KEY, or save credentials in Verelay Settings")
         }
 
         let pcm = try Data(contentsOf: URL(fileURLWithPath: args[1]))

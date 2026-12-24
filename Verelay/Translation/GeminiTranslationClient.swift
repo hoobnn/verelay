@@ -457,7 +457,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     /// Streams silence frames to drain the clock-driven S2ST pipeline before
     /// closing. Empirically Vertex AI `v1` does not flush S2ST output on
     /// `audioStreamEnd: true` and stalls subsequent turns, so trailing silence
-    /// is used instead. Never emits `.finished` if the session failed or dropped.
+    /// is used instead. Never emits `.finished` if the session failed, dropped,
+    /// or ran out of drain time with audio still unsent.
     func finish() async {
         enum DrainState { case ready, alreadyEnded, disconnected }
 
@@ -518,12 +519,15 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         cont.resume(returning: .keepGoing)
                         return
                     }
-                    if sawOpenOrAudio && !segments.isOpen && !audioGate.isActive && silenceTicksSent >= 15 {
+                    // Silence queued behind a stalled socket has not drained anything.
+                    let allSent = outbound.isEmpty && !sendInFlight
+                    if allSent && sawOpenOrAudio && !segments.isOpen && !audioGate.isActive
+                        && silenceTicksSent >= 15 {
                         cont.resume(returning: .finishedCleanly)
                         return
                     }
                     if silenceTicksSent >= maxTicks {
-                        cont.resume(returning: .finishedCleanly)
+                        cont.resume(returning: allSent ? .finishedCleanly : .keepGoing)
                         return
                     }
                     silenceTicksSent += 1
@@ -557,9 +561,16 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                if !isRetired && !isFailed && isStarted && task != nil {
-                    flushOpenAudioAndSegments(status: "completed")
-                    emit(.finished)
+                if !isRetired && !isFailed {
+                    if drainCompletedIntact, isStarted, task != nil {
+                        flushOpenAudioAndSegments(status: "completed")
+                        emit(.finished)
+                    } else {
+                        // Unsent audio is about to be discarded, or the socket
+                        // dropped after the last tick: neither is a success.
+                        flushOpenAudioAndSegments(status: "interrupted")
+                        fail("Gemini session ended before all audio was sent.")
+                    }
                 }
                 cont.resume()
             }
