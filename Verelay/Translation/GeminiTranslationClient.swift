@@ -273,6 +273,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         var customURL: URL? = nil
         var adcAuthOverride: GoogleADCAuth? = nil
         var goAwayQuietInputWindow: TimeInterval = 3.0
+        var finishDrainMaxSeconds: Double = 7.0
         #endif
     }
 
@@ -285,7 +286,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     /// 5 seconds at 16 kHz mono Int16 — covers OAuth refresh + WS setup + preroll.
     private static let replayBudgetBytes = 160_000
     /// Tail silence streamed during `finish()` to flush the clock-driven S2ST stream.
-    private static let finishDrainMaxSeconds: Double = 7.0
+    private static let defaultFinishDrainMaxSeconds: Double = 7.0
     private static let earlyRetryLimit = 3
     /// Matches `SilenceGate.microphone` (-50 dBFS) so room noise does not hold GoAway forever.
     private static let activeInputThreshold: Int16 = 104
@@ -303,6 +304,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private let diagnosticLabel: String
     private let adcAuth: GoogleADCAuth?
     private let goAwayQuietInputWindow: TimeInterval
+    private let finishDrainMaxSeconds: Double
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.gemini")
     private let stateLock = NSLock()
     private var failedFlag = false
@@ -350,6 +352,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         self.diagnosticLabel = diagnosticLabel
         #if DEBUG
         self.goAwayQuietInputWindow = config.goAwayQuietInputWindow
+        self.finishDrainMaxSeconds = config.finishDrainMaxSeconds
         if let override = config.adcAuthOverride {
             self.adcAuth = override
         } else {
@@ -362,6 +365,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         }
         #else
         self.goAwayQuietInputWindow = Self.defaultGoAwayQuietInputWindow
+        self.finishDrainMaxSeconds = Self.defaultFinishDrainMaxSeconds
         switch config.auth {
         case .vertexADC(let projectOverride):
             self.adcAuth = GoogleADCAuth.shared(projectOverride: projectOverride)
@@ -493,7 +497,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         }
 
         let chunk = Data(count: 3_200) // 100 ms @ 16 kHz Int16 mono
-        let maxTicks = Int(Self.finishDrainMaxSeconds * 10)
+        let maxTicks = Int(finishDrainMaxSeconds * 10)
         let clock = ContinuousClock()
         let started = clock.now
         var sawOpenOrAudio = false

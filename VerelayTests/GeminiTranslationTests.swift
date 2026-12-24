@@ -1015,7 +1015,8 @@ struct GeminiIntegrationTests {
                 sourceLanguage: "zh",
                 targetLanguage: "en",
                 wantsAudio: true,
-                customURL: server.url
+                customURL: server.url,
+                finishDrainMaxSeconds: 0.5
             ),
             diagnosticLabel: "test-finish-stalled"
         )
@@ -1029,8 +1030,8 @@ struct GeminiIntegrationTests {
         client.connect()
         #expect(await client.waitUntilReady(timeout: 5))
         // Each message far exceeds the loopback socket buffers.
-        for _ in 0..<4 {
-            client.sendAudio(makePCM(sampleCount: 8_000_000, amplitude: 6_000))
+        for _ in 0..<2 {
+            client.sendAudio(Data(repeating: 0x10, count: 4_000_000))
         }
 
         await client.finish()
