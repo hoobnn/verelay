@@ -1129,6 +1129,47 @@ struct GeminiIntegrationTests {
         #expect(connections.current == 1)
     }
 
+    /// Fails if an utterance cut off by the GoAway deadline is reported as completed.
+    @Test func forcedGoAwayRotationReportsInterruptedSegment() async throws {
+        let server = try LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-\(index)"]])
+                } else if index == 0 {
+                    // Open a segment that never finishes, then demand rotation.
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "没说完的话"]],
+                    ])
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "1s"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let statuses = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-goaway-forced"
+        )
+        client.onEvent = { event in
+            if case .responseFinished(let status) = event.payload {
+                statuses.withLock { $0.append(status) }
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        #expect(await waitUntil(timeout: .seconds(8)) { !statuses.current.isEmpty })
+        #expect(statuses.current == ["interrupted"])
+        client.close()
+    }
+
     /// Fails if a never-started session whose handshake times out past
     /// `dormantAfter` silently enters dormancy instead of retrying and failing.
     @Test func initialHandshakeTimeoutDoesNotGoDormant() async throws {
@@ -1500,8 +1541,7 @@ struct GeminiIntegrationTests {
             data: nil
         )
         #expect(!decodedAbsent.keychainReadFailed)
-        #expect(decodedAbsent.authMode == .apiKey)
-        #expect(!decodedAbsent.isComplete)
+        #expect(decodedAbsent.authMode == .vertexADC)
 
         let stored = CredentialStore.GeminiCredentials(
             authMode: .vertexADC,

@@ -93,10 +93,10 @@ Homebrew 用户先执行 `brew update`，再执行 `brew upgrade --cask verelay`
 
 ### 改用 Gemini 4 Live Translate
 
-也可以使用 Google 的 [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate)（`gemini-4-live-translate`），支持 Gemini Developer API Key（默认）和 Vertex AI ADC 两种认证方式：
+也可以使用 Google 的 [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate)（`gemini-4-live-translate`），支持 Vertex AI ADC（默认）和 Gemini Developer API Key 两种认证方式：
 
-1. **Gemini Developer API Key（默认）**：在 设置 › 凭据 中把「翻译服务」切换为「Google · Gemini 4 Live Translate」并填写 Google AI Studio 的密钥（保存在登录钥匙串）。注意：未绑定付费账单的 Gemini Developer API 免费层级请求可能会被 Google 用于产品改进。
-2. **Vertex AI（本机 ADC，高级）**：在 Mac 上执行 `gcloud auth application-default login`，并在已启用计费的 Google Cloud 项目中开通 Vertex AI API（`aiplatform.googleapis.com`）。再把认证方式改为「Vertex AI · 本地 ADC（高级）」。项目 ID 优先读取设置里的填写值；留空时依次回退到 `GOOGLE_CLOUD_PROJECT` 和 ADC 文件里的 `quota_project_id`。
+1. **Vertex AI（本机 ADC，默认）**：在 Mac 上执行 `gcloud auth application-default login`，并在已启用计费的 Google Cloud 项目中开通 Vertex AI API（`aiplatform.googleapis.com`）。在 设置 › 凭据 中把「翻译服务」切换为「Google · Gemini 4 Live Translate」，认证方式默认就是「Vertex AI · 本地 ADC」。项目 ID 优先读取设置里的填写值；留空时依次回退到 `GOOGLE_CLOUD_PROJECT` 和 ADC 文件里的 `quota_project_id`。
+2. **Gemini Developer API Key**：把认证方式改为「Gemini Developer API · API Key」并填写 Google AI Studio 的密钥（保存在登录钥匙串）。注意：未绑定付费账单的 Gemini Developer API 免费层级请求可能会被 Google 用于产品改进。
 3. 打开「用原说话人的音色播报」后，Gemini 会即时复刻说话人音色（无需预先训练）；关闭时使用填写的预置音色名（默认 `Fola`）。开启「原声已是目标语言时仍转述」后，说话人说出目标语言时也会复述，否则保持静音。
 
 Gemini 支持菜单中的全部 8 种语言任意互译。与百炼和豆包不同，Gemini 服务端始终生成音频并在静音时持续按音频 token 计费——包括转录模式（本机直接丢弃译声）以及译声音量为 0 时。使用 Gemini 时建议在 设置 › 服务 中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与回声设置，不会写回钥匙串）；在未填写设置项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。

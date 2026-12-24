@@ -6281,13 +6281,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No usable Gemini credentials found. Enter a Gemini API key in Settings › Credentials, or switch to Vertex AI (local ADC)."
+            "value" : "No usable Gemini credentials found. Run `gcloud auth application-default login`, or enter a Gemini API key in Settings › Credentials."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未检测到可用的 Gemini 凭据，请在「设置 › 凭据」填写 Gemini API Key，或改用 Vertex AI（本机 ADC）"
+            "value" : "未检测到可用的 Gemini 凭据，请运行 `gcloud auth application-default login`，或在「设置 › 凭据」填写 Gemini API Key"
           }
         }
       }
@@ -6349,13 +6349,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vertex AI · Local ADC (Advanced)"
+            "value" : "Vertex AI · Local ADC"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vertex AI · 本地 ADC（高级）"
+            "value" : "Vertex AI · 本地 ADC"
           }
         }
       }

@@ -151,7 +151,7 @@ private struct ProviderCredentialSettings: View {
 }
 
 private struct GeminiCredentialSettings: View {
-    @State private var authMode: CredentialStore.GeminiCredentials.AuthMode = .apiKey
+    @State private var authMode: CredentialStore.GeminiCredentials.AuthMode = .vertexADC
     @State private var projectID = ""
     @State private var apiKey = ""
     @State private var voiceName = GeminiLiveProtocol.defaultVoiceName
@@ -176,10 +176,10 @@ private struct GeminiCredentialSettings: View {
                     get: { authMode },
                     set: { authMode = $0; saveResult = nil; refreshInspection() }
                 )) {
-                    Text(t("settings.gemini.authMode.apiKey"))
-                        .tag(CredentialStore.GeminiCredentials.AuthMode.apiKey)
                     Text(t("settings.gemini.authMode.adc"))
                         .tag(CredentialStore.GeminiCredentials.AuthMode.vertexADC)
+                    Text(t("settings.gemini.authMode.apiKey"))
+                        .tag(CredentialStore.GeminiCredentials.AuthMode.apiKey)
                 }
 
                 if CredentialStore.geminiAPIKeyFromEnvironment {
@@ -279,7 +279,7 @@ private struct GeminiCredentialSettings: View {
         }
     }
 
-    /// Reads the local ADC file only after the user has chosen that mode.
+    /// Reads the local ADC file only while that mode is selected.
     private func refreshInspection() {
         guard authMode == .vertexADC else {
             adcInspection = nil
@@ -318,7 +318,7 @@ private struct GeminiCredentialSettings: View {
                 CredentialStore.clearGemini()
             }.value
             if ok {
-                authMode = .apiKey
+                authMode = .vertexADC
                 projectID = ""
                 apiKey = ""
                 voiceName = GeminiLiveProtocol.defaultVoiceName

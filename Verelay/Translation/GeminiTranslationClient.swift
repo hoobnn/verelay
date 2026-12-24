@@ -800,7 +800,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         isStarted = false
-        flushOpenAudioAndSegments(status: "completed")
+        // Anything still open here was cut off by the GoAway deadline; an idle
+        // rotation has nothing to flush.
+        flushOpenAudioAndSegments(status: "interrupted")
         open(plannedRotation: true)
     }
 
