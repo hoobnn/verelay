@@ -180,7 +180,12 @@ struct AgentSettings: View {
                         get: { chat.platform }, set: { chat.select($0) }
                     )) {
                         ForEach(ChatPlatform.allCases) { platform in
-                            Text(t("agent.chat.platform.\(platform.rawValue)")).tag(platform)
+                            Label {
+                                Text(t("agent.chat.platform.\(platform.rawValue)"))
+                            } icon: {
+                                PlatformIcon(asset: platform.iconAsset)
+                            }
+                            .tag(platform)
                         }
                     }
                     SecureField(t("agent.chat.apiKey"), text: $chat.apiKey)

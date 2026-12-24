@@ -47,17 +47,20 @@ private struct ProviderRow: View {
     let isDirty: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.spacing2) {
-            HStack(spacing: Theme.spacing6) {
-                Text(provider.shortName).font(.App.body.weight(.medium))
-                if isDirty {
-                    Circle().fill(Theme.pending).frame(width: 6, height: 6)
-                        .accessibilityLabel(t("settings.provider.unsaved"))
+        HStack(spacing: Theme.spacing8) {
+            PlatformIcon(asset: provider.iconAsset, size: 20)
+            VStack(alignment: .leading, spacing: Theme.spacing2) {
+                HStack(spacing: Theme.spacing6) {
+                    Text(provider.shortName).font(.App.body.weight(.medium))
+                    if isDirty {
+                        Circle().fill(Theme.pending).frame(width: 6, height: 6)
+                            .accessibilityLabel(t("settings.provider.unsaved"))
+                    }
                 }
+                Text(status)
+                    .font(.App.caption)
+                    .foregroundStyle(isActive && isConfigured == false ? Theme.pending : .secondary)
             }
-            Text(status)
-                .font(.App.caption)
-                .foregroundStyle(isActive && isConfigured == false ? Theme.pending : .secondary)
         }
         .padding(.vertical, Theme.spacing4)
         .accessibilityElement(children: .combine)
@@ -116,6 +119,7 @@ private struct ProviderDetail: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: Theme.spacing8) {
             HStack(spacing: Theme.spacing12) {
+                PlatformIcon(asset: provider.iconAsset, size: 28)
                 VStack(alignment: .leading, spacing: Theme.spacing2) {
                     Text(provider.shortName).font(.App.heading)
                     Text(t("settings.provider.\(provider.rawValue)"))
