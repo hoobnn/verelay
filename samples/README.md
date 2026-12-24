@@ -19,7 +19,7 @@
 
 使用项目的 `DoubaoTranslationClient` 和应用保存的凭据（也支持 `DOUBAO_API_KEY`，
 或 `DOUBAO_APP_ID` + `DOUBAO_ACCESS_TOKEN`）测试真实同声传译。需要 Xcode 和 ffmpeg，
-输入最长 30 秒，按实际语速上传并追加 2 秒静音。会产生服务用量。
+输入最长 180 秒，按实际语速上传并追加 2 秒静音。会产生服务用量。
 
 ```bash
 ./scripts/replay-doubao.sh input.wav /tmp/doubao-text.jsonl text en zh

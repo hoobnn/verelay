@@ -25,6 +25,8 @@ swiftc -swift-version 5 -default-isolation MainActor -enable-upcoming-feature Me
   "$repo_dir/Verelay/Translation/LiveTranslationSession.swift" \
   "$repo_dir/Verelay/Translation/DoubaoTranslationClient.swift" \
   "$repo_dir/Verelay/Translation/DoubaoProtocol.swift" \
+  "$repo_dir/Verelay/Translation/DoubaoSegmenter.swift" \
+  "$repo_dir/Verelay/Translation/SentenceBoundary.swift" \
   "$repo_dir/Verelay/Translation/Glossary.swift" \
   "$repo_dir/Verelay/Translation/ServerItemLinks.swift" \
   "$repo_dir/Verelay/Translation/CredentialStore.swift" \

@@ -14,13 +14,8 @@ import Foundation
 /// through the same `TranslationClient.Event`s so the board, the audio router
 /// and the recorder are shared.
 ///
-/// The service has no item IDs. It does say where each sentence starts and
-/// ends, separately for the source subtitle and for the translation, with
-/// times on the source audio's clock. Each source sentence is one card, keyed
-/// `seg-n` within the socket's session, and each translated sentence goes to
-/// the card whose source it started under (see `beginTranslation`). A source
-/// sentence folded into an earlier card's translation is closed when that
-/// translation finishes, rather than left open for the rest of the call.
+/// The service has no item IDs and cuts at clauses; `DoubaoSegmenter` groups
+/// them into one card per sentence, keyed `seg-n` within the socket's session.
 nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSession, @unchecked Sendable {
     struct Config: Sendable {
         /// Console App ID. Empty selects the newer single API key login, in
@@ -146,27 +141,17 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
     private var readyWaiters: [CheckedContinuation<Bool, Never>] = []
     private var finishWaiter: CheckedContinuation<Void, Never>?
 
-    // Segment state, reset with every socket.
-    private var sourceSegment = 0
-    /// The card the current (or last) translated sentence went to.
-    private var translationTarget = 0
-    private var sourceText = ""
-    private var translationText = ""
-    /// A usable start on the source clock; nil keeps untimed frames in order.
-    private var translationStartMS: Int32?
-    private var sourceOpen = false
-    private var translationOpen = false
-    /// Source sentences finished without a translation of their own yet.
-    private var untranslated: [Int] = []
-    /// Recent source intervals. Missing end times must not invent a duration.
-    private var sourceStarts: [(segment: Int, startMS: Int32, endMS: Int32?)] = []
-    /// Completed translation text per recent card, for a sentence that was
-    /// translated in more than one part.
-    private var settledTranslations: [Int: String] = [:]
+    private var segmenter: DoubaoSegmenter
+    private var pauseTimer: DispatchWorkItem?
+    /// How long a card left mid-sentence waits for its next clause. Only a
+    /// fallback for a silence the service does not report: it sends a clause
+    /// once it is over, so a long one is seconds of nothing by itself.
+    private static let pauseTimeout: TimeInterval = 8
 
     init(config: Config, diagnosticLabel: String = "unspecified") {
         self.config = config
         self.diagnosticLabel = diagnosticLabel
+        segmenter = DoubaoSegmenter(translates: config.targetLanguage != nil)
         let callbackQueue = OperationQueue()
         callbackQueue.name = "com.ikuyu.verelay.doubao.websocket"
         callbackQueue.maxConcurrentOperationCount = 1
@@ -228,7 +213,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         isDormant = false
         pingOutstandingSince = nil
         lastPingAt = Date()
-        resetSegments()
+        segmenter.reset(streamID: sessionID)
         setFailed(false)
 
         BridgeLog.socket.notice(
@@ -292,6 +277,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             setFailed(true)
             sweepTimer?.cancel()
             sweepTimer = nil
+            pauseTimer?.cancel()
             if let wakeObserver {
                 NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             }
@@ -316,6 +302,9 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         BridgeLog.socket.notice(
             "[\(self.diagnosticLabel, privacy: .public)] doubao socket dropped: \(reason, privacy: .public)"
         )
+        // The next socket starts a new stream, so a held clause ends here.
+        pauseTimer?.cancel()
+        emit(segmenter.closeSource())
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         isStarted = false
@@ -474,6 +463,12 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
                 switch result {
                 case .failure(let error):
                     if self.isClosing { self.setFailed(true); self.resolveFinish(); return }
+                    // A refused handshake: retrying the same key cannot help.
+                    if !self.isStarted, let status = (task.response as? HTTPURLResponse)?.statusCode,
+                       (400..<500).contains(status), status != 408, status != 429 {
+                        self.fail("Doubao refused the connection (HTTP \(status)). Check the API key and that the service is enabled.")
+                        return
+                    }
                     self.drop(reason: "receive failed: \(error.localizedDescription)")
                 case .success(let message):
                     switch message {
@@ -506,7 +501,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             return
         }
         if Self.tracesFrames {
-            let line = "<< doubao event=\(response.event) status=\(response.statusCode) text=\(response.text.prefix(200)) audio=\(response.data.count)B"
+            let line = "<< doubao event=\(response.event) status=\(response.statusCode) start=\(response.startTime) end=\(response.endTime) speaker=\(response.speakerChanged) muted=\(response.mutedDuration) text=\(response.text.prefix(200)) audio=\(response.data.count)B"
             FileHandle.standardError.write(Data((line + "\n").utf8))
             BridgeLog.socket.notice("\(line, privacy: .public)")
         }
@@ -524,7 +519,6 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             BridgeLog.socket.notice("unhandled doubao event: \(response.event, privacy: .public)")
             return
         }
-        let translates = config.targetLanguage != nil
         switch kind {
         case .sessionStarted:
             isStarted = true
@@ -542,7 +536,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             }
 
         case .sessionFinished:
-            closeOpenSegments()
+            emit(segmenter.finish())
             emit(.finished)
             resolveFinish()
             if !isClosing {
@@ -559,29 +553,27 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
                 : response.message)
 
         case .sourceSubtitleStart:
-            beginSource(at: response.startTime)
+            pauseTimer?.cancel()
+            emit(segmenter.beginSource(at: response.startTime, speakerChanged: response.speakerChanged))
         case .sourceSubtitleResponse:
-            if !sourceOpen { beginSource(at: response.startTime) }
-            sourceText = Self.merge(sourceText, response.text)
-            if !sourceText.isEmpty { emit(.transcript(sourceText), segment: sourceSegment) }
+            pauseTimer?.cancel()
+            emit(segmenter.appendSource(response.text, at: response.startTime))
         case .sourceSubtitleEnd:
-            if !sourceOpen { beginSource(at: response.startTime) }
-            sourceText = Self.merge(sourceText, response.text)
-            endSource(at: response.endTime, translates: translates)
+            emit(segmenter.endSource(response.text, at: response.endTime))
+            // Speech stopped is what lets the player catch up on a backlog.
+            emit(.speechStopped)
+            schedulePauseTimer()
 
         case .translationSubtitleStart:
-            guard translates else { break }
-            beginTranslation(at: response.startTime)
+            emit(segmenter.beginTranslation(at: response.startTime))
         case .translationSubtitleResponse:
-            guard translates else { break }
-            if !translationOpen { beginTranslation(at: response.startTime) }
-            translationText = Self.merge(translationText, response.text)
-            if !translationText.isEmpty { emitTranslation(complete: false) }
+            emit(segmenter.appendTranslation(response.text, at: response.startTime))
         case .translationSubtitleEnd:
-            guard translates else { break }
-            if !translationOpen { beginTranslation(at: response.startTime) }
-            translationText = Self.merge(translationText, response.text)
-            endTranslation(at: response.endTime)
+            emit(segmenter.endTranslation(response.text, at: response.endTime))
+
+        case .audioMuted:
+            // Sent from the second second of silence on.
+            emit(segmenter.closeSource())
 
         case .ttsResponse:
             guard emitAudio(response.data) else { return }
@@ -589,7 +581,7 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
             // The closing frame may carry the sentence's last audio.
             guard emitAudio(response.data) else { return }
             emit(.audioComplete)
-        case .ttsSentenceStart, .usageResponse, .audioMuted:
+        case .ttsSentenceStart, .usageResponse:
             break
 
         case .startSession, .finishSession, .taskRequest, .updateConfig:
@@ -628,134 +620,15 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         return pcm
     }
 
-    private func beginSource(at startMS: Int32) {
-        if sourceOpen { endSource(at: startMS, translates: config.targetLanguage != nil) }
-        sourceSegment += 1
-        sourceText = ""
-        sourceOpen = true
-        if startMS > 0 { sourceStarts.append((sourceSegment, startMS, nil)) }
-        emit(.speechStarted, segment: sourceSegment, audioMS: Int(startMS))
-    }
-
-    private func endSource(at endMS: Int32, translates: Bool) {
-        guard sourceOpen else { return }
-        sourceOpen = false
-        if let index = sourceStarts.lastIndex(where: { $0.segment == sourceSegment }),
-           endMS >= sourceStarts[index].startMS {
-            sourceStarts[index].endMS = endMS
+    private func schedulePauseTimer() {
+        pauseTimer?.cancel()
+        guard segmenter.isWaitingForMore else { return }
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.emit(self.segmenter.closeSource())
         }
-        emit(.speechStopped, segment: sourceSegment, audioMS: Int(endMS))
-        emit(.transcriptComplete(sourceText), segment: sourceSegment)
-        // Speech stopped is what lets the player catch up on a backlog.
-        emit(.speechStopped)
-        if translates, sourceSegment > translationTarget { untranslated.append(sourceSegment) }
-    }
-
-    /// Picks the card a new translated sentence belongs to.
-    ///
-    /// When the frame is timed on the source audio's clock, that is the last
-    /// source sentence to have started by then; a translation that spans two
-    /// source sentences thus lands on the first, and one source sentence
-    /// translated in two parts keeps both on its card. Without usable timing
-    /// it is simply the next card. Either way it never moves backwards.
-    private func beginTranslation(at startMS: Int32) {
-        if translationOpen { endTranslation() }
-        var card = translationTarget + 1
-        translationStartMS = nil
-        if startMS > 0, let first = sourceStarts.first, let last = sourceStarts.last,
-           startMS + 300 >= first.startMS, startMS <= last.startMS + 5_000 {
-            let timed = sourceStarts.last { $0.startMS <= startMS + 300 }?.segment ?? card
-            card = max(timed, translationTarget, 1)
-            translationStartMS = startMS
-        }
-        translationTarget = card
-        translationText = ""
-        translationOpen = true
-        untranslated.removeAll { $0 == card }
-    }
-
-    /// Reports the card's translation: what earlier parts already settled on
-    /// it, followed by the part now streaming.
-    ///
-    /// A card whose translation was already completed only accepts a further
-    /// completion, so a second part streams as repeated completions.
-    private func emitTranslation(complete: Bool) {
-        let settled = settledTranslations[translationTarget] ?? ""
-        let text = Self.join(settled, translationText, language: config.effectiveTargetLanguage)
-        if complete || !settled.isEmpty {
-            emit(.translationComplete(text), segment: translationTarget)
-        } else {
-            emit(.translation(text), segment: translationTarget)
-        }
-        if complete { settledTranslations[translationTarget] = text }
-    }
-
-    private func endTranslation(at endMS: Int32 = 0) {
-        guard translationOpen else { return }
-        translationOpen = false
-        emitTranslation(complete: true)
-        // End timestamps share the source clock. Complete later source cards
-        // already covered by this translation, without waiting for another
-        // translated sentence. A boundary touching the next start does not
-        // cover it, nor does a translation ending inside a known source span.
-        let covered: Set<Int>
-        if let startMS = translationStartMS, endMS > startMS {
-            covered = Set(sourceStarts.compactMap { source in
-                guard source.segment > translationTarget, source.startMS >= startMS,
-                      source.startMS < endMS, source.endMS.map({ $0 <= endMS }) ?? true else { return nil }
-                return source.segment
-            })
-        } else {
-            covered = []
-        }
-        let folded = untranslated.filter { $0 < translationTarget || covered.contains($0) }
-        let finished = Set(folded)
-        untranslated.removeAll { finished.contains($0) }
-        for segment in folded { emit(.responseFinished("completed"), segment: segment) }
-        // Only the last few cards can still be reached by a later part.
-        settledTranslations = settledTranslations.filter { $0.key >= translationTarget - 4 }
-        if sourceStarts.count > 64 { sourceStarts.removeFirst(sourceStarts.count - 64) }
-    }
-
-    private func closeOpenSegments() {
-        if sourceOpen { endSource(at: 0, translates: config.targetLanguage != nil) }
-        if translationOpen { endTranslation() }
-        // A session can end after several source sentences were merged into
-        // one untimed translation, or before a separate translation arrives.
-        for segment in untranslated { emit(.responseFinished("completed"), segment: segment) }
-        untranslated.removeAll()
-    }
-
-    private func resetSegments() {
-        sourceSegment = 0
-        translationTarget = 0
-        sourceText = ""
-        translationText = ""
-        translationStartMS = nil
-        sourceOpen = false
-        translationOpen = false
-        untranslated.removeAll()
-        sourceStarts.removeAll()
-        settledTranslations.removeAll()
-    }
-
-    /// Two parts of one translated sentence. Chinese and Japanese are
-    /// written without spaces between them.
-    static func join(_ first: String, _ second: String, language: String) -> String {
-        guard !first.isEmpty else { return second }
-        guard !second.isEmpty else { return first }
-        return first + (["zh", "ja"].contains(language) ? "" : " ") + second
-    }
-
-    /// Joins a subtitle frame onto the sentence so far. The service sends
-    /// growing snapshots on some paths and bare increments on others, so a
-    /// frame that already contains the text is taken as the new whole and
-    /// anything else is appended.
-    static func merge(_ current: String, _ incoming: String) -> String {
-        guard !incoming.isEmpty else { return current }
-        if current.isEmpty || incoming.hasPrefix(current) { return incoming }
-        if current.hasSuffix(incoming) || current.hasPrefix(incoming) { return current }
-        return current + incoming
+        pauseTimer = timer
+        queue.asyncAfter(deadline: .now() + Self.pauseTimeout, execute: timer)
     }
 
     /// The service's own "try again" answers: busy servers and packets that
@@ -798,11 +671,8 @@ nonisolated final class DoubaoTranslationClient: NSObject, LiveTranslationSessio
         onEvent?(event)
     }
 
-    private func emit(_ event: TranslationClient.Event, segment: Int, audioMS: Int? = nil) {
-        let identity = TranslationClient.EventIdentity(
-            streamID: sessionID, itemID: "seg-\(segment)", audioMS: audioMS
-        )
-        onEvent?(.identified(identity, event))
+    private func emit(_ events: [TranslationClient.Event]) {
+        for event in events { emit(event) }
     }
 
     #if DEBUG

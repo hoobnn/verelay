@@ -567,7 +567,7 @@ struct GeminiAudioAndSegmentationTests {
         let openEvents = tracker.accept(inputText: "今天我們討論", outputText: "Today we discuss", hadVoiceAudio: true, sampleCount: 6_000)
         #expect(openEvents.contains { if case .speechStarted = $0.payload { return true }; return false })
         let deltas = openEvents.compactMap { event -> String? in
-            if case .transcriptDelta(let t) = event.payload { return t }
+            if case .transcript(let t) = event.payload { return t }
             return nil
         }
         #expect(deltas == ["今天我们讨论"])
@@ -587,6 +587,63 @@ struct GeminiAudioAndSegmentationTests {
         }
         #expect(sourceComplete == ["今天我们讨论"])
         #expect(translationComplete == ["Today we discuss"])
+    }
+
+    /// The cards a run of (source, translation) chunks produces.
+    private func cards(
+        _ chunks: [(String?, String?)], source: String = "en", target: String? = "zh"
+    ) -> [[String]] {
+        var tracker = GeminiSegmentTracker(sourceLanguage: source, targetLanguage: target)
+        var events = chunks.flatMap {
+            tracker.accept(inputText: $0.0, outputText: $0.1, hadVoiceAudio: true, sampleCount: 24_000)
+        }
+        events += tracker.closeOpen(status: "completed")
+        var result: [[String]] = []
+        for event in events {
+            if case .transcriptComplete(let text) = event.payload { result.append([text]) }
+            if case .translationComplete(let text) = event.payload { result[result.count - 1].append(text) }
+        }
+        return result
+    }
+
+    @Test func sentencesEndingMidChunkSplitAndKeepTheirOwnSource() {
+        // The source is always about a sentence ahead of the translation.
+        #expect(cards([
+            ("I wanted to talk about the delivery", nil),
+            (" schedule for next week. Our warehouse", "我想聊聊下周的"),
+            (" is closed on Monday, so the earliest", "交货安排。我们仓库"),
+            (" we can ship is Tuesday.", "周一不开门，所以最早"),
+            (nil, "周二才能发货。"),
+        ]) == [
+            ["I wanted to talk about the delivery schedule for next week.", "我想聊聊下周的交货安排。"],
+            ["Our warehouse is closed on Monday, so the earliest we can ship is Tuesday.",
+             "我们仓库周一不开门，所以最早周二才能发货。"],
+        ])
+    }
+
+    @Test func unequalSentenceCountsStayAligned() {
+        // Two into one, then one into two.
+        #expect(cards([
+            ("Hello. Thanks for calling us back today. ", nil),
+            ("Sure, we can send the corrected invoice to your finance team before Friday afternoon.",
+             "你好，感谢您今天给我们回电。"),
+            (nil, "没问题。"),
+            (" Does that work?", "我们可以在周五下午之前把更正后的发票发给您的财务团队。"),
+            (nil, "这样可以吗？"),
+        ]) == [
+            ["Hello. Thanks for calling us back today.", "你好，感谢您今天给我们回电。"],
+            ["Sure, we can send the corrected invoice to your finance team before Friday afternoon.",
+             "没问题。我们可以在周五下午之前把更正后的发票发给您的财务团队。"],
+            ["Does that work?", "这样可以吗？"],
+        ])
+    }
+
+    @Test func aClosedSentenceStillCountsAsActiveUntilQuiet() {
+        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
+        _ = tracker.accept(inputText: "可以。", outputText: "Sure.", hadVoiceAudio: true, sampleCount: 6_000)
+        #expect(!tracker.isOpen && tracker.isActive)
+        _ = tracker.accept(inputText: nil, outputText: nil, hadVoiceAudio: false, sampleCount: 60_000)
+        #expect(!tracker.isActive)
     }
 
     @Test func segmentTrackerSplitsLongTranscribeMonologueWithoutTranslation() {

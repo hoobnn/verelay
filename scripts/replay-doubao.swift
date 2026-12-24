@@ -121,8 +121,8 @@ private struct ReplayError: LocalizedError {
             throw ReplayError(message: "Doubao credentials unavailable; configure the app or DOUBAO_API_KEY / DOUBAO_APP_ID + DOUBAO_ACCESS_TOKEN")
         }
         let pcm = try Data(contentsOf: URL(fileURLWithPath: args[1]))
-        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= 960_000 else {
-            throw ReplayError(message: "Input must be 16 kHz mono Int16 PCM, 0–30 seconds")
+        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= 5_760_000 else {
+            throw ReplayError(message: "Input must be 16 kHz mono Int16 PCM, 0–180 seconds")
         }
         let log = try ReplayTrace(path: args[2], token: credentials.accessToken)
         let client = DoubaoTranslationClient(config: .init(

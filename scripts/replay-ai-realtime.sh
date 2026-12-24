@@ -19,6 +19,8 @@ swiftc -module-cache-path "$replay_tmp/cache" -default-isolation MainActor -D DE
   "$repo_dir/Verelay/Translation/LiveTranslationSession.swift" \
   "$repo_dir/Verelay/Translation/DoubaoTranslationClient.swift" \
   "$repo_dir/Verelay/Translation/DoubaoProtocol.swift" \
+  "$repo_dir/Verelay/Translation/DoubaoSegmenter.swift" \
+  "$repo_dir/Verelay/Translation/SentenceBoundary.swift" \
   "$repo_dir/Verelay/Translation/ServerItemLinks.swift" \
   "$repo_dir/Verelay/Translation/CredentialStore.swift" \
   "$repo_dir/Verelay/CallAudioKit/BridgeLog.swift" \

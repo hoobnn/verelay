@@ -123,13 +123,29 @@ nonisolated struct GeminiOutputAudioGate: Sendable {
 
 // MARK: - Virtual Segment Tracker (sample-clock driven)
 
-/// Converts Gemini's continuous turn-less transcription stream into `Verelay`
-/// cards (`seg-n`) with full accumulated text on completion so `SubtitleModel`,
-/// `DiagnosticsModel`, and `CallAgent` all stay consistent.
+/// Cuts Gemini's two continuous transcripts into `Verelay` cards (`seg-n`).
+///
+/// The service sends source and translation as separate running texts, about
+/// once a second, with no turns and no link between them. The translation
+/// lags the source, and a sentence usually ends in the middle of a chunk. So
+/// a card closes when a translated sentence ends, takes the source sentences
+/// that match it, and hands whatever has been said since to the next card.
+/// The match goes by how much is said on either side, because one sentence
+/// may be translated as two or two as one.
+///
+/// Text events carry the card's full text, since a cut moves text on to the
+/// next card.
 nonisolated struct GeminiSegmentTracker: Sendable {
     /// 2.5 s of 24 kHz quiet samples closes a finished utterance without
     /// falsely splitting across a single missed 1 s transcription tick.
     static let quietCloseSamples = 24_000 * 5 / 2
+    /// How far apart in weight the two sides of a card normally are, and may
+    /// be at most.
+    private static let fairImbalance = 1.5
+    private static let maximumImbalance = 2.0
+    /// A side this heavy (about 15 s of speech) is cut without waiting for
+    /// its counterpart; text with no sentence end at all gets twice as long.
+    private static let softLimit = 70.0
 
     private let sourceLanguage: String
     private let targetLanguage: String?
@@ -137,6 +153,9 @@ nonisolated struct GeminiSegmentTracker: Sendable {
 
     private var segmentIndex = 0
     private(set) var isOpen = false
+    /// Text arrived less than `quietCloseSamples` ago. Outlasts the card: a
+    /// closed sentence does not mean the service has nothing more on its way.
+    private(set) var isActive = false
     private var sourceText = ""
     private var translationText = ""
     private var quietSamples = 0
@@ -148,12 +167,9 @@ nonisolated struct GeminiSegmentTracker: Sendable {
     }
 
     mutating func resetStream(_ newStreamID: String) {
-        streamID = newStreamID
-        segmentIndex = 0
-        isOpen = false
-        sourceText = ""
-        translationText = ""
-        quietSamples = 0
+        self = GeminiSegmentTracker(
+            sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, streamID: newStreamID
+        )
     }
 
     mutating func accept(
@@ -162,55 +178,66 @@ nonisolated struct GeminiSegmentTracker: Sendable {
         hadVoiceAudio: Bool,
         sampleCount: Int
     ) -> [TranslationClient.Event] {
-        var events: [TranslationClient.Event] = []
-        let rawInput = inputText ?? ""
-        let normalizedInput = GeminiLiveProtocol.normalizeSourceText(rawInput, sourceLanguage: sourceLanguage)
-        let rawOutput = targetLanguage != nil ? (outputText ?? "") : ""
-        let hasText = !normalizedInput.isEmpty || !rawOutput.isEmpty
+        let input = GeminiLiveProtocol.normalizeSourceText(inputText ?? "", sourceLanguage: sourceLanguage)
+        let output = targetLanguage != nil ? (outputText ?? "") : ""
 
-        if hasText {
-            quietSamples = 0
-            if !isOpen {
-                segmentIndex += 1
-                isOpen = true
-                sourceText = ""
-                translationText = ""
-                events.append(identified(.speechStarted))
-            }
-            if !normalizedInput.isEmpty {
-                sourceText += normalizedInput
-                events.append(identified(.transcriptDelta(normalizedInput)))
-            }
-            if !rawOutput.isEmpty {
-                translationText += rawOutput
-                events.append(identified(.translationDelta(rawOutput)))
-            }
-            if shouldSplitLongSegment() {
-                events.append(contentsOf: closeOpen(status: "completed"))
-            }
-        } else if isOpen {
-            if hadVoiceAudio {
-                quietSamples = 0
-            } else {
-                quietSamples += max(sampleCount, 0)
-                if quietSamples >= Self.quietCloseSamples {
-                    events.append(contentsOf: closeOpen(status: "completed"))
-                }
-            }
+        guard !input.isEmpty || !output.isEmpty else {
+            guard isActive else { return [] }
+            quietSamples = hadVoiceAudio ? 0 : quietSamples + max(sampleCount, 0)
+            return quietSamples >= Self.quietCloseSamples ? closeOpen(status: "completed") : []
+        }
+
+        quietSamples = 0
+        isActive = true
+        sourceText += input
+        translationText += output
+        var events = openIfNeeded()
+        var changedSource = !input.isEmpty, changedTranslation = !output.isEmpty
+        while let cut = nextCut() {
+            let source = String(sourceText[cut.source...])
+            let translation = String(translationText[cut.translation...])
+            sourceText = String(sourceText[..<cut.source])
+            translationText = String(translationText[..<cut.translation])
+            events += closeCard(status: "completed")
+            // Leading space only: the next chunk may rely on the trailing one.
+            sourceText = String(source.drop(while: \.isWhitespace))
+            translationText = String(translation.drop(while: \.isWhitespace))
+            events += openIfNeeded()
+            changedSource = true
+            changedTranslation = true
+        }
+        if changedSource, !sourceText.isEmpty {
+            events.append(identified(.transcript(Self.trimmed(sourceText))))
+        }
+        if changedTranslation, !translationText.isEmpty {
+            events.append(identified(.translation(Self.trimmed(translationText))))
         }
         return events
     }
 
+    /// Ends the stream's current utterance: nothing more is expected.
     mutating func closeOpen(status: String) -> [TranslationClient.Event] {
+        quietSamples = 0
+        isActive = false
+        return closeCard(status: status)
+    }
+
+    private mutating func openIfNeeded() -> [TranslationClient.Event] {
+        guard !isOpen, !Self.trimmed(sourceText + translationText).isEmpty else { return [] }
+        segmentIndex += 1
+        isOpen = true
+        return [identified(.speechStarted)]
+    }
+
+    private mutating func closeCard(status: String) -> [TranslationClient.Event] {
         guard isOpen else { return [] }
         isOpen = false
-        quietSamples = 0
         var events: [TranslationClient.Event] = [
             identified(.speechStopped),
-            identified(.transcriptComplete(sourceText)),
+            identified(.transcriptComplete(Self.trimmed(sourceText))),
         ]
         if targetLanguage != nil {
-            events.append(identified(.translationComplete(translationText)))
+            events.append(identified(.translationComplete(Self.trimmed(translationText))))
         }
         events.append(identified(.responseFinished(status)))
         sourceText = ""
@@ -218,35 +245,64 @@ nonisolated struct GeminiSegmentTracker: Sendable {
         return events
     }
 
-    private func shouldSplitLongSegment() -> Bool {
-        // Split on translation bounds while translating; fall back to source
-        // in transcribe mode or during same-language silence.
-        if let targetLanguage, !translationText.isEmpty {
-            let cap = Self.softLimit(for: targetLanguage)
-            if translationText.count >= cap * 2 { return true }
-            return translationText.count >= cap && Self.endsWithSentencePunctuation(translationText)
+    // MARK: - cutting
+
+    private typealias Cut = (source: String.Index, translation: String.Index)
+
+    /// Where the open card should end, or nil to keep it open.
+    private func nextCut() -> Cut? {
+        let sourceEnds = SentenceBoundary.ends(in: sourceText)
+        guard targetLanguage != nil else {
+            let end = sourceEnds.first ?? Self.forcedEnd(in: sourceText)
+            return end.map { ($0, translationText.startIndex) }
         }
-        let cap = Self.softLimit(for: sourceLanguage)
-        if sourceText.count >= cap * 2 { return true }
-        return sourceText.count >= cap && Self.endsWithSentencePunctuation(sourceText)
+        guard !translationText.isEmpty else {
+            // Speech already in the target language is not translated. Until
+            // that much has gone by, the translation may just be late.
+            guard SentenceBoundary.weight(of: sourceText) >= Self.softLimit,
+                  let end = sourceEnds.last ?? Self.forcedEnd(in: sourceText) else { return nil }
+            return (end, translationText.startIndex)
+        }
+
+        for translationEnd in SentenceBoundary.ends(in: translationText) {
+            let said = SentenceBoundary.weight(of: translationText[..<translationEnd])
+            let candidates = sourceEnds.map { end in
+                (end: end, imbalance: Self.imbalance(SentenceBoundary.weight(of: sourceText[..<end]), said))
+            }
+            // The first fair match, not the best: a short sentence after it
+            // often evens out the count without belonging here.
+            let match = candidates.first { $0.imbalance <= Self.fairImbalance }
+                ?? candidates.min { $0.imbalance < $1.imbalance }
+            if let match, match.imbalance <= Self.maximumImbalance { return (match.end, translationEnd) }
+            // No fair match, and neither side is likely to produce one.
+            if said >= Self.softLimit { return (match?.end ?? sourceText.endIndex, translationEnd) }
+        }
+        guard let end = Self.forcedEnd(in: translationText) else { return nil }
+        return (sourceEnds.last ?? sourceText.endIndex, end)
     }
 
-    private static func softLimit(for language: String) -> Int {
-        ["zh", "ja", "ko"].contains(language) ? 80 : 160
+    /// How many times heavier one side is; the constant keeps two-word
+    /// sentences from looking lopsided.
+    private static func imbalance(_ first: Double, _ second: Double) -> Double {
+        let ratio = (first + 2) / (second + 2)
+        return max(ratio, 1 / ratio)
     }
 
-    private static func endsWithSentencePunctuation(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let last = trimmed.last else { return false }
-        return ".?!。？！".contains(last)
+    /// For text that never ends a sentence: its last word boundary, once it
+    /// is twice the soft limit.
+    private static func forcedEnd(in text: String) -> String.Index? {
+        guard SentenceBoundary.weight(of: text) >= softLimit * 2 else { return nil }
+        guard let space = text.dropLast().lastIndex(where: { $0.isWhitespace || "，、；,;".contains($0) })
+        else { return text.endIndex }
+        return text.index(after: space)
+    }
+
+    private static func trimmed(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func identified(_ event: TranslationClient.Event) -> TranslationClient.Event {
-        let identity = TranslationClient.EventIdentity(
-            streamID: streamID,
-            itemID: "seg-\(segmentIndex)"
-        )
-        return .identified(identity, event)
+        .identified(.init(streamID: streamID, itemID: "seg-\(segmentIndex)"), event)
     }
 }
 
@@ -497,7 +553,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         return
                     }
                     isFinishing = true
-                    if segments.isOpen || audioGate.isActive { sawOpenOrAudio = true }
+                    if segments.isActive || audioGate.isActive { sawOpenOrAudio = true }
 
                     // Wait for both in-flight and queued frames to clear before
                     // counting silence drain or declaring completion.
@@ -506,7 +562,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         return
                     }
 
-                    if (sawOpenOrAudio && !segments.isOpen && !audioGate.isActive && silenceTicksSent >= 15)
+                    if (sawOpenOrAudio && !segments.isActive && !audioGate.isActive && silenceTicksSent >= 15)
                         || silenceTicksSent >= maxSilenceTicks {
                         flushOpenAudioAndSegments(status: "completed")
                         emit(.finished)
@@ -782,7 +838,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         let now = Date()
         let deadlineReached = rotationDeadline.map { now >= $0 } ?? false
         let hasPendingSend = sendInFlight || outbound.contains { $0.audioBytes > 0 }
-        let outputIdle = !audioGate.isActive && !segments.isOpen
+        let outputIdle = !audioGate.isActive && !segments.isActive
         let inputQuiet = now.timeIntervalSince(lastActiveInputAt) >= goAwayQuietInputWindow
         guard deadlineReached || (!hasPendingSend && outputIdle && inputQuiet) else {
             scheduleRotationRecheck()

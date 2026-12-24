@@ -124,18 +124,22 @@ struct DoubaoProtocolTests {
         }
     }
 
-    @Test func mergeAcceptsSnapshotsAndIncrements() {
-        #expect(DoubaoTranslationClient.merge("", "你好") == "你好")
-        #expect(DoubaoTranslationClient.merge("你好", "你好世界") == "你好世界")
-        #expect(DoubaoTranslationClient.merge("Hello", " world") == "Hello world")
-        #expect(DoubaoTranslationClient.merge("Hello world", "world") == "Hello world")
-        #expect(DoubaoTranslationClient.merge("Hello", "") == "Hello")
+    @Test func sentenceEndsIgnoreDecimalsTitlesAndInitials() {
+        func sentences(_ text: String) -> Int { SentenceBoundary.ends(in: text).count }
+        #expect(sentences("It costs 3.5 dollars. Is that okay?") == 2)
+        #expect(sentences("Mr. Smith is here.") == 1)
+        #expect(sentences("The U.S. market is open.") == 1)
+        #expect(sentences("可以吗？可以。") == 2)
+        #expect(sentences("He said \"no.\" Then he left.") == 2)
+        #expect(!SentenceBoundary.endsSentence("Our warehouse is closed on Monday, "))
+        #expect(SentenceBoundary.endsSentence("so it ships on Tuesday. "))
     }
 
-    @Test func joinSpacesOnlyWordSeparatedLanguages() {
-        #expect(DoubaoTranslationClient.join("A long", "sentence.", language: "en") == "A long sentence.")
-        #expect(DoubaoTranslationClient.join("很长的", "一句话", language: "zh") == "很长的一句话")
-        #expect(DoubaoTranslationClient.join("", "x", language: "en") == "x")
+    @Test func joiningSpacesOnlyWordSeparatedScripts() {
+        #expect(SentenceBoundary.join("A long", "sentence.") == "A long sentence.")
+        #expect(SentenceBoundary.join("Monday, ", "so") == "Monday, so")
+        #expect(SentenceBoundary.join("很长的", "一句话") == "很长的一句话")
+        #expect(SentenceBoundary.join("", "x") == "x")
     }
 
     @Test func floatAudioClipsSafelyAndRejectsPartialSamples() {
@@ -265,7 +269,7 @@ struct DoubaoClientEventTests {
         client.applyForTesting(frame(150))
         client.applyForTesting(frame(650))
         client.applyForTesting(frame(651, "你好"))
-        client.applyForTesting(frame(651, "你好世界"))
+        client.applyForTesting(frame(651, "世界"))
         client.applyForTesting(frame(652, "你好世界。"))
         client.applyForTesting(frame(653))
         client.applyForTesting(frame(654, "Hello"))
@@ -286,9 +290,9 @@ struct DoubaoClientEventTests {
     @Test func aTranslationSpanningTwoSentencesClosesTheSecondCard() {
         let (client, log) = client()
         client.applyForTesting(frame(150))
-        client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "第一句"))
-        client.applyForTesting(frame(650, start: 3_000)); client.applyForTesting(frame(652, "第二句"))
-        client.applyForTesting(frame(650, start: 5_000)); client.applyForTesting(frame(652, "第三句"))
+        client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "第一句。"))
+        client.applyForTesting(frame(650, start: 3_000)); client.applyForTesting(frame(652, "第二句。"))
+        client.applyForTesting(frame(650, start: 5_000)); client.applyForTesting(frame(652, "第三句。"))
         // One translation for the first two, timed from the first.
         client.applyForTesting(frame(653, start: 1_000)); client.applyForTesting(frame(655, "One and two."))
         client.applyForTesting(frame(653, start: 5_000)); client.applyForTesting(frame(655, "Three."))
@@ -301,7 +305,7 @@ struct DoubaoClientEventTests {
     @Test func aSentenceTranslatedInTwoPartsKeepsBothOnItsCard() {
         let (client, log) = client()
         client.applyForTesting(frame(150))
-        client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "很长的一句话"))
+        client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "很长的一句话。"))
         client.applyForTesting(frame(653, start: 1_000)); client.applyForTesting(frame(655, "A long"))
         client.applyForTesting(frame(653, start: 1_800)); client.applyForTesting(frame(655, "sentence."))
         #expect(log.segments.last == "seg-1:translationComplete:A long sentence.")
@@ -314,11 +318,11 @@ struct DoubaoClientEventTests {
         let (client, log) = client()
         client.applyForTesting(frame(150))
         client.applyForTesting(frame(650, start: 1_000))
-        client.applyForTesting(frame(652, "第一句", end: 2_000))
+        client.applyForTesting(frame(652, "第一句。", end: 2_000))
         client.applyForTesting(frame(650, start: 3_000))
-        client.applyForTesting(frame(652, "第二句", end: sourceEnd))
+        client.applyForTesting(frame(652, "第二句。", end: sourceEnd))
         client.applyForTesting(frame(650, start: 5_000))
-        client.applyForTesting(frame(652, "第三句", end: 6_000))
+        client.applyForTesting(frame(652, "第三句。", end: 6_000))
         client.applyForTesting(frame(653, start: 1_000))
         client.applyForTesting(frame(655, "One and two.", start: 1_000, end: 4_000))
         #expect(log.segments.suffix(2) == [
@@ -333,9 +337,9 @@ struct DoubaoClientEventTests {
         let (client, log) = client()
         client.applyForTesting(frame(150))
         client.applyForTesting(frame(650, start: 1_000))
-        client.applyForTesting(frame(652, "很长的一句话", end: 2_800))
+        client.applyForTesting(frame(652, "很长的一句话。", end: 2_800))
         client.applyForTesting(frame(650, start: 3_000))
-        client.applyForTesting(frame(652, "下一句", end: 4_000))
+        client.applyForTesting(frame(652, "下一句。", end: 4_000))
         client.applyForTesting(frame(653, start: 1_000))
         client.applyForTesting(frame(655, "A long", start: 1_000, end: 1_800))
         client.applyForTesting(frame(653, start: 1_800))
@@ -351,9 +355,9 @@ struct DoubaoClientEventTests {
             let (client, log) = client()
             client.applyForTesting(frame(150))
             client.applyForTesting(frame(650, start: 1_000))
-            client.applyForTesting(frame(652, "第一句", end: 2_000))
+            client.applyForTesting(frame(652, "第一句。", end: 2_000))
             client.applyForTesting(frame(650, start: 3_000))
-            client.applyForTesting(frame(652, "第二句", end: 5_000))
+            client.applyForTesting(frame(652, "第二句。", end: 5_000))
             client.applyForTesting(frame(653, start: 1_000))
             client.applyForTesting(frame(655, "First.", start: 1_000, end: end))
             #expect(!log.segments.contains("seg-2:responseFinished:completed"))
@@ -366,8 +370,8 @@ struct DoubaoClientEventTests {
         for (start, end) in timings {
             let (client, log) = client()
             client.applyForTesting(frame(150))
-            client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "第一句"))
-            client.applyForTesting(frame(650, start: 3_000)); client.applyForTesting(frame(652, "第二句"))
+            client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "第一句。"))
+            client.applyForTesting(frame(650, start: 3_000)); client.applyForTesting(frame(652, "第二句。"))
             client.applyForTesting(frame(653, start: start))
             client.applyForTesting(frame(655, "First.", start: start, end: end))
             #expect(!log.segments.contains("seg-2:responseFinished:completed"))
@@ -378,8 +382,8 @@ struct DoubaoClientEventTests {
     @Test func sessionEndClosesSourcesWithNoSeparateTranslationExactlyOnce() {
         let (client, log) = client()
         client.applyForTesting(frame(150))
-        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "嗯"))
-        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "好的"))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "嗯。"))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "好的。"))
         client.applyForTesting(frame(653)); client.applyForTesting(frame(655, "Mm."))
         client.applyForTesting(frame(650)); client.applyForTesting(frame(651, "还没分句"))
         // Retire the transport before injecting its final response: this test
@@ -396,8 +400,8 @@ struct DoubaoClientEventTests {
     @Test func untimedTranslationsPairInOrder() {
         let (client, log) = client()
         client.applyForTesting(frame(150))
-        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "嗯"))
-        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "好的"))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "嗯。"))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "好的。"))
         client.applyForTesting(frame(653)); client.applyForTesting(frame(655, "Mm."))
         client.applyForTesting(frame(653)); client.applyForTesting(frame(655, "Okay."))
         #expect(log.segments.contains("seg-1:translationComplete:Mm."))
@@ -405,12 +409,84 @@ struct DoubaoClientEventTests {
         client.close()
     }
 
+    /// Frames and times as the live service sent them.
+    @Test func clausesOfOneSentenceShareACard() {
+        let (client, log) = client(target: "zh")
+        client.applyForTesting(frame(150))
+        client.applyForTesting(frame(650, start: 5_460))
+        client.applyForTesting(frame(652, "Our warehouse is closed on Monday, ", end: 7_380))
+        client.applyForTesting(frame(653, start: 5_460))
+        client.applyForTesting(frame(655, "我们的仓库周一闭库，", start: 5_460, end: 7_380))
+        // Half a sentence is not something to answer yet.
+        #expect(!log.segments.contains { $0.contains("Complete") })
+        client.applyForTesting(frame(650, start: 7_540))
+        client.applyForTesting(frame(652, "so the earliest we can ship is Tuesday morning. ", end: 10_260))
+        client.applyForTesting(frame(653, start: 7_540))
+        client.applyForTesting(frame(655, "所以最早只能在周二上午发货。", start: 7_540, end: 10_260))
+        client.applyForTesting(frame(650, start: 10_420))
+        client.applyForTesting(frame(651, "If"))
+        #expect(log.segments.filter { $0.contains("Complete") } == [
+            "seg-1:transcriptComplete:Our warehouse is closed on Monday, so the earliest we can ship is Tuesday morning.",
+            "seg-1:translationComplete:我们的仓库周一闭库，所以最早只能在周二上午发货。",
+        ])
+        #expect(log.segments.last == "seg-2:transcript:If")
+        client.close()
+    }
+
+    /// The next clause arrives only once it is over, seconds after this one.
+    @Test func anOpeningWordAfterASilenceWaitsForItsSentence() {
+        let (client, log) = client(target: "zh")
+        client.applyForTesting(frame(150))
+        client.applyForTesting(frame(250, start: 17_052, end: 19_148))
+        client.applyForTesting(frame(650, start: 19_400)); client.applyForTesting(frame(652, "Also, ", end: 19_720))
+        client.applyForTesting(frame(653, start: 19_400)); client.applyForTesting(frame(655, "另外，", start: 19_400, end: 19_720))
+        Thread.sleep(forTimeInterval: 3.4)
+        client.applyForTesting(frame(650, start: 20_040))
+        client.applyForTesting(frame(652, "the invoice had the wrong address on it. ", end: 22_920))
+        client.applyForTesting(frame(653, start: 20_040))
+        client.applyForTesting(frame(655, "发票上的地址有误。", start: 20_040, end: 22_920))
+        #expect(log.segments.filter { $0.contains("Complete") } == [
+            "seg-1:transcriptComplete:Also, the invoice had the wrong address on it.",
+            "seg-1:translationComplete:另外，发票上的地址有误。",
+        ])
+        client.close()
+    }
+
+    /// "1500" arrives as "1", "5", "0", "0": the second zero is not a repeat.
+    @Test func repeatedIncrementsAreKeptAndTheEndFrameIsFinal() {
+        let (client, log) = client(target: "zh")
+        client.applyForTesting(frame(150))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "You have $1500."))
+        client.applyForTesting(frame(653))
+        for part in ["您有", "1", "5", "0", "0"] { client.applyForTesting(frame(654, part)) }
+        #expect(log.segments.last == "seg-1:translation:您有1500")
+        client.applyForTesting(frame(655, "您有1500美元。"))
+        #expect(log.segments.last == "seg-1:translationComplete:您有1500美元。")
+        client.close()
+    }
+
+    @Test func aPauseOrAnotherSpeakerEndsAnUnfinishedSentence() {
+        let (client, log) = client()
+        client.applyForTesting(frame(150))
+        client.applyForTesting(frame(650, start: 1_000)); client.applyForTesting(frame(652, "我想想，", end: 2_000))
+        client.applyForTesting(frame(650, start: 4_500)); client.applyForTesting(frame(652, "那个，", end: 5_000))
+        var other = frame(650, start: 5_200)
+        other.speakerChanged = true
+        client.applyForTesting(other); client.applyForTesting(frame(652, "喂，", end: 5_600))
+        #expect(!log.segments.contains("seg-3:transcriptComplete:喂，"))
+        client.applyForTesting(frame(250))
+        #expect(log.segments.filter { $0.contains("transcriptComplete") } == [
+            "seg-1:transcriptComplete:我想想，", "seg-2:transcriptComplete:那个，", "seg-3:transcriptComplete:喂，",
+        ])
+        client.close()
+    }
+
     @Test func transcriptionDropsTheTranslation() {
         let (client, log) = client(target: nil)
         client.applyForTesting(frame(150))
-        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "原文"))
+        client.applyForTesting(frame(650)); client.applyForTesting(frame(652, "原文。"))
         client.applyForTesting(frame(653)); client.applyForTesting(frame(655, "Source"))
-        #expect(log.segments == ["seg-1:transcriptComplete:原文"])
+        #expect(log.segments == ["seg-1:transcriptComplete:原文。"])
         client.close()
     }
 
