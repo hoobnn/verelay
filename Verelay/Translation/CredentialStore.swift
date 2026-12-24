@@ -50,23 +50,132 @@ nonisolated struct CredentialStore {
 
     /// Whichever provider's credentials a session needs.
     enum ForProvider: Sendable, Equatable {
+        case gemini(GeminiCredentials)
         case qwen(Credentials)
         case doubao(DoubaoCredentials)
-
-        var isComplete: Bool {
-            switch self {
-            case .qwen(let credentials): credentials.isComplete
-            case .doubao(let credentials): credentials.isComplete
-            }
-        }
     }
 
     static func load(for provider: TranslationProvider) -> ForProvider {
         switch provider {
+        case .gemini: .gemini(loadGemini())
         case .qwen: .qwen(load())
         case .doubao: .doubao(loadDoubao())
         }
     }
+
+    // MARK: - Gemini
+
+    struct GeminiCredentials: Sendable, Equatable, Codable {
+        static let defaultVoiceName = "Fola"
+
+        enum AuthMode: String, CaseIterable, Identifiable, Sendable, Codable {
+            case vertexADC
+            case apiKey
+            var id: String { rawValue }
+        }
+
+        var authMode: AuthMode = .vertexADC
+        /// Optional Google Cloud Resource Project override; empty uses
+        /// `GOOGLE_CLOUD_PROJECT` or the ADC file's `quota_project_id`.
+        var projectID: String = ""
+        /// Used only when `authMode == .apiKey`.
+        var apiKey: String = ""
+        /// Preset voice name when voice cloning is off; empty defaults to `Fola`.
+        var voiceName: String = GeminiCredentials.defaultVoiceName
+        /// Whether input speech already in the target language is echoed back.
+        var echoTargetLanguage: Bool = false
+        /// Set when an existing Keychain entry cannot be read or decoded so
+        /// startup never falls back silently from API Key mode to Vertex ADC.
+        fileprivate(set) var keychainReadFailed: Bool = false
+
+        enum CodingKeys: String, CodingKey {
+            case authMode, projectID, apiKey, voiceName, echoTargetLanguage
+        }
+
+        init(
+            authMode: AuthMode = .vertexADC,
+            projectID: String = "",
+            apiKey: String = "",
+            voiceName: String = GeminiCredentials.defaultVoiceName,
+            echoTargetLanguage: Bool = false,
+            keychainReadFailed: Bool = false
+        ) {
+            self.authMode = authMode
+            self.projectID = projectID
+            self.apiKey = apiKey
+            self.voiceName = voiceName
+            self.echoTargetLanguage = echoTargetLanguage
+            self.keychainReadFailed = keychainReadFailed
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            authMode = try container.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .vertexADC
+            projectID = try container.decodeIfPresent(String.self, forKey: .projectID) ?? ""
+            apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+            voiceName = try container.decodeIfPresent(String.self, forKey: .voiceName)
+                ?? Self.defaultVoiceName
+            echoTargetLanguage = try container.decodeIfPresent(Bool.self, forKey: .echoTargetLanguage)
+                ?? false
+            keychainReadFailed = false
+        }
+    }
+
+    private static let geminiService = "com.ikuyu.livetranslate-bridge.gemini"
+
+    static var geminiAPIKeyFromEnvironment: Bool {
+        let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !key.isEmpty
+    }
+
+    /// Loads only the Keychain-persisted Gemini configuration, never merging
+    /// temporary environment variables, so Settings cannot accidentally save
+    /// an override back to the Keychain.
+    static func loadStoredGemini() -> GeminiCredentials {
+        let (status, data) = readStatus(service: geminiService)
+        return decodeGeminiKeychainItem(status: status, data: data)
+    }
+
+    static func loadGemini() -> GeminiCredentials {
+        applyingGeminiEnvironment(to: loadStoredGemini())
+    }
+
+    static func decodeGeminiKeychainItem(status: OSStatus, data: Data?) -> GeminiCredentials {
+        if status == errSecItemNotFound {
+            return GeminiCredentials(authMode: .vertexADC)
+        }
+        guard status == errSecSuccess, let data,
+              let decoded = try? JSONDecoder().decode(GeminiCredentials.self, from: data) else {
+            return GeminiCredentials(authMode: .vertexADC, keychainReadFailed: true)
+        }
+        return decoded
+    }
+
+    static func applyingGeminiEnvironment(
+        to base: GeminiCredentials,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> GeminiCredentials {
+        guard let key = environment["GEMINI_API_KEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else {
+            return base
+        }
+        var effective = base
+        effective.authMode = .apiKey
+        effective.apiKey = key
+        effective.keychainReadFailed = false
+        return effective
+    }
+
+    @discardableResult
+    static func saveGemini(_ credentials: GeminiCredentials) -> Bool {
+        guard let data = try? JSONEncoder().encode(credentials) else { return false }
+        return write(data, service: geminiService)
+    }
+
+    @discardableResult
+    static func clearGemini() -> Bool { delete(service: geminiService) }
 
     // MARK: - Doubao
 
@@ -186,14 +295,19 @@ nonisolated struct CredentialStore {
     // MARK: - keychain
 
     private static func read(service: String) -> Data? {
+        let (status, data) = readStatus(service: service)
+        return status == errSecSuccess ? data : nil
+    }
+
+    private static func readStatus(service: String) -> (status: OSStatus, data: Data?) {
         var query = baseQuery(service: service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
-        else { return nil }
-        return item as? Data
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess else { return (status, nil) }
+        return (status, item as? Data)
     }
 
     private static func write(_ data: Data, service: String) -> Bool {

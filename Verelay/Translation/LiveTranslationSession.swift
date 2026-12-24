@@ -41,26 +41,56 @@ nonisolated enum TranslationProvider: String, CaseIterable, Identifiable, Sendab
     case qwen
     /// Volcengine Doubao simultaneous interpretation 2.0.
     case doubao
+    /// Google Gemini 4 Live Translate (Vertex AI ADC or Gemini Developer API).
+    case gemini
 
     var id: String { rawValue }
 
     /// Whether the provider can both recognise and translate into `code`.
     /// A pair outside this set is refused before connecting, rather than left
-    /// for the service to reject mid-handshake. Model Studio covers the whole
-    /// menu in `Language.common`.
+    /// for the service to reject mid-handshake. Model Studio and Gemini cover
+    /// the whole menu in `Language.common`.
     func supports(_ code: String) -> Bool {
         switch self {
-        case .qwen: true
+        case .qwen, .gemini: true
         case .doubao: DoubaoTranslationClient.supportedLanguages.contains(code)
         }
     }
 
-    /// Whether the provider translates between these two. Doubao pivots on
-    /// Chinese or English: one side of every pair must be one of them.
+    /// Whether the provider translates between these two. Model Studio and
+    /// Gemini cover every pair; Doubao pivots on Chinese or English: one side
+    /// of every pair must be one of them.
     func supportsPair(_ first: String, _ second: String) -> Bool {
         switch self {
-        case .qwen: true
+        case .qwen, .gemini: true
         case .doubao: ["zh", "en"].contains(first) || ["zh", "en"].contains(second)
+        }
+    }
+
+    /// Gemini's clock-driven S2ST stream needs ~6–7 s of trailing silence when
+    /// English output runs longer than Chinese input; Qwen and Doubao close
+    /// turns within 3 s.
+    var silenceHangoverSeconds: Double {
+        switch self {
+        case .gemini: 8
+        case .qwen, .doubao: 3
+        }
+    }
+
+    /// Whether the provider can omit audio generation to save cost when a
+    /// side's translation volume starts at zero. Gemini always requires AUDIO.
+    var supportsTextOnlyMode: Bool {
+        switch self {
+        case .gemini: false
+        case .qwen, .doubao: true
+        }
+    }
+
+    var missingCredentialsKey: String {
+        switch self {
+        case .qwen: "error.noCredentials"
+        case .doubao: "error.noDoubaoCredentials"
+        case .gemini: "error.noGeminiCredentials"
         }
     }
 }

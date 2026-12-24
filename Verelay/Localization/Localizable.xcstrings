@@ -6274,6 +6274,550 @@
           }
         }
       }
+    },
+    "error.noGeminiCredentials" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No usable Gemini credentials found. Run `gcloud auth application-default login`, or enter a Gemini API key in Settings › Credentials."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未检测到可用的 Gemini 凭据，请运行 `gcloud auth application-default login`，或在「设置 › 凭据」填写 Gemini API Key"
+          }
+        }
+      }
+    },
+    "settings.provider.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google · Gemini 4 Live Translate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google · Gemini 4 Live Translate"
+          }
+        }
+      }
+    },
+    "settings.gemini.section" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini 4 Live Translate settings"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini 4 Live Translate 配置"
+          }
+        }
+      }
+    },
+    "settings.gemini.authMode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authentication"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "认证方式"
+          }
+        }
+      }
+    },
+    "settings.gemini.authMode.adc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vertex AI · Local ADC"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vertex AI · 本地 ADC"
+          }
+        }
+      }
+    },
+    "settings.gemini.authMode.apiKey" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini Developer API · API Key"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini Developer API · API Key"
+          }
+        }
+      }
+    },
+    "settings.gemini.projectID" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GCP Project ID (empty uses ADC)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GCP Project ID（留空自动读取 ADC）"
+          }
+        }
+      }
+    },
+    "settings.gemini.apiKey" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini API Key"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemini API Key"
+          }
+        }
+      }
+    },
+    "settings.gemini.voiceName" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preset voice name (when cloning is off)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预置音色名称（关闭克隆时使用）"
+          }
+        }
+      }
+    },
+    "settings.gemini.echoTarget" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echo speech already in target language"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原声已是目标语言时仍转述"
+          }
+        }
+      }
+    },
+    "settings.gemini.adc.ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local ADC ready (project: %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本地 ADC 就绪（项目：%@）"
+          }
+        }
+      }
+    },
+    "settings.gemini.footer.adc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reads the Google Cloud credentials created by `gcloud auth application-default login` (default: ~/.config/gcloud/application_default_credentials.json) to connect to the Vertex AI global endpoint. These credentials usually grant broader Google Cloud access than Gemini alone; Verelay only uses them to call Gemini and never copies them to the keychain."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "读取 `gcloud auth application-default login` 生成的 Google Cloud 凭据（默认位于 ~/.config/gcloud/application_default_credentials.json）连接 Vertex AI global 端点。这份凭据的权限通常不限于 Gemini；Verelay 只用它调用 Gemini，不会复制到钥匙串。"
+          }
+        }
+      }
+    },
+    "settings.gemini.footer.apiKeyPrivacy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Note: Gemini Developer API free-tier audio may be used by Google to improve products. Use Vertex AI ADC or a paid tier for meetings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "注意：Gemini Developer API 免费层音频可能被 Google 用于改进产品，会议内容建议使用 Vertex AI ADC 或付费层。"
+          }
+        }
+      }
+    },
+    "settings.gemini.footer.voice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "With voice cloning on, the speaker's voice is replicated automatically. With it off, the preset voice name is used (defaults to Fola)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开「克隆声音」时，默认即时复刻说话人音色；关闭时使用这里填的预置音色名（留空默认 Fola）。"
+          }
+        }
+      }
+    },
+    "settings.gemini.footer.echo" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off by default to avoid loops. Turn on if outgoing original volume is 0% and you sometimes speak the target language directly."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认关闭以防回环；若把「对方听到」的原声音量调为 0% 且开会时偶尔直接讲对方语言，可开启此项。"
+          }
+        }
+      }
+    },
+    "settings.segmentation.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translation and instant voice replication use Google Gemini 4 Live Translate (continuous stream with silence-based card splits and 8 s tail drain)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "翻译与即时音色复刻均使用 Google Gemini 4 Live Translate（连续实时语音流，静默时自动切卡，静音门控保持 8 秒以排空句尾）。"
+          }
+        }
+      }
+    },
+    "settings.voice.clone.footer.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses Gemini 4 Live Translate instant voice replication when on, or the configured preset voice (default Fola) when off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启后使用 Gemini 4 Live Translate 默认即时音色复刻；关闭后使用凭据页指定的预置音色（默认 Fola）。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.fileNotFound" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC file not found. Run `gcloud auth application-default login`."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未找到 ADC 凭据文件，请先运行 `gcloud auth application-default login`。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.fileUnreadable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cannot read the local ADC file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取本机 ADC 凭据文件。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.invalidJSON" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid ADC JSON file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC 凭据文件格式无效。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.unsupportedType" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported ADC credential type '%@'; only local 'authorized_user' ADC is supported."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的 ADC 凭据类型“%@”，目前仅支持本机 authorized_user 凭据。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.missingFields" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC file is missing client_id, client_secret, or refresh_token."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC 文件缺少 client_id、client_secret 或 refresh_token。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.missingProject" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Google Cloud project configured. Set a Project ID above or run `gcloud auth application-default set-quota-project`."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置 Google Cloud 项目。请在上方填写项目 ID，或运行 `gcloud auth application-default set-quota-project`。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.networkError" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth token request failed due to a network error."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取 OAuth 令牌时发生网络错误。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.invalidResponse" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid OAuth server response."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth 服务返回了无效响应。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.tokenRevoked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC token expired or revoked (%@). Run `gcloud auth application-default login`."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC 令牌已过期或被吊销（%@），请重新运行 `gcloud auth application-default login`。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.temporarilyUnavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth token endpoint temporarily unavailable (HTTP %@)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth 令牌服务暂时不可用（HTTP %@）。"
+          }
+        }
+      }
+    },
+    "error.gemini.adc.rejected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ADC token refresh rejected (%@)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新 ADC 令牌被拒绝（%@）。"
+          }
+        }
+      }
+    },
+    "settings.gemini.envOverride" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Environment variable GEMINI_API_KEY is overriding the saved authentication mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "环境变量 GEMINI_API_KEY 正在覆盖已保存的认证方式。"
+          }
+        }
+      }
+    },
+    "settings.upload.footer.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The far end already pauses its upload while completely silent, after an 8-second tail so Gemini finishes speaking. Gemini bills continuous audio tokens during silence, so turning this on is recommended: the microphone then pauses after 8 seconds below −50 dBFS and resumes on the next sound, including the preceding 0.5 seconds."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对方一侧在完全静音时会自动暂停上传（保留 8 秒尾音以便 Gemini 说完）。Gemini 在静音期间也会持续按音频 token 计费，建议开启此项：麦克风低于 −50 dBFS 持续 8 秒后会暂停上传，一出声就恢复并补发之前 0.5 秒。"
+          }
+        }
+      }
+    },
+    "mode.transcribe.explanation.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Displays source speech only with no translated text or playback. Gemini Live Translate still synthesizes audio server-side and bills output audio tokens (discarded locally)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只显示原话字幕，不展示译文也不播报。但 Gemini 同声传译在服务端仍会生成译声并计入音频输出用量（本机直接丢弃）。"
+          }
+        }
+      }
+    },
+    "settings.voice.transcribe.gemini" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription mode does not play translated speech (Gemini still generates and bills audio server-side)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转录模式不播报译声（Gemini 服务端仍会生成音频并计费）。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

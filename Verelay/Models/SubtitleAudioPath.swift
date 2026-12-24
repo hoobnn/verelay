@@ -53,14 +53,20 @@ extension SubtitleModel {
         /// `gatesMicrophone` also stops the microphone's upload through long
         /// silences. The far end is always gated, but only on exact digital
         /// silence, which cannot cost a word.
-        func install(client: (any LiveTranslationSession)?, gatesMicrophone: Bool = false) {
+        func install(
+            client: (any LiveTranslationSession)?,
+            gatesMicrophone: Bool = false,
+            hangoverSeconds: Double = 3
+        ) {
             queue.invalidate()
             queue.perform { [weak self] in
                 guard let self else { return }
                 self.client = client
                 self.staged.removeAll(keepingCapacity: true)
                 self.gate = Self.makeGate(
-                    direction: self.direction, gatesMicrophone: gatesMicrophone
+                    direction: self.direction,
+                    gatesMicrophone: gatesMicrophone,
+                    hangoverSeconds: hangoverSeconds
                 )
                 if client == nil { self.resampler = nil; self.sourceFormat = nil }
             }
@@ -77,10 +83,14 @@ extension SubtitleModel {
             queue.perform { [weak self] in self?.pcmObserver = observer }
         }
 
-        private static func makeGate(direction: Direction, gatesMicrophone: Bool) -> SilenceGate? {
+        private static func makeGate(
+            direction: Direction,
+            gatesMicrophone: Bool,
+            hangoverSeconds: Double = 3
+        ) -> SilenceGate? {
             switch direction {
-            case .remote: return .digitalSilence()
-            case .local: return gatesMicrophone ? .microphone() : nil
+            case .remote: return .digitalSilence(hangoverSeconds: hangoverSeconds)
+            case .local: return gatesMicrophone ? .microphone(hangoverSeconds: hangoverSeconds) : nil
             }
         }
 

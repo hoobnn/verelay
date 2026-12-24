@@ -128,6 +128,7 @@ private struct ProviderCredentialSettings: View {
                     Picker(t("settings.provider"), selection: $model.provider) {
                         Text(t("settings.provider.qwen")).tag(TranslationProvider.qwen)
                         Text(t("settings.provider.doubao")).tag(TranslationProvider.doubao)
+                        Text(t("settings.provider.gemini")).tag(TranslationProvider.gemini)
                     }
                 } footer: {
                     Text(t("settings.translation.footer"))
@@ -141,9 +142,190 @@ private struct ProviderCredentialSettings: View {
             .scrollDisabled(true)
 
             switch model.provider {
+            case .gemini: GeminiCredentialSettings()
             case .qwen: CredentialSettings()
             case .doubao: DoubaoCredentialSettings()
             }
+        }
+    }
+}
+
+private struct GeminiCredentialSettings: View {
+    @State private var authMode: CredentialStore.GeminiCredentials.AuthMode = .vertexADC
+    @State private var projectID = ""
+    @State private var apiKey = ""
+    @State private var voiceName = GeminiLiveProtocol.defaultVoiceName
+    @State private var echoTargetLanguage = false
+    @State private var adcInspection: GoogleADCAuth.Inspection?
+    @State private var saveResult: Bool?
+    @State private var isBusy = true
+
+    private var canSave: Bool {
+        switch authMode {
+        case .vertexADC:
+            true
+        case .apiKey:
+            !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker(t("settings.gemini.authMode"), selection: Binding(
+                    get: { authMode },
+                    set: { authMode = $0; saveResult = nil; refreshInspection() }
+                )) {
+                    Text(t("settings.gemini.authMode.adc"))
+                        .tag(CredentialStore.GeminiCredentials.AuthMode.vertexADC)
+                    Text(t("settings.gemini.authMode.apiKey"))
+                        .tag(CredentialStore.GeminiCredentials.AuthMode.apiKey)
+                }
+
+                if CredentialStore.geminiAPIKeyFromEnvironment {
+                    Label(t("settings.gemini.envOverride"), systemImage: "info.circle")
+                        .font(.App.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if authMode == .vertexADC {
+                    TextField(t("settings.gemini.projectID"), text: Binding(
+                        get: { projectID },
+                        set: { projectID = $0; saveResult = nil; refreshInspection() }
+                    ))
+                    .autocorrectionDisabled()
+
+                    if let info = adcInspection {
+                        Label(
+                            info.isUsable
+                                ? t("settings.gemini.adc.ready", info.resourceProject ?? "")
+                                : (info.failure?.localizedMessage ?? t("error.noGeminiCredentials")),
+                            systemImage: info.isUsable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.App.caption)
+                        .foregroundStyle(info.isUsable ? Theme.live : Theme.pending)
+                    }
+                } else {
+                    SecureField(t("settings.gemini.apiKey"), text: Binding(
+                        get: { apiKey }, set: { apiKey = $0; saveResult = nil }
+                    ))
+                }
+
+                TextField(t("settings.gemini.voiceName"), text: Binding(
+                    get: { voiceName }, set: { voiceName = $0; saveResult = nil }
+                ))
+                .autocorrectionDisabled()
+
+                Toggle(t("settings.gemini.echoTarget"), isOn: Binding(
+                    get: { echoTargetLanguage }, set: { echoTargetLanguage = $0; saveResult = nil }
+                ))
+            } header: {
+                Text(t("settings.gemini.section"))
+            } footer: {
+                VStack(alignment: .leading, spacing: 5) {
+                    if authMode == .vertexADC {
+                        Text(t("settings.gemini.footer.adc"))
+                    } else {
+                        Label(t("settings.credentials.footer.keychain"), systemImage: "lock.shield")
+                        Text(t("settings.gemini.footer.apiKeyPrivacy"))
+                    }
+                    Text(t("settings.gemini.footer.voice"))
+                    Text(t("settings.gemini.footer.echo"))
+                }
+                .font(.App.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Section {
+                HStack(spacing: Theme.spacing12) {
+                    Button(t("settings.credentials.save")) { save() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canSave)
+                    Button(t("settings.credentials.clear"), role: .destructive) { clear() }
+
+                    Spacer()
+
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    } else if let saveResult {
+                        Label(
+                            t(saveResult ? "settings.credentials.saved" : "settings.credentials.failed"),
+                            systemImage: saveResult ? "checkmark.circle.fill" : "xmark.circle.fill"
+                        )
+                        .foregroundStyle(saveResult ? Theme.live : Theme.failure)
+                        .font(.App.body)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(isBusy)
+        .onAppear(perform: reload)
+    }
+
+    private func reload() {
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            let stored = await Task.detached(priority: .userInitiated) {
+                CredentialStore.loadStoredGemini()
+            }.value
+            authMode = stored.authMode
+            projectID = stored.projectID
+            apiKey = stored.apiKey
+            voiceName = stored.voiceName
+            echoTargetLanguage = stored.echoTargetLanguage
+            refreshInspection()
+        }
+    }
+
+    /// Reads the local ADC file only while that mode is selected.
+    private func refreshInspection() {
+        guard authMode == .vertexADC else {
+            adcInspection = nil
+            return
+        }
+        let overrideProject = projectID
+        Task.detached(priority: .userInitiated) {
+            let info = GoogleADCAuth.inspect(projectOverride: overrideProject)
+            await MainActor.run { adcInspection = info }
+        }
+    }
+
+    private func save() {
+        let credentials = CredentialStore.GeminiCredentials(
+            authMode: authMode,
+            projectID: projectID.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            voiceName: voiceName.trimmingCharacters(in: .whitespacesAndNewlines),
+            echoTargetLanguage: echoTargetLanguage
+        )
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            saveResult = await Task.detached(priority: .userInitiated) {
+                CredentialStore.saveGemini(credentials)
+            }.value
+            refreshInspection()
+        }
+    }
+
+    private func clear() {
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            let ok = await Task.detached(priority: .userInitiated) {
+                CredentialStore.clearGemini()
+            }.value
+            if ok {
+                authMode = .vertexADC
+                projectID = ""
+                apiKey = ""
+                voiceName = GeminiLiveProtocol.defaultVoiceName
+                echoTargetLanguage = false
+            }
+            saveResult = ok ? nil : false
+            refreshInspection()
         }
     }
 }
@@ -431,7 +613,9 @@ private struct TranslationSettings: View {
             } header: {
                 Text(t("settings.upload.section"))
             } footer: {
-                Text(t("settings.upload.footer"))
+                Text(t(model.provider == .gemini
+                       ? "settings.upload.footer.gemini"
+                       : "settings.upload.footer"))
                     .font(.App.caption)
                     .foregroundStyle(.secondary)
             }
@@ -449,12 +633,19 @@ private struct SegmentationSettings: View {
 
     var body: some View {
         Section {
-            Text(t(model.provider == .doubao
-                   ? "settings.segmentation.doubao" : "settings.segmentation.models"))
+            Text(t(segmentationKey))
                 .font(.App.caption)
                 .foregroundStyle(.secondary)
         } header: {
             Text(t("settings.segmentation.section"))
+        }
+    }
+
+    private var segmentationKey: String {
+        switch model.provider {
+        case .gemini: "settings.segmentation.gemini"
+        case .doubao: "settings.segmentation.doubao"
+        case .qwen: "settings.segmentation.models"
         }
     }
 }

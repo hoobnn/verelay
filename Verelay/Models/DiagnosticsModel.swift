@@ -292,9 +292,7 @@ final class DiagnosticsModel {
         let credentials = CredentialStore.load(for: model.provider)
         guard credentials.isComplete else {
             fileLines = [FileLine(kind: .status,
-                                  text: t(model.provider == .doubao
-                                      ? "error.noDoubaoCredentials"
-                                      : "diagnostics.file.noCredentials"),
+                                  text: t(model.provider.missingCredentialsKey),
                                   isError: true)]
             return
         }
@@ -307,26 +305,15 @@ final class DiagnosticsModel {
         )]
         isStreamingFile = true
 
-        let client: any LiveTranslationSession
-        switch credentials {
-        case .qwen(let credentials):
-            client = TranslationClient(config: TranslationClient.Config(
-                apiKey: credentials.apiKey,
-                workspaceID: credentials.workspaceID,
-                region: model.region,
-                targetLanguage: model.myLanguage,
-                sourceLanguage: model.theirLanguage,
-                wantsAudio: false
-            ))
-        case .doubao(let credentials):
-            client = DoubaoTranslationClient(config: DoubaoTranslationClient.Config(
-                appID: credentials.appID,
-                accessToken: credentials.accessToken,
-                sourceLanguage: model.theirLanguage,
-                targetLanguage: model.myLanguage,
-                wantsAudio: false
-            ))
-        }
+        let client = TranslationProvider.makeSession(
+            credentials: credentials,
+            region: model.region,
+            sourceLanguage: model.theirLanguage,
+            targetLanguage: model.myLanguage,
+            wantsAudio: false,
+            phrases: model.glossary,
+            diagnosticLabel: "diagnostics-file"
+        )
         client.onEvent = { [weak self] event in
             Task { @MainActor [weak self] in self?.appendFileEvent(event) }
         }

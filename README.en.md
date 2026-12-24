@@ -45,7 +45,7 @@ For example: the other person speaks English, you read and hear Chinese; you spe
 - Voice cloning: optionally speak translations in each speaker's own voice.
 - Aggregate devices: an aggregate device or multi-channel interface works as the microphone, and every channel is captured. Loopback members still trigger the feedback-loop guard.
 - Glossary: one `term = translation` per line, so names and product terms come out the same every time.
-- Lower usage: uploads pause while the far end is silent, and optionally during long microphone silence. Set a side's translated volume to 0 and only text is requested.
+- Lower usage: uploads pause while the far end is silent, and optionally during long microphone silence. On Model Studio and Doubao, setting a side's translated volume to 0 requests text only (Gemini always generates audio server-side).
 - Session history: each session's subtitles are saved locally (`~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`) and can be reread, searched and deleted on the History tab. Turn it off in Settings › General.
 - Session recordings: turn on "Also save audio recordings" in Settings › General and each side's original voice and the translated speech played for it are kept as separate `.m4a` files (mono AAC, 16 kHz originals, 24 kHz translations) on one shared timeline, so they can be laid over each other; the waveform button on the History tab shows it in Finder. Off by default; deleting a session deletes its recordings too.
 - Export the current board or any saved session to Markdown, plain text or Word (.docx) from File › Export as Document… (⇧⌘E).
@@ -91,6 +91,16 @@ You can switch to Volcengine's [Doubao Simultaneous Interpretation 2.0](https://
 
 Doubao translates between Chinese, English, Japanese, French, German and Spanish, with Chinese or English on one side; Korean and Russian aren't supported. When debugging, `DOUBAO_APP_ID`, `DOUBAO_ACCESS_TOKEN` (or `DOUBAO_API_KEY`) and `DOUBAO_SPEAKER_ID` override the keychain.
 
+### Switching to Gemini 4 Live Translate
+
+You can also use Google's [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/models/gemini-4-live-translate) (`gemini-4-live-translate`) with Vertex AI ADC (default) or a Gemini Developer API key:
+
+1. **Vertex AI (ADC, default)**: run `gcloud auth application-default login` on your Mac and enable the Vertex AI API (`aiplatform.googleapis.com`) on a billing-enabled Google Cloud project. In Settings › Credentials, switch the translation service to "Google · Gemini 4 Live Translate"; Authentication defaults to "Vertex AI · Local ADC". Project ID prefers the value entered in Settings; when left empty, it falls back to `GOOGLE_CLOUD_PROJECT`, then the ADC file's `quota_project_id`.
+2. **Gemini Developer API Key**: set Authentication to "Gemini Developer API · API Key" and enter your key from Google AI Studio (stored in the login keychain). Note that Gemini Developer API free-tier requests may be used by Google to improve products unless linked to a paid billing account.
+3. With "Use each speaker's voice" on, Gemini replicates the speaker's voice natively without pre-enrollment; with it off, it speaks with the configured preset voice (default `Fola`). Turning on "Echo speech already in target language" repeats speech already in the target language instead of staying silent.
+
+Gemini covers all 8 languages in the menu and every pair. Unlike Model Studio and Doubao, Gemini always generates audio server-side and bills continuous audio tokens during silence — even in transcription mode (where returned audio is discarded locally) or when translation volume is 0. Enabling "Pause microphone upload during long silences" in Settings › Service is recommended when using Gemini. For debugging, `GEMINI_API_KEY` temporarily overrides the authentication mode at runtime (preserving saved voice and echo preferences without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
+
 ### AI agent
 
 The AI answers in the other side's language using your goal and reference material. Doubao end-to-end realtime speech is the default: it understands speech, generates answers and produces speech without a separate chat model. This integration currently supports Chinese–English calls. AI subtitles show the spoken language only; the translation service still provides bilingual subtitles for the caller.
@@ -120,16 +130,16 @@ You need a loopback audio device such as [BlackHole](https://existential.audio/b
 Yes. Audio is captured per app, not through any meeting-app integration, so just pick the meeting app (or the browser it runs in) as the source. Continuity calls are played by the system process `avconferenced`, which is the default source (see the [call audio findings](docs/findings.md), in Chinese).
 
 **Does it record calls? Where does my data go?**
-Not by default. Audio is streamed to your selected Model Studio or Doubao service. The AI agent uses Doubao realtime speech or your configured Chat/TTS services, depending on the mode. By default only subtitle text stays on your Mac, and you can turn that off or delete it anytime. Audio is saved locally only if you turn on "Also save audio recordings".
+Not by default. Audio is streamed to your selected Model Studio, Doubao, or Google Gemini (Vertex AI / Developer API) service. The AI agent uses Doubao realtime speech or your configured Chat/TTS services, depending on the mode. By default only subtitle text stays on your Mac, and you can turn that off or delete it anytime. Audio is saved locally only if you turn on "Also save audio recordings".
 
 **How much delay is there?**
 Translated speech is 1–3 seconds behind the original and speeds up when it falls behind.
 
 **Is it free?**
-The app is free and open source. Translation is billed to your own Model Studio account at the model's standard rates. Pausing on silence and requesting text only both cut usage.
+The app is free and open source. Translation is billed to your own Model Studio, Doubao, or Google Cloud / Gemini account at the model's standard rates. Pausing on silence reduces usage; requesting text only also cuts usage on Model Studio and Doubao (Gemini always generates audio server-side).
 
 **Which account do I need? Does it work offline?**
-You need your own Alibaba Cloud Model Studio (or Volcengine Doubao Speech) account; enter the API key in Settings and it is kept in your login keychain. Audio is sent to the selected cloud service for translation, so an internet connection is required and offline use isn't possible.
+You need your own Alibaba Cloud Model Studio, Volcengine Doubao Speech, or Google Cloud (Vertex AI ADC) / Gemini API account; API keys entered in Settings are kept in your login keychain, while Vertex AI ADC refreshes tokens directly from your local gcloud ADC file. Audio is sent to the selected cloud service for translation, so an internet connection is required and offline use isn't possible.
 
 **Which languages are supported?**
 Chinese, English, Japanese, Korean, French, German, Spanish and Russian, picked separately for each side. With Doubao simultaneous interpretation, Korean and Russian are not supported, and one side must be Chinese or English.

@@ -1,0 +1,1566 @@
+//
+//  GeminiTranslationTests.swift
+//  VerelayTests
+//
+
+import AVFoundation
+import Foundation
+import Network
+import Testing
+@testable import Verelay
+
+// MARK: - Helpers
+
+private func makePCM(sampleCount: Int, amplitude: Int16) -> Data {
+    var data = Data(count: sampleCount * MemoryLayout<Int16>.size)
+    data.withUnsafeMutableBytes { raw in
+        let samples = raw.bindMemory(to: Int16.self)
+        for i in 0..<sampleCount {
+            samples[i] = i.isMultiple(of: 2) ? amplitude : -amplitude
+        }
+    }
+    return data
+}
+
+private func writeTempFile(_ content: String, name: String = UUID().uuidString + ".json") throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("verelay-gemini-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent(name)
+    try Data(content.utf8).write(to: file)
+    return file
+}
+
+/// Minimal URLProtocol stub keyed by URL so parallel Swift Testing suites never collide.
+private nonisolated final class MockOAuthURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handlers: [URL: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)] = [:]
+
+    static func register(
+        _ url: URL,
+        handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    ) {
+        lock.lock(); handlers[url] = handler; lock.unlock()
+    }
+
+    static func unregister(_ url: URL) {
+        lock.lock(); handlers.removeValue(forKey: url); lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+        Self.lock.lock()
+        handler = request.url.flatMap { Self.handlers[$0] }
+        Self.lock.unlock()
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeMockSession() -> URLSession {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [MockOAuthURLProtocol.self]
+    return URLSession(configuration: config)
+}
+
+/// Polls a condition on short intervals instead of sleeping a fixed duration,
+/// avoiding CI flakes while keeping passing tests fast.
+private func waitUntil(
+    timeout: Duration = .seconds(3),
+    _ condition: @Sendable () -> Bool
+) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while clock.now < deadline {
+        if condition() { return true }
+        try? await clock.sleep(for: .milliseconds(15))
+    }
+    return condition()
+}
+
+/// Thread-safe box for test assertions across async and callback threads.
+private nonisolated final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ initial: T) { value = initial }
+
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+
+    var current: T { withLock { $0 } }
+}
+
+/// Loopback WebSocket server backed by `NWListener` so client tests exercise
+/// real `URLSessionWebSocketTask` framing, close codes, and reconnects.
+private nonisolated final class LoopbackWebSocketServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "verelay.test.ws-server")
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+    private var connectionIndex = 0
+    private let onConnection: @Sendable (Int, NWConnection) -> Void
+
+    private(set) var port: UInt16 = 0
+
+    init(onConnection: @escaping @Sendable (Int, NWConnection) -> Void) throws {
+        self.onConnection = onConnection
+        let wsOptions = NWProtocolWebSocket.Options()
+        wsOptions.autoReplyPing = true
+        let params = NWParameters.tcp
+        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        listener = try NWListener(using: params, on: .any)
+
+        let ready = DispatchSemaphore(value: 0)
+        let startError = LockedBox<Error?>(nil)
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.signal()
+            case .failed(let error): startError.withLock { $0 = error }; ready.signal()
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            self.lock.lock()
+            let index = self.connectionIndex
+            self.connectionIndex += 1
+            self.connections.append(connection)
+            self.lock.unlock()
+            connection.start(queue: self.queue)
+            self.onConnection(index, connection)
+        }
+        listener.start(queue: queue)
+        ready.wait()
+        if let err = startError.current { throw err }
+        guard let p = listener.port?.rawValue else {
+            throw NSError(domain: "LoopbackWS", code: 1)
+        }
+        port = p
+    }
+
+    var url: URL { URL(string: "ws://127.0.0.1:\(port)/ws")! }
+
+    func stop() {
+        listener.cancel()
+        lock.lock()
+        let active = connections
+        connections.removeAll()
+        lock.unlock()
+        for c in active { c.cancel() }
+    }
+
+    static func send(_ connection: NWConnection, json: [String: Any], binary: Bool = true) {
+        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return }
+        let meta = NWProtocolWebSocket.Metadata(opcode: binary ? .binary : .text)
+        let context = NWConnection.ContentContext(identifier: "msg", metadata: [meta])
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
+    }
+
+    static func close(_ connection: NWConnection, code: NWProtocolWebSocket.CloseCode, reason: String) {
+        let meta = NWProtocolWebSocket.Metadata(opcode: .close)
+        meta.closeCode = code
+        let context = NWConnection.ContentContext(identifier: "close", metadata: [meta])
+        connection.send(
+            content: Data(reason.utf8),
+            contentContext: context,
+            isComplete: true,
+            completion: .contentProcessed { _ in connection.cancel() }
+        )
+    }
+
+    static func receiveText(_ connection: NWConnection, handler: @escaping @Sendable (String) -> Void) {
+        connection.receiveMessage { data, _, _, error in
+            guard error == nil, let data else { return }
+            if let text = String(data: data, encoding: .utf8) {
+                handler(text)
+            }
+            Self.receiveText(connection, handler: handler)
+        }
+    }
+}
+
+// MARK: - Protocol Tests
+
+struct GeminiLiveProtocolTests {
+    @Test func vertexRequestUsesGlobalV1AndSeparatesResourceAndQuotaProject() {
+        let request = GeminiLiveProtocol.makeWebSocketRequest(
+            endpoint: .vertex(
+                projectID: "res-proj",
+                quotaProjectID: "quota-proj",
+                accessToken: "tok-secret"
+            )
+        )
+        #expect(request.url?.absoluteString
+            == "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok-secret")
+        #expect(request.value(forHTTPHeaderField: "x-goog-user-project") == "quota-proj")
+        #expect(request.url?.query == nil)
+
+        let noQuota = GeminiLiveProtocol.makeWebSocketRequest(
+            endpoint: .vertex(projectID: "res-proj", quotaProjectID: nil, accessToken: "tok")
+        )
+        #expect(noQuota.value(forHTTPHeaderField: "x-goog-user-project") == nil)
+    }
+
+    @Test func developerAPIKeyRequestUsesHeaderNotQueryParam() {
+        let request = GeminiLiveProtocol.makeWebSocketRequest(
+            endpoint: .developer(apiKey: "AIza-test-key")
+        )
+        #expect(request.url?.absoluteString
+            == "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+        #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test-key")
+        #expect(request.url?.query == nil)
+    }
+
+    @Test func setupPayloadNestsTranslationConfigMapsZhHansAndAppliesVoiceAndGlossary() throws {
+        let payload = GeminiLiveProtocol.setupPayload(
+            modelResource: "projects/p/locations/global/publishers/google/models/gemini-4-live-translate",
+            sourceLanguage: "en",
+            targetLanguage: "zh",
+            echoTargetLanguage: false,
+            phrases: ["Verelay": "Verelay", "downlink": "下行"],
+            voice: .preset,
+            presetVoiceName: "Fola"
+        )
+        let root = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        let setup = try #require(root["setup"] as? [String: Any])
+        #expect(setup["model"] as? String
+            == "projects/p/locations/global/publishers/google/models/gemini-4-live-translate")
+        // translationConfig must be nested inside generationConfig, never top-level.
+        #expect(setup["translationConfig"] == nil)
+
+        let gen = try #require(setup["generationConfig"] as? [String: Any])
+        #expect(gen["responseModalities"] as? [String] == ["AUDIO"])
+        let tr = try #require(gen["translationConfig"] as? [String: Any])
+        #expect(tr["targetLanguageCode"] as? String == "zh-Hans")
+        #expect(tr["echoTargetLanguage"] as? Bool == false)
+
+        let speech = try #require(gen["speechConfig"] as? [String: Any])
+        let vc = try #require(speech["voiceConfig"] as? [String: Any])
+        let prebuilt = try #require(vc["prebuiltVoiceConfig"] as? [String: Any])
+        #expect(prebuilt["voiceName"] as? String == "Fola")
+
+        let sys = try #require(setup["systemInstruction"] as? [String: Any])
+        let parts = try #require(sys["parts"] as? [[String: Any]])
+        let instruction = try #require(parts.first?["text"] as? String)
+        #expect(instruction.contains("Verelay"))
+        #expect(instruction.contains("downlink"))
+        #expect(setup["inputAudioTranscription"] != nil)
+        #expect(setup["outputAudioTranscription"] != nil)
+    }
+
+    @Test func clonedVoiceOmitsSpeechConfigAndTranscribeOmitsGlossaryAndOutputTranscription() throws {
+        let clonePayload = GeminiLiveProtocol.setupPayload(
+            modelResource: "models/gemini-4-live-translate",
+            sourceLanguage: "zh",
+            targetLanguage: "en",
+            echoTargetLanguage: true,
+            phrases: [:],
+            voice: .cloneEachReply,
+            presetVoiceName: "Fola"
+        )
+        let cloneSetup = try #require(
+            (JSONSerialization.jsonObject(with: Data(clonePayload.utf8)) as? [String: Any])?["setup"] as? [String: Any]
+        )
+        let cloneGen = try #require(cloneSetup["generationConfig"] as? [String: Any])
+        #expect(cloneGen["speechConfig"] == nil)
+        let tr = try #require(cloneGen["translationConfig"] as? [String: Any])
+        #expect(tr["targetLanguageCode"] as? String == "en")
+        #expect(tr["echoTargetLanguage"] as? Bool == true)
+
+        let transcribePayload = GeminiLiveProtocol.setupPayload(
+            modelResource: "models/gemini-4-live-translate",
+            sourceLanguage: "zh",
+            targetLanguage: nil,
+            echoTargetLanguage: false,
+            phrases: ["测试": "test"],
+            voice: .preset,
+            presetVoiceName: "Fola"
+        )
+        let trSetup = try #require(
+            (JSONSerialization.jsonObject(with: Data(transcribePayload.utf8)) as? [String: Any])?["setup"] as? [String: Any]
+        )
+        #expect(trSetup["systemInstruction"] == nil)
+        #expect(trSetup["outputAudioTranscription"] == nil)
+        #expect(trSetup["inputAudioTranscription"] != nil)
+        let trGen = try #require(trSetup["generationConfig"] as? [String: Any])
+        let trCfg = try #require(trGen["translationConfig"] as? [String: Any])
+        #expect(trCfg["targetLanguageCode"] as? String == "en")
+    }
+
+    @Test func decodeServerMessageHandlesBinaryJSONAudioGoAwayAndUnknownFields() throws {
+        let pcm = makePCM(sampleCount: 4, amplitude: 1200)
+        let b64 = pcm.base64EncodedString()
+        let json: [String: Any] = [
+            "serverContent": [
+                "inputTranscription": ["text": "今天我們討論", "languageCode": "zh-Hans"],
+                "outputTranscription": ["text": "Today we discuss", "languageCode": "en"],
+                "modelTurn": [
+                    "parts": [
+                        ["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": b64]],
+                        ["futureField": 123],
+                    ],
+                ],
+            ],
+            "usageMetadata": ["promptTokenCount": 25, "candidatesTokenCount": 25],
+            "unknownTopLevel": ["nested": true],
+        ]
+        let raw = try JSONSerialization.data(withJSONObject: json)
+        let msg = GeminiLiveProtocol.decodeServerMessage(raw)
+        if case .serverContent(let content) = msg {
+            #expect(content.inputText == "今天我們討論")
+            #expect(content.outputText == "Today we discuss")
+            #expect(content.audioChunks == [pcm])
+        } else {
+            Issue.record("Expected serverContent, got \(msg)")
+        }
+
+        let goAwayRaw = Data(#"{"goAway":{"timeLeft":"49.5s"}}"#.utf8)
+        if case .goAway(let timeLeft) = GeminiLiveProtocol.decodeServerMessage(goAwayRaw) {
+            #expect(abs(timeLeft - 49.5) < 0.01)
+        } else {
+            Issue.record("Expected goAway")
+        }
+    }
+
+    @Test func chineseNormalizationOnlyRunsForZhSource() {
+        #expect(GeminiLiveProtocol.normalizeSourceText("今天我們主要討論", sourceLanguage: "zh") == "今天我们主要讨论")
+        // Japanese Kanji must never be rewritten by Hant-Hans.
+        #expect(GeminiLiveProtocol.normalizeSourceText("東京駅の会議室", sourceLanguage: "ja") == "東京駅の会議室")
+    }
+}
+
+// MARK: - ADC Auth Tests
+
+struct GoogleADCAuthTests {
+    @Test func refreshesCachesCoalescesAndInvalidatesOnlyMatchingToken() async throws {
+        let adcFile = try writeTempFile("""
+        {
+          "type": "authorized_user",
+          "client_id": "cid-1",
+          "client_secret": "csec-1",
+          "refresh_token": "rtok-1",
+          "quota_project_id": "adc-quota-proj"
+        }
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+
+        let endpoint = URL(string: "https://oauth.test/\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(endpoint) }
+        let refreshCount = LockedBox(0)
+        MockOAuthURLProtocol.register(endpoint) { request in
+            let n = refreshCount.withLock { $0 += 1; return $0 }
+            #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded")
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil
+            )!
+            let body = Data(#"{"access_token":"tok-\#(n)","expires_in":3600,"token_type":"Bearer"}"#.utf8)
+            return (response, body)
+        }
+
+        let auth = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "explicit-res-proj",
+            tokenEndpoint: endpoint,
+            session: makeMockSession()
+        )
+        let inspection = GoogleADCAuth.inspect(
+            adcFilePath: adcFile.path,
+            projectOverride: "explicit-res-proj"
+        )
+        #expect(inspection.isUsable)
+        #expect(inspection.resourceProject == "explicit-res-proj")
+        #expect(inspection.failure == nil)
+
+        // Concurrent fetch from both directions coalesces into 1 OAuth call.
+        async let t1 = auth.accessToken()
+        async let t2 = auth.accessToken()
+        let (first, second) = try await (t1, t2)
+        #expect(first.token == "tok-1")
+        #expect(second.token == "tok-1")
+        #expect(first.resourceProject == "explicit-res-proj")
+        #expect(first.quotaProject == "adc-quota-proj")
+        #expect(refreshCount.current == 1)
+
+        // Two directions simultaneously invalidating tok-1 only triggers one refresh to tok-2.
+        await auth.invalidateIfCurrent("tok-1")
+        let refreshed = try await auth.accessToken()
+        #expect(refreshed.token == "tok-2")
+        #expect(refreshCount.current == 2)
+
+        // Late invalidation of old tok-1 must NOT evict tok-2.
+        await auth.invalidateIfCurrent("tok-1")
+        let stillValid = try await auth.accessToken()
+        #expect(stillValid.token == "tok-2")
+        #expect(refreshCount.current == 2)
+    }
+
+    /// Fails if `GoogleADCAuth` caches tokens solely by path/expiry without
+    /// detecting ADC file replacement (`gcloud auth application-default login`
+    /// or `set-quota-project` switching project/account).
+    @Test func replacingADCFileInvalidatesCachedTokenAndProject() async throws {
+        let adcFile = try writeTempFile("""
+        {
+          "type": "authorized_user",
+          "client_id": "cid-a",
+          "client_secret": "csec-a",
+          "refresh_token": "rtok-a",
+          "quota_project_id": "project-a"
+        }
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+
+        let endpoint = URL(string: "https://oauth.test/replace-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(endpoint) }
+        let refreshCount = LockedBox(0)
+        MockOAuthURLProtocol.register(endpoint) { request in
+            let n = refreshCount.withLock { $0 += 1; return $0 }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil
+            )!
+            let body = Data(#"{"access_token":"tok-\#(n)","expires_in":3600}"#.utf8)
+            return (response, body)
+        }
+
+        let auth = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "",
+            tokenEndpoint: endpoint,
+            session: makeMockSession()
+        )
+        let first = try await auth.accessToken()
+        #expect(first.token == "tok-1")
+        #expect(first.resourceProject == "project-a")
+
+        let updated = """
+        {
+          "type": "authorized_user",
+          "client_id": "cid-b",
+          "client_secret": "csec-b",
+          "refresh_token": "rtok-b",
+          "quota_project_id": "project-b"
+        }
+        """
+        try Data(updated.utf8).write(to: adcFile)
+
+        let second = try await auth.accessToken()
+        #expect(second.token == "tok-2")
+        #expect(second.resourceProject == "project-b")
+        #expect(second.quotaProject == "project-b")
+        #expect(refreshCount.current == 2)
+    }
+
+    @Test func rejectsUnsupportedCredentialTypeAndClassifiesInvalidGrantVs5xx() async throws {
+        let saFile = try writeTempFile(#"{"type":"service_account","project_id":"p"}"#)
+        defer { try? FileManager.default.removeItem(at: saFile.deletingLastPathComponent()) }
+        let inspection = GoogleADCAuth.inspect(adcFilePath: saFile.path, projectOverride: "")
+        #expect(!inspection.isUsable)
+        #expect(inspection.failure == .unsupportedCredentialType("service_account"))
+        #expect(inspection.failure?.localizationKey == "error.gemini.adc.unsupportedType")
+
+        let userFile = try writeTempFile("""
+        {"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r","quota_project_id":"p"}
+        """)
+        defer { try? FileManager.default.removeItem(at: userFile.deletingLastPathComponent()) }
+
+        let permURL = URL(string: "https://oauth.test/perm-\(UUID().uuidString)")!
+        let tempURL = URL(string: "https://oauth.test/temp-\(UUID().uuidString)")!
+        defer {
+            MockOAuthURLProtocol.unregister(permURL)
+            MockOAuthURLProtocol.unregister(tempURL)
+        }
+
+        MockOAuthURLProtocol.register(permURL) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#.utf8))
+        }
+        let authPerm = GoogleADCAuth(adcFilePath: userFile.path, projectOverride: "", tokenEndpoint: permURL, session: makeMockSession())
+        do {
+            _ = try await authPerm.accessToken()
+            Issue.record("Expected permanent error")
+        } catch let error as GoogleADCAuth.AuthError {
+            #expect(!error.isTransient)
+            #expect(error.failure == .tokenRevoked("invalid_grant"))
+        }
+
+        MockOAuthURLProtocol.register(tempURL) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+            return (response, Data("unavailable".utf8))
+        }
+        let authTemp = GoogleADCAuth(adcFilePath: userFile.path, projectOverride: "", tokenEndpoint: tempURL, session: makeMockSession())
+        do {
+            _ = try await authTemp.accessToken()
+            Issue.record("Expected transient error")
+        } catch let error as GoogleADCAuth.AuthError {
+            #expect(error.isTransient)
+            #expect(error.failure == .temporarilyUnavailable(503))
+        }
+    }
+}
+
+// MARK: - Audio Gate & Segmentation Tests
+
+struct GeminiAudioAndSegmentationTests {
+    @Test func outputAudioGateSuppressesNearSilenceAndCountsSamplesNotWallClock() {
+        var gate = GeminiOutputAudioGate()
+        // 24 kHz: 250 ms = 6,000 samples = 12,000 bytes.
+        let nearSilence = makePCM(sampleCount: 6_000, amplitude: 62)
+        let speech = makePCM(sampleCount: 6_000, amplitude: 8_000)
+
+        // Discards tiny leading zero chunk and continuous near-silence (peak 62 <= 128).
+        #expect(gate.process(Data(repeating: 0, count: 4)).actions.isEmpty)
+        let silent1 = gate.process(nearSilence)
+        #expect(silent1.actions.isEmpty && !silent1.hadVoiceAudio)
+        let silent2 = gate.process(nearSilence)
+        #expect(silent2.actions.isEmpty && !silent2.hadVoiceAudio)
+        #expect(!gate.isActive)
+
+        // Burst arrival (same wall-clock instant): 1 speech block (250 ms) + 2 silence blocks (500 ms).
+        let burst1 = gate.process(speech)
+        #expect(gate.isActive)
+        #expect(burst1.hadVoiceAudio)
+        let openedResponse = burst1.actions.first(where: { if case .opened = $0 { return true }; return false })
+        #expect(openedResponse != nil)
+        // Includes 250 ms preroll + 250 ms speech = 500 ms = 24,000 bytes.
+        let emittedBytes1 = burst1.actions.reduce(0) { acc, act in
+            if case .audio(_, let d) = act { return acc + d.count }
+            return acc
+        }
+        #expect(emittedBytes1 == 24_000)
+
+        // 250 ms silence: still inside 500 ms hangover, hadVoiceAudio must be false.
+        let burst2 = gate.process(nearSilence)
+        #expect(gate.isActive)
+        #expect(!burst2.hadVoiceAudio)
+        #expect(burst2.actions.contains { if case .audio = $0 { return true }; return false })
+
+        // Next 250 ms silence: hits 500 ms hangover -> closes cleanly.
+        let burst3 = gate.process(nearSilence)
+        #expect(!gate.isActive)
+        #expect(burst3.actions.contains { if case .closed = $0 { return true }; return false })
+
+        // Subsequent silence emits nothing.
+        #expect(gate.process(nearSilence).actions.isEmpty)
+    }
+
+    @Test func segmentTrackerSplitsOnSampleSilenceAndEmitsFullCompleteText() {
+        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
+        let openEvents = tracker.accept(inputText: "今天我們討論", outputText: "Today we discuss", hadVoiceAudio: true, sampleCount: 6_000)
+        #expect(openEvents.contains { if case .speechStarted = $0.payload { return true }; return false })
+        let deltas = openEvents.compactMap { event -> String? in
+            if case .transcriptDelta(let t) = event.payload { return t }
+            return nil
+        }
+        #expect(deltas == ["今天我们讨论"])
+
+        // 2.0 s of silence (48,000 samples @ 24 kHz) is NOT enough to close (threshold is 2.5 s).
+        #expect(tracker.accept(inputText: nil, outputText: nil, hadVoiceAudio: false, sampleCount: 48_000).isEmpty)
+
+        // Another 0.5 s hits 2.5 s -> closes with FULL accumulated source & translation text.
+        let closed = tracker.accept(inputText: nil, outputText: nil, hadVoiceAudio: false, sampleCount: 12_000)
+        let sourceComplete = closed.compactMap { e -> String? in
+            if case .transcriptComplete(let s) = e.payload { return s }
+            return nil
+        }
+        let translationComplete = closed.compactMap { e -> String? in
+            if case .translationComplete(let s) = e.payload { return s }
+            return nil
+        }
+        #expect(sourceComplete == ["今天我们讨论"])
+        #expect(translationComplete == ["Today we discuss"])
+    }
+
+    @Test func segmentTrackerSplitsLongTranscribeMonologueWithoutTranslation() {
+        var tracker = GeminiSegmentTracker(sourceLanguage: "zh", targetLanguage: nil)
+        let longText = String(repeating: "测试语音转写内容", count: 11) + "。" // 89 chars > 80 CJK threshold
+        let events = tracker.accept(inputText: longText, outputText: nil, hadVoiceAudio: false, sampleCount: 6_000)
+        let completed = events.compactMap { e -> String? in
+            if case .transcriptComplete(let s) = e.payload { return s }
+            return nil
+        }
+        #expect(completed == [longText])
+    }
+
+    @Test func closeCodeClassificationSeparatesInactivityAuthFatalAndTransient() {
+        #expect(GeminiLiveProtocol.classifyClose(code: 1008, reason: "Session closed due to client inactivity timeout.") == .inactivity)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1008, reason: "Request had invalid authentication credentials.") == .authInvalid)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1008, reason: "Publisher model was not found or project has no access.") == .fatal)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1007, reason: "Invalid JSON payload received.") == .fatal)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1006, reason: "") == .transient)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1011, reason: "Internal server error") == .transient)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1011, reason: "Quota exceeded for project") == .fatal)
+        #expect(GeminiLiveProtocol.classifyClose(code: 1011, reason: "Billing account not active") == .fatal)
+        // WS 1008 quota errors often contain the word "tokens"; must classify as fatal, not authInvalid.
+        #expect(GeminiLiveProtocol.classifyClose(
+            code: 1008,
+            reason: "Quota exceeded for metric input tokens per minute"
+        ) == .fatal)
+    }
+}
+
+// MARK: - Loopback WebSocket & End-to-End Integration Tests
+
+struct GeminiIntegrationTests {
+    /// Drives real `GeminiTranslationClient` -> `TranslationEventBatcher` ->
+    /// `SubtitleModel.ingestForTesting` + `TranslationPlaybackPath` + offline
+    /// `TranslationPlayer(manualRendering: true)`. Fails if card assembly,
+    /// near-silence filtering, or skip-translation routing breaks.
+    @MainActor
+    @Test func loopbackClientDrivesSubtitleModelAndOfflinePlayerAndRespectsSkip() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 10_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 40)
+
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "今天我們測試"],
+                            "outputTranscription": ["text": "Today we test."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let model = SubtitleModel()
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-e2e"
+        )
+
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
+        defer { player.stop() }
+        let playbackPath = TranslationPlaybackPath()
+        playbackPath.install(player)
+        defer { playbackPath.stop() }
+
+        let batcher = TranslationEventBatcher(
+            label: "test.gemini.batcher",
+            deliver: { events in
+                Task { @MainActor in
+                    for event in events {
+                        model.ingestForTesting(event, from: .remote, mode: .translate, scope: .both)
+                    }
+                }
+            },
+            deliverAudio: { data in playbackPath.enqueue(data) },
+            audioEvent: { event in playbackPath.audioEvent(event) }
+        )
+        client.onEvent = { batcher.submit($0) }
+
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 5_000))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            if model.entries.first?.isComplete == true { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        let card = try #require(model.entries.first)
+        #expect(card.isComplete)
+        #expect(card.transcript == "今天我们测试")
+        #expect(card.translation == "Today we test.")
+        #expect(player.queuedTranslationSeconds > 0)
+
+        // Skipping translation flushes active response via ResponseAudioRouter.
+        playbackPath.interrupt()
+        #expect(player.queuedTranslationSeconds == 0)
+
+        client.close()
+    }
+
+    @Test func close1007AfterSetupCompleteFailsFastWithoutReconnectLoop() async throws {
+        let connectionCount = LockedBox(0)
+        let server = try LoopbackWebSocketServer { _, conn in
+            connectionCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.invalidFramePayloadData), reason: "Invalid argument")
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-1007"
+        )
+        let failureMessages = LockedBox<[String]>([])
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failureMessages.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        #expect(await waitUntil { !failureMessages.current.isEmpty })
+        #expect(connectionCount.current == 1)
+        #expect(client.isFailed)
+        client.close()
+    }
+
+    @Test func goAwayRotatesGracefullyWithoutEmittingSecondStreamStarted() async throws {
+        let connectionCount = LockedBox(0)
+        let server = try LoopbackWebSocketServer { index, conn in
+            connectionCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-\(index)"]])
+                    if index == 0 {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                            LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "45s"]])
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let streamStarts = LockedBox(0)
+        let readyCount = LockedBox(0)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-goaway"
+        )
+        client.onEvent = { event in
+            if case .streamStarted = event.payload { streamStarts.withLock { $0 += 1 } }
+            if case .sessionReady = event.payload { readyCount.withLock { $0 += 1 } }
+        }
+        client.connect()
+        #expect(await waitUntil { readyCount.current == 2 })
+        #expect(connectionCount.current == 2)
+        // Planned GoAway rotation must NOT emit a second `.streamStarted` that flushes active player audio.
+        #expect(streamStarts.current == 1)
+        client.close()
+    }
+
+    @MainActor
+    @Test func defaultsSilenceGateAndProviderCompatibilityMatchDesign() {
+        SubtitleModel.withTemporaryDefaults {
+            // Existing installs without a stored provider must stay on Qwen.
+            #expect(SubtitleModel.Defaults.provider == .qwen)
+            #expect(SubtitleModel.Defaults.gatesMicrophoneSilence == false)
+
+            let model = SubtitleModel()
+            #expect(model.provider == .qwen)
+            #expect(model.gatesMicrophoneSilence == false)
+
+            model.provider = .gemini
+            #expect(SubtitleModel.Defaults.gatesMicrophoneSilence == false)
+            #expect(model.gatesMicrophoneSilence == false)
+        }
+
+        // SilenceGate honors configurable 8s hangover for Gemini without altering 3s default.
+        var defaultGate = SilenceGate.digitalSilence()
+        var geminiGate = SilenceGate.digitalSilence(hangoverSeconds: TranslationProvider.gemini.silenceHangoverSeconds)
+        let oneSecondSilence = Data(count: 32_000)
+        for _ in 0..<4 {
+            _ = defaultGate.admit(oneSecondSilence)
+            _ = geminiGate.admit(oneSecondSilence)
+        }
+        #expect(!defaultGate.isOpen)
+        #expect(geminiGate.isOpen)
+        for _ in 0..<4 {
+            _ = geminiGate.admit(oneSecondSilence)
+        }
+        #expect(!geminiGate.isOpen)
+    }
+
+    /// Fails if server-supplied close reasons leak API keys into `.failed`
+    /// events or `LogStore` (`BridgeLog` renders `.private` in plaintext).
+    @Test func serverCloseErrorSanitizesAPIKeyFromEventsAndLogs() async throws {
+        let secretKey = "AIzaSySecretUnitTestKey987654321"
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.close(
+                        conn,
+                        code: .protocolCode(.invalidFramePayloadData),
+                        reason: "Rejected request with key \(secretKey) and Bearer ya29.secret-token-xyz"
+                    )
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey(secretKey),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-sanitize"
+        )
+        let failures = LockedBox<[String]>([])
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failures.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        #expect(await waitUntil { !failures.current.isEmpty })
+        #expect(!failures.current.joined().contains(secretKey))
+        #expect(!failures.current.joined().contains("ya29.secret-token-xyz"))
+        let logs = LogStore.shared.snapshot().map(\.message).joined(separator: "\n")
+        #expect(!logs.contains(secretKey))
+        #expect(!logs.contains("ya29.secret-token-xyz"))
+        client.close()
+    }
+
+    /// Fails if `GoAway` tears down the socket immediately while uploaded
+    /// speech has not yet produced any server transcript/audio, or fails to
+    /// rotate once input and output settle.
+    @Test func goAwayDuringInFlightSpeechDeliversUtteranceBeforeRotating() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 10_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 40)
+        let connectionCount = LockedBox(0)
+
+        let server = try LoopbackWebSocketServer { index, conn in
+            connectionCount.withLock { $0 += 1 }
+            let sawAudio = LockedBox(false)
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = sawAudio.withLock { was in
+                        if was { return false }
+                        was = true
+                        return true
+                    }
+                    guard first else { return }
+                    // Send GoAway immediately before any transcript arrives.
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "45s"]])
+                    // Deliver transcript + speech + 2.5s quiet tail 120 ms later on connection 0.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "切流前的话"],
+                                "outputTranscription": ["text": "Speech before rotation."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let completedTranslations = LockedBox<[String]>([])
+        let readyCount = LockedBox(0)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-goaway-inflight"
+        )
+        client.onEvent = { event in
+            if case .translationComplete(let t) = event.payload {
+                completedTranslations.withLock { $0.append(t) }
+            }
+            if case .sessionReady = event.payload {
+                readyCount.withLock { $0 += 1 }
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 8_000))
+
+        // The default 3 s quiet window leaves room for slow CI machines.
+        #expect(await waitUntil(timeout: .seconds(12)) {
+            completedTranslations.current == ["Speech before rotation."] && readyCount.current == 2
+        })
+        #expect(connectionCount.current == 2)
+        client.close()
+    }
+
+    /// Fails if `finish()` emits `.finished` after a mid-stream fatal error
+    /// or while disconnected in reconnect backoff, which would make replay
+    /// scripts and Diagnostics report false success.
+    @Test func finishAfterMidStreamDisconnectDoesNotEmitFinished() async throws {
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    // Transient close triggers reconnect backoff; calling finish()
+                    // while disconnected must fail rather than emit `.finished`.
+                    LoopbackWebSocketServer.close(
+                        conn,
+                        code: .protocolCode(.internalServerError),
+                        reason: "Transient drop"
+                    )
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let sawFinished = LockedBox(false)
+        let sawFailed = LockedBox(false)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-finish-disconnect"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: sawFinished.withLock { $0 = true }
+            case .failed: sawFailed.withLock { $0 = true }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        // Wait briefly for the close frame to arrive and transition into reconnect backoff.
+        try await Task.sleep(for: .milliseconds(80))
+
+        await client.finish()
+        #expect(!sawFinished.current)
+        #expect(sawFailed.current)
+    }
+
+    /// Fails if `finish()` reports success when the socket stalls and queued
+    /// speech is discarded once the drain budget runs out.
+    @Test func finishWithStalledSendDoesNotEmitFinished() async throws {
+        let server = try LoopbackWebSocketServer { _, conn in
+            // Read only the setup message, then stop so TCP backpressure stalls the client.
+            conn.receiveMessage { _, _, _, _ in
+                LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+            }
+        }
+        defer { server.stop() }
+
+        let sawFinished = LockedBox(false)
+        let failure = LockedBox<String?>(nil)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                finishDrainMaxSeconds: 0.5
+            ),
+            diagnosticLabel: "test-finish-stalled"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: sawFinished.withLock { $0 = true }
+            case .failed(let message): failure.withLock { $0 = message }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        // Each message far exceeds the loopback socket buffers.
+        for _ in 0..<2 {
+            client.sendAudio(Data(repeating: 0x10, count: 4_000_000))
+        }
+
+        await client.finish()
+        #expect(!sawFinished.current)
+        #expect(failure.current == "Gemini session ended before all audio was sent.")
+    }
+
+    /// Fails if `finish()` swallows `CancellationError` (e.g. when Diagnostics
+    /// cancels a file replay via `cancelFileStream()`), spins through the
+    /// drain loop, and reports `.finished` or `.failed` for a user cancel.
+    @Test func finishCancelledByUserReportsNothing() async throws {
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-cancel"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminalEvents = LockedBox(0)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-finish-cancel"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished, .failed: terminalEvents.withLock { $0 += 1 }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let finishTask = Task { await client.finish() }
+        try await Task.sleep(for: .milliseconds(30))
+        finishTask.cancel()
+        await finishTask.value
+
+        #expect(terminalEvents.current == 0)
+    }
+
+    /// Fails if a GoAway received while `finish()` drains rotates the socket
+    /// and turns a clean finish into "disconnected before finishing".
+    @Test func goAwayDuringFinishDoesNotAbortDrain() async throws {
+        let audioFrames = LockedBox(0)
+        let connections = LockedBox(0)
+        let server = try LoopbackWebSocketServer { _, conn in
+            connections.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                    return
+                }
+                var frame = 0
+                audioFrames.withLock { $0 += 1; frame = $0 }
+                if frame == 2 {
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "1s"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 0,
+                finishDrainMaxSeconds: 1
+            ),
+            diagnosticLabel: "test-goaway-finish"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let message): terminal.withLock { $0.append(message) }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        await client.finish()
+        #expect(terminal.current == ["finished"])
+        #expect(connections.current == 1)
+    }
+
+    /// Fails if an utterance cut off by the GoAway deadline is reported as completed.
+    @Test func forcedGoAwayRotationReportsInterruptedSegment() async throws {
+        let server = try LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-\(index)"]])
+                } else if index == 0 {
+                    // Open a segment that never finishes, then demand rotation.
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "没说完的话"]],
+                    ])
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "1s"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let statuses = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-goaway-forced"
+        )
+        client.onEvent = { event in
+            if case .responseFinished(let status) = event.payload {
+                statuses.withLock { $0.append(status) }
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        #expect(await waitUntil(timeout: .seconds(8)) { !statuses.current.isEmpty })
+        #expect(statuses.current == ["interrupted"])
+        client.close()
+    }
+
+    /// Fails if a never-started session whose handshake times out past
+    /// `dormantAfter` silently enters dormancy instead of retrying and failing.
+    @Test func initialHandshakeTimeoutDoesNotGoDormant() async throws {
+        let silentAttempts = LockedBox(0)
+        let silentServer = try LoopbackWebSocketServer { _, _ in
+            silentAttempts.withLock { $0 += 1 }
+        }
+        defer { silentServer.stop() }
+
+        let failures = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: silentServer.url,
+                handshakeTimeout: 0.08,
+                dormantAfter: 0.02
+            ),
+            diagnosticLabel: "test-handshake-dormant"
+        )
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failures.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty })
+        #expect(silentAttempts.current >= 2)
+        client.close()
+    }
+
+    /// Fails if WS 1011 carrying a quota message is treated as transient and
+    /// loops reconnects instead of failing fast.
+    @Test func close1011WithQuotaMessageFailsFast() async throws {
+        let connectionCount = LockedBox(0)
+        let server = try LoopbackWebSocketServer { _, conn in
+            connectionCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                        LoopbackWebSocketServer.close(
+                            conn,
+                            code: .protocolCode(.internalServerError),
+                            reason: "Quota exceeded for project"
+                        )
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let failures = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-quota-1011"
+        )
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failures.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        #expect(await waitUntil(timeout: .seconds(2)) { !failures.current.isEmpty })
+        #expect(connectionCount.current == 1)
+        client.close()
+    }
+
+    /// Fails if transient OAuth token errors bypass `earlyRetryLimit` and keep
+    /// retrying indefinitely without surfacing `.failed`.
+    @Test func adcClientTransientOAuthFailureRespectsEarlyRetryLimit() async throws {
+        let adcFile = try writeTempFile("""
+        {"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r","quota_project_id":"p"}
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+
+        let endpoint = URL(string: "https://oauth.test/retry-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(endpoint) }
+        let attempts = LockedBox(0)
+        MockOAuthURLProtocol.register(endpoint) { request in
+            attempts.withLock { $0 += 1 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+            return (response, Data("unavailable".utf8))
+        }
+
+        let auth = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "",
+            tokenEndpoint: endpoint,
+            session: makeMockSession()
+        )
+        let failures = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .vertexADC(projectOverride: ""),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                adcAuthOverride: auth
+            ),
+            diagnosticLabel: "test-adc-retry-limit"
+        )
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failures.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        // earlyRetryLimit = 3 retries -> 4 total OAuth attempts within ~2 s, then `.failed`.
+        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty })
+        #expect(attempts.current == 4)
+        #expect(client.isFailed)
+        client.close()
+    }
+
+    /// Fails if a WS 1008 auth rejection on an ADC session does not invalidate
+    /// the stale token, refresh once, and reconnect cleanly.
+    @Test func adcClientRefreshesTokenOnceAfterWS1008AuthRejection() async throws {
+        let adcFile = try writeTempFile("""
+        {"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r","quota_project_id":"p"}
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+
+        let endpoint = URL(string: "https://oauth.test/ws1008-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(endpoint) }
+        let oauthCount = LockedBox(0)
+        MockOAuthURLProtocol.register(endpoint) { request in
+            let n = oauthCount.withLock { $0 += 1; return $0 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"access_token":"tok-\#(n)","expires_in":3600}"#.utf8))
+        }
+
+        let wsCount = LockedBox(0)
+        let server = try LoopbackWebSocketServer { index, conn in
+            wsCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 {
+                        LoopbackWebSocketServer.close(
+                            conn,
+                            code: .protocolCode(.policyViolation),
+                            reason: "Request had invalid authentication credentials."
+                        )
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-refreshed"]])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let auth = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "",
+            tokenEndpoint: endpoint,
+            session: makeMockSession()
+        )
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .vertexADC(projectOverride: ""),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                adcAuthOverride: auth
+            ),
+            diagnosticLabel: "test-adc-1008-refresh"
+        )
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        #expect(oauthCount.current == 2)
+        #expect(wsCount.current == 2)
+        client.close()
+    }
+
+    /// Fails if WS 1008 quota errors mentioning "tokens" are misclassified as
+    /// auth failures or if `setupComplete` resets `authRetryAttempted` and
+    /// creates an endless reconnect loop.
+    @Test func adcClientStopsOnPostSetup1008AuthLoopAnd1008TokenQuotaClose() async throws {
+        let adcFile = try writeTempFile("""
+        {"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r","quota_project_id":"p"}
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+
+        // Case A: Repeated WS 1008 auth rejection AFTER setupComplete must stop after 1 refresh.
+        let authEndpoint = URL(string: "https://oauth.test/post1008-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(authEndpoint) }
+        let authOAuthCount = LockedBox(0)
+        MockOAuthURLProtocol.register(authEndpoint) { request in
+            let n = authOAuthCount.withLock { $0 += 1; return $0 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"access_token":"tok-\#(n)","expires_in":3600}"#.utf8))
+        }
+
+        let authWSCount = LockedBox(0)
+        let authServer = try LoopbackWebSocketServer { _, conn in
+            authWSCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+                        LoopbackWebSocketServer.close(
+                            conn,
+                            code: .protocolCode(.policyViolation),
+                            reason: "Request had invalid authentication credentials."
+                        )
+                    }
+                }
+            }
+        }
+        defer { authServer.stop() }
+
+        let authA = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "",
+            tokenEndpoint: authEndpoint,
+            session: makeMockSession()
+        )
+        let failuresA = LockedBox<[String]>([])
+        let clientA = GeminiTranslationClient(
+            config: .init(
+                auth: .vertexADC(projectOverride: ""),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: authServer.url,
+                adcAuthOverride: authA
+            ),
+            diagnosticLabel: "test-post-setup-1008"
+        )
+        clientA.onEvent = { event in
+            if case .failed(let msg) = event.payload { failuresA.withLock { $0.append(msg) } }
+        }
+        clientA.connect()
+        #expect(await waitUntil(timeout: .seconds(3)) { !failuresA.current.isEmpty })
+        #expect(authWSCount.current == 2)
+        #expect(authOAuthCount.current == 2)
+        clientA.close()
+
+        // Case B: WS 1008 quota reason mentioning "tokens" fails fast on attempt 1.
+        let quotaEndpoint = URL(string: "https://oauth.test/quota1008-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(quotaEndpoint) }
+        let quotaOAuthCount = LockedBox(0)
+        MockOAuthURLProtocol.register(quotaEndpoint) { request in
+            let n = quotaOAuthCount.withLock { $0 += 1; return $0 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"access_token":"qtok-\#(n)","expires_in":3600}"#.utf8))
+        }
+        let quotaWSCount = LockedBox(0)
+        let quotaServer = try LoopbackWebSocketServer { _, conn in
+            quotaWSCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sq"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+                        LoopbackWebSocketServer.close(
+                            conn,
+                            code: .protocolCode(.policyViolation),
+                            reason: "Quota exceeded for metric input tokens per minute"
+                        )
+                    }
+                }
+            }
+        }
+        defer { quotaServer.stop() }
+
+        let authB = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "",
+            tokenEndpoint: quotaEndpoint,
+            session: makeMockSession()
+        )
+        let failuresB = LockedBox<[String]>([])
+        let clientB = GeminiTranslationClient(
+            config: .init(
+                auth: .vertexADC(projectOverride: ""),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: quotaServer.url,
+                adcAuthOverride: authB
+            ),
+            diagnosticLabel: "test-quota-1008"
+        )
+        clientB.onEvent = { event in
+            if case .failed(let msg) = event.payload { failuresB.withLock { $0.append(msg) } }
+        }
+        clientB.connect()
+        #expect(await waitUntil(timeout: .seconds(3)) { !failuresB.current.isEmpty })
+        #expect(quotaWSCount.current == 1)
+        #expect(quotaOAuthCount.current == 1)
+        clientB.close()
+    }
+
+    /// Verifies `TranslationProvider.makeSession` wires `voiceName`,
+    /// `echoTargetLanguage`, and `projectID` into the live `setup` payload.
+    @Test func sessionFactoryWiresVoiceEchoAndProjectIntoSetupPayload() async throws {
+        let receivedSetup = LockedBox<String?>(nil)
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    receivedSetup.withLock { $0 = text }
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sf"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let creds = CredentialStore.GeminiCredentials(
+            authMode: .apiKey,
+            projectID: "ignored-in-apikey",
+            apiKey: "test-factory-key",
+            voiceName: "Kore",
+            echoTargetLanguage: true
+        )
+        let session = TranslationProvider.makeSession(
+            credentials: .gemini(creds),
+            region: .beijing,
+            sourceLanguage: "zh",
+            targetLanguage: "en",
+            wantsAudio: true,
+            phrases: ["Verelay": "Verelay"],
+            voice: .preset,
+            diagnosticLabel: "test-factory",
+            geminiCustomURL: server.url
+        )
+        session.connect()
+        #expect(await session.waitUntilReady(timeout: 5))
+        let setupText = try #require(receivedSetup.current)
+        let root = try #require(JSONSerialization.jsonObject(with: Data(setupText.utf8)) as? [String: Any])
+        let setup = try #require(root["setup"] as? [String: Any])
+        let gen = try #require(setup["generationConfig"] as? [String: Any])
+        let tr = try #require(gen["translationConfig"] as? [String: Any])
+        #expect(tr["echoTargetLanguage"] as? Bool == true)
+        let speech = try #require(gen["speechConfig"] as? [String: Any])
+        let vc = try #require(speech["voiceConfig"] as? [String: Any])
+        let prebuilt = try #require(vc["prebuiltVoiceConfig"] as? [String: Any])
+        #expect(prebuilt["voiceName"] as? String == "Kore")
+        session.close()
+    }
+
+    /// Fails if corrupted/unreadable Keychain storage silently falls back to
+    /// usable Vertex ADC, or if env override mutates persisted settings.
+    @Test func keychainDecodeFailureRefusesSilentADCFallbackAndEnvOverrideIsNonDestructive() {
+        let decodedCorrupt = CredentialStore.decodeGeminiKeychainItem(
+            status: errSecSuccess,
+            data: Data("not-valid-json".utf8)
+        )
+        #expect(decodedCorrupt.keychainReadFailed)
+        #expect(!decodedCorrupt.isComplete)
+
+        let decodedDenied = CredentialStore.decodeGeminiKeychainItem(
+            status: errSecAuthFailed,
+            data: nil
+        )
+        #expect(decodedDenied.keychainReadFailed)
+        #expect(!decodedDenied.isComplete)
+
+        let decodedAbsent = CredentialStore.decodeGeminiKeychainItem(
+            status: errSecItemNotFound,
+            data: nil
+        )
+        #expect(!decodedAbsent.keychainReadFailed)
+        #expect(decodedAbsent.authMode == .vertexADC)
+
+        let stored = CredentialStore.GeminiCredentials(
+            authMode: .vertexADC,
+            projectID: "saved-project",
+            apiKey: "",
+            voiceName: "Kore",
+            echoTargetLanguage: true
+        )
+        let effective = CredentialStore.applyingGeminiEnvironment(
+            to: stored,
+            environment: ["GEMINI_API_KEY": "temp-env-key", "GOOGLE_CLOUD_PROJECT": "temp-proj"]
+        )
+        // Stored ADC config stays intact while runtime uses temp API key + saved voice/echo.
+        #expect(stored.authMode == .vertexADC)
+        #expect(stored.projectID == "saved-project")
+        #expect(effective.authMode == .apiKey)
+        #expect(effective.apiKey == "temp-env-key")
+        #expect(effective.projectID == "saved-project")
+        #expect(effective.voiceName == "Kore")
+        #expect(effective.echoTargetLanguage == true)
+    }
+}
