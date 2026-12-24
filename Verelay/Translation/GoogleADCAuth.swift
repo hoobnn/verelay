@@ -276,8 +276,10 @@ actor GoogleADCAuth {
         inFlight = (loaded, task)
         do {
             let result = try await task.value
-            if inFlight?.identity == loaded { inFlight = nil }
-            cached = (loaded, result)
+            if inFlight?.identity == loaded {
+                inFlight = nil
+                cached = (loaded, result)
+            }
             return result
         } catch {
             if inFlight?.identity == loaded { inFlight = nil }

@@ -1039,6 +1039,129 @@ struct GeminiIntegrationTests {
         #expect(failure.current == "Gemini session ended before all audio was sent.")
     }
 
+    /// Fails if `finish()` swallows `CancellationError` (e.g. when Diagnostics
+    /// cancels a file replay via `cancelFileStream()`), spins through the
+    /// drain loop, and reports `.finished` or `.failed` for a user cancel.
+    @Test func finishCancelledByUserReportsNothing() async throws {
+        let server = try LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-cancel"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminalEvents = LockedBox(0)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-finish-cancel"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished, .failed: terminalEvents.withLock { $0 += 1 }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let finishTask = Task { await client.finish() }
+        try await Task.sleep(for: .milliseconds(30))
+        finishTask.cancel()
+        await finishTask.value
+
+        #expect(terminalEvents.current == 0)
+    }
+
+    /// Fails if a GoAway received while `finish()` drains rotates the socket
+    /// and turns a clean finish into "disconnected before finishing".
+    @Test func goAwayDuringFinishDoesNotAbortDrain() async throws {
+        let audioFrames = LockedBox(0)
+        let connections = LockedBox(0)
+        let server = try LoopbackWebSocketServer { _, conn in
+            connections.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                    return
+                }
+                var frame = 0
+                audioFrames.withLock { $0 += 1; frame = $0 }
+                if frame == 2 {
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "1s"]])
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 0,
+                finishDrainMaxSeconds: 1
+            ),
+            diagnosticLabel: "test-goaway-finish"
+        )
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let message): terminal.withLock { $0.append(message) }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        await client.finish()
+        #expect(terminal.current == ["finished"])
+        #expect(connections.current == 1)
+    }
+
+    /// Fails if a never-started session whose handshake times out past
+    /// `dormantAfter` silently enters dormancy instead of retrying and failing.
+    @Test func initialHandshakeTimeoutDoesNotGoDormant() async throws {
+        let silentAttempts = LockedBox(0)
+        let silentServer = try LoopbackWebSocketServer { _, _ in
+            silentAttempts.withLock { $0 += 1 }
+        }
+        defer { silentServer.stop() }
+
+        let failures = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: silentServer.url,
+                handshakeTimeout: 0.08,
+                dormantAfter: 0.02
+            ),
+            diagnosticLabel: "test-handshake-dormant"
+        )
+        client.onEvent = { event in
+            if case .failed(let msg) = event.payload {
+                failures.withLock { $0.append(msg) }
+            }
+        }
+        client.connect()
+        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty })
+        #expect(silentAttempts.current >= 2)
+        client.close()
+    }
+
     /// Fails if WS 1011 carrying a quota message is treated as transient and
     /// loops reconnects instead of failing fast.
     @Test func close1011WithQuotaMessageFailsFast() async throws {
