@@ -204,6 +204,12 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
         let stop: @Sendable () -> Void
     }
 
+    private struct TeardownResources: Sendable {
+        let removeListeners: (@Sendable () -> Void)?
+        let stopProbes: [(id: String, stop: @Sendable () -> Void)]
+        var isEmpty: Bool { removeListeners == nil && stopProbes.isEmpty }
+    }
+
     private let backend: Backend
     private let drainInterval: TimeInterval
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.source-monitor", qos: .userInitiated)
@@ -230,12 +236,8 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
     }
 
     deinit {
-        let (remove, stops) = drainResources()
-        guard remove != nil || !stops.isEmpty else { return }
-        queue.async {
-            remove?()
-            for (_, stop) in stops { stop() }
-        }
+        let resources = stateLock.withLock { drainResourcesLocked() }
+        scheduleTeardown(resources)
     }
 
     @MainActor
@@ -290,26 +292,29 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
         drainTimer?.invalidate()
         drainTimer = nil
 
-        let wasRunning: Bool = stateLock.withLock {
-            guard running else { return false }
+        let resources: TeardownResources? = stateLock.withLock {
+            guard running else { return nil }
             running = false
             generation &+= 1
             hasSnapshot = false
             reconcilePending = false
             apps = []
-            return true
+            return drainResourcesLocked()
         }
-        guard wasRunning else { return }
+        guard let resources else { return }
 
         hasPublishedCurrentRun = false
-        currentEntries = []
-        BridgeLog.tap.info("source monitor stopped")
-
-        // Strong capture guarantees teardown finishes on our worker queue rather
-        // than falling into `deinit` on the main thread or the HAL listener queue.
-        queue.async {
-            self.teardownAll()
+        // Keep known app identities so a disabled picker keeps showing the
+        // selected app's name while live badges/peaks are cleared immediately.
+        let idleEntries = currentEntries.map {
+            AudioSourceEntry(application: $0.application, activity: .idle)
         }
+        if idleEntries != currentEntries {
+            currentEntries = idleEntries
+            onUpdate?(idleEntries)
+        }
+        BridgeLog.tap.info("source monitor stopped")
+        scheduleTeardown(resources)
     }
 
     @MainActor
@@ -336,7 +341,9 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
             return true
         }
         guard installed else { remove(); return }
-        enqueueReconcile(token: token)
+        // Already on `queue`; run the initial reconcile inline so startup does
+        // not split across an extra async hop.
+        reconcile(token: token)
     }
 
     private func enqueueReconcile(token: UInt64) {
@@ -352,51 +359,53 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
     }
 
     private func reconcile(token: UInt64) {
-        stateLock.withLock { reconcilePending = false }
-        guard isCurrent(token) else { return }
+        let stillCurrent: Bool = stateLock.withLock {
+            guard running, generation == token else { return false }
+            reconcilePending = false
+            return true
+        }
+        guard stillCurrent else { return }
 
         let snapshot = backend.listApplications()
-        guard isCurrent(token) else { return }
-
         let candidates = AudioSourceActivityTracker.probeCandidates(from: snapshot)
         let candidateIDs = Set(candidates.map(\.bundleID))
 
-        var toStop: [(String, @Sendable () -> Void)] = []
-        var toOpen: [(bundleID: String, tapIDs: [String])] = []
-
-        stateLock.withLock {
+        let plan: (
+            toStop: [(id: String, reason: String, stop: @Sendable () -> Void)],
+            toOpen: [(bundleID: String, tapIDs: [String])]
+        )? = stateLock.withLock {
+            guard running, generation == token else { return nil }
             apps = snapshot
-            hasSnapshot = true
-            failedBundleIDs = failedBundleIDs.intersection(candidateIDs)
+            failedBundleIDs.formIntersection(candidateIDs)
 
+            var toStop: [(id: String, reason: String, stop: @Sendable () -> Void)] = []
             for (id, existing) in probes where !candidateIDs.contains(id) {
                 probes.removeValue(forKey: id)
-                toStop.append((id, existing.stop))
+                toStop.append((id, "closed", existing.stop))
             }
-        }
 
-        for (id, stop) in toStop {
-            stop()
-            BridgeLog.tap.info("source probe tap closed for \(id)")
-        }
-
-        for candidate in candidates {
-            guard isCurrent(token) else { return }
-            let id = candidate.bundleID
-            if stateLock.withLock({ failedBundleIDs.contains(id) }) { continue }
-
-            let wanted = candidate.processBundleIDs.isEmpty ? [id] : candidate.processBundleIDs
-            let wantedSet = Set(wanted)
-            if let existing = stateLock.withLock({ probes[id] }) {
-                if wantedSet.isSubset(of: existing.bundleIDs) { continue }
-                stateLock.withLock { _ = probes.removeValue(forKey: id) }
-                existing.stop()
-                BridgeLog.tap.info("source probe tap widening for \(id)")
+            var toOpen: [(bundleID: String, tapIDs: [String])] = []
+            for candidate in candidates {
+                let id = candidate.bundleID
+                if failedBundleIDs.contains(id) { continue }
+                let wanted = candidate.processBundleIDs.isEmpty ? [id] : candidate.processBundleIDs
+                if let existing = probes[id] {
+                    if Set(wanted).isSubset(of: existing.bundleIDs) { continue }
+                    probes.removeValue(forKey: id)
+                    toStop.append((id, "widening", existing.stop))
+                }
+                toOpen.append((id, wanted))
             }
-            toOpen.append((id, wanted))
+            return (toStop, toOpen)
+        }
+        guard let plan else { return }
+
+        for item in plan.toStop {
+            item.stop()
+            BridgeLog.tap.info("source probe tap \(item.reason) for \(item.id)")
         }
 
-        for item in toOpen {
+        for item in plan.toOpen {
             guard isCurrent(token) else { return }
             let box = PeakBox()
             do {
@@ -422,11 +431,21 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
                     "source probe tap opened for \(item.bundleID) (\(item.tapIDs.joined(separator: ",")))"
                 )
             } catch {
-                stateLock.withLock { _ = failedBundleIDs.insert(item.bundleID) }
+                stateLock.withLock {
+                    guard running, generation == token else { return }
+                    _ = failedBundleIDs.insert(item.bundleID)
+                }
                 BridgeLog.tap.notice(
                     "source probe tap skipped for \(item.bundleID): \("\(error)")"
                 )
             }
+        }
+
+        // Publish only after initial probe taps are installed so the UI does
+        // not briefly flash every active stream as unprobed.
+        stateLock.withLock {
+            guard running, generation == token else { return }
+            hasSnapshot = true
         }
     }
 
@@ -458,24 +477,26 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
         stateLock.withLock { running && generation == token }
     }
 
-    private func drainResources() -> ((@Sendable () -> Void)?, [(String, @Sendable () -> Void)]) {
-        stateLock.withLock {
-            let remove = removeListeners
-            removeListeners = nil
-            let stops = probes.map { ($0.key, $0.value.stop) }
-            probes.removeAll()
-            failedBundleIDs.removeAll()
-            tracker.reset()
-            return (remove, stops)
-        }
+    private func drainResourcesLocked() -> TeardownResources {
+        let remove = removeListeners
+        removeListeners = nil
+        let stops = probes.map { (id: $0.key, stop: $0.value.stop) }
+        probes.removeAll()
+        failedBundleIDs.removeAll()
+        tracker.reset()
+        return TeardownResources(removeListeners: remove, stopProbes: stops)
     }
 
-    private func teardownAll() {
-        let (remove, stops) = drainResources()
-        remove?()
-        for (id, stop) in stops {
-            stop()
-            BridgeLog.tap.info("source probe tap closed for \(id)")
+    /// Runs blocking HAL teardown on the worker queue with only the retired
+    /// generation's closures, never touching a newer `start()` or capturing `self`.
+    private func scheduleTeardown(_ resources: TeardownResources) {
+        guard !resources.isEmpty else { return }
+        queue.async {
+            resources.removeListeners?()
+            for item in resources.stopProbes {
+                item.stop()
+                BridgeLog.tap.info("source probe tap closed for \(item.id)")
+            }
         }
     }
 }
@@ -502,8 +523,9 @@ private nonisolated final class LiveHALWatcher: @unchecked Sendable {
             active = true
             var listAddr = AudioObject.address(kAudioHardwarePropertyProcessObjectList)
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.syncProcessListeners()
-                self?.onChange()
+                guard let self, self.active else { return }
+                self.syncProcessListeners()
+                self.onChange()
             }
             if AudioObjectAddPropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject), &listAddr, queue, block
@@ -514,8 +536,9 @@ private nonisolated final class LiveHALWatcher: @unchecked Sendable {
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(200))
             timer.setEventHandler { [weak self] in
-                self?.syncProcessListeners()
-                self?.onChange()
+                guard let self, self.active else { return }
+                self.syncProcessListeners()
+                self.onChange()
             }
             timer.resume()
             backstop = timer
@@ -549,7 +572,8 @@ private nonisolated final class LiveHALWatcher: @unchecked Sendable {
         guard ids != watched else { return }
         detachIOListeners()
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.onChange()
+            guard let self, self.active else { return }
+            self.onChange()
         }
         for id in ids {
             var outAddr = AudioObject.address(kAudioProcessPropertyIsRunningOutput)

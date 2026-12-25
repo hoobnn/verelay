@@ -416,6 +416,9 @@ struct AudioSourcePopUp: NSViewRepresentable {
                 }
                 existingIDs.insert(id)
                 if let entry = byID[id] {
+                    if item.title != entry.application.name {
+                        item.title = entry.application.name
+                    }
                     item.isEnabled = true
                     style(item, for: entry, showLevelColumn: true)
                 } else {
@@ -428,7 +431,8 @@ struct AudioSourcePopUp: NSViewRepresentable {
             let additions = entries.filter { !existingIDs.contains($0.application.bundleID) }
             guard !additions.isEmpty else { return }
             if menu.items.count == 1,
-               (menu.items[0].representedObject as? String) == selectedBundleID {
+               (menu.items[0].representedObject as? String) == selectedBundleID,
+               byID[selectedBundleID] == nil {
                 menu.addItem(.separator())
             }
             for entry in additions {

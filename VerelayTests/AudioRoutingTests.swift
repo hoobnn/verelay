@@ -651,6 +651,7 @@ struct AudioSourceProbingTests {
         final class FakeHAL: @unchecked Sendable {
             let lock = NSLock()
             var apps: [AudioSourceApplication] = []
+            var listCount = 0
             var openCalls: [(bundleIDs: [String], count: Int)] = []
             var handlers: [String: @Sendable (Float) -> Void] = [:]
             var stoppedCount = 0
@@ -680,7 +681,12 @@ struct AudioSourceProbingTests {
 
         let monitor = AudioSourceMonitor(
             backend: .init(
-                listApplications: { hal.lock.withLock { hal.apps } },
+                listApplications: {
+                    hal.lock.withLock {
+                        hal.listCount += 1
+                        return hal.apps
+                    }
+                },
                 openTap: { tapIDs, onPeak in
                     let owner = tapIDs.first ?? ""
                     try hal.lock.withLock {
@@ -709,12 +715,18 @@ struct AudioSourceProbingTests {
             ),
             drainInterval: 0.02
         )
+        var publishedSnapshots: [[AudioSourceEntry]] = []
+        monitor.onUpdate = { publishedSnapshots.append($0) }
 
         monitor.start()
         defer { monitor.stop() }
 
         #expect(await Self.waitUntil {
-            hal.lock.withLock { hal.handlers[lark.bundleID] != nil && hal.handlers[chrome.bundleID] != nil }
+            hal.lock.withLock {
+                hal.handlers[lark.bundleID] != nil
+                    && hal.handlers[chrome.bundleID] != nil
+                    && hal.openCalls.contains { $0.bundleIDs.first == flaky.bundleID }
+            }
         })
         let failedAttemptsBefore = hal.lock.withLock {
             hal.openCalls.filter { $0.bundleIDs.first == flaky.bundleID }.count
@@ -773,25 +785,32 @@ struct AudioSourceProbingTests {
             }
         })
 
-        // Stop tears down all taps and listeners, and restarting with an empty
-        // process list must replace stale `currentEntries` with `[]`.
+        // Stop tears down all taps and listeners and clears live activity to `.idle`
+        // (keeping known app names so a disabled picker never reverts to raw bundle IDs);
+        // restarting with an empty process list must replace those entries with `[]`.
         monitor.stop()
         #expect(await Self.waitUntil {
             hal.lock.withLock { hal.handlers.isEmpty && hal.listenerRemoved == 1 }
         })
-        #expect(monitor.currentEntries.isEmpty)
+        #expect(!monitor.currentEntries.isEmpty)
+        #expect(monitor.currentEntries.allSatisfy { $0.activity == .idle })
 
+        let listsBeforeRestart = hal.lock.withLock { hal.listCount }
+        let updatesBeforeRestart = publishedSnapshots.count
         hal.lock.withLock { hal.apps = [] }
         monitor.start()
         #expect(await Self.waitUntil {
-            hal.lock.withLock { hal.onHALChange != nil } && monitor.currentEntries.isEmpty
+            hal.lock.withLock { hal.listCount > listsBeforeRestart }
+                && monitor.currentEntries.isEmpty
+                && publishedSnapshots.count > updatesBeforeRestart
+                && publishedSnapshots.last?.isEmpty == true
         })
         monitor.stop()
     }
 
     /// Regression for P1: closing the audio panel while a HAL listener callback
-    /// is running on the listener's own serial queue must tear down asynchronously
-    /// without running listener removal synchronously on the listener queue.
+    /// is actively running on the listener's own serial queue must tear down
+    /// asynchronously without running listener removal on the listener queue.
     @Test @MainActor func stoppingAndReleasingDuringHALCallbackNeverDeadlocksOnListenerQueue() async {
         let listenerQueue = DispatchQueue(label: "test.audio.hal-listener")
         let key = DispatchSpecificKey<Bool>()
@@ -799,6 +818,8 @@ struct AudioSourceProbingTests {
 
         final class TeardownTracker: @unchecked Sendable {
             let lock = NSLock()
+            var callbackEntered = false
+            var tapOpened = 0
             var tapStopped = 0
             var listenerStopped = 0
             var stoppedOnListenerQueue = false
@@ -806,6 +827,8 @@ struct AudioSourceProbingTests {
         }
 
         let tracker = TeardownTracker()
+        let allowCallbackExit = DispatchSemaphore(value: 0)
+        defer { allowCallbackExit.signal() }
         let app = AudioSourceApplication(
             bundleID: "com.example.call", name: "Call",
             isProducingAudio: true, hasActiveInput: true,
@@ -816,6 +839,7 @@ struct AudioSourceProbingTests {
             backend: .init(
                 listApplications: { [app] },
                 openTap: { _, _ in
+                    tracker.lock.withLock { tracker.tapOpened += 1 }
                     return { tracker.lock.withLock { tracker.tapStopped += 1 } }
                 },
                 installListeners: { onChange in
@@ -833,19 +857,102 @@ struct AudioSourceProbingTests {
         )
 
         monitor?.start()
-        #expect(await Self.waitUntil { tracker.lock.withLock { tracker.trigger != nil } })
+        // Wait until listener, probe tap, and initial steady-state snapshot are
+        // all established before tearing down.
+        #expect(await Self.waitUntil {
+            tracker.lock.withLock { tracker.trigger != nil && tracker.tapOpened == 1 }
+                && monitor?.currentEntries.isEmpty == false
+        })
 
-        // Fire HAL callback on listenerQueue while immediately stopping and releasing monitor.
+        // Hold `listenerQueue` inside the callback while stopping and releasing `monitor`.
         let trigger = tracker.lock.withLock { tracker.trigger }
-        listenerQueue.async { trigger?() }
+        listenerQueue.async {
+            tracker.lock.withLock { tracker.callbackEntered = true }
+            allowCallbackExit.wait()
+            trigger?()
+        }
+        #expect(await Self.waitUntil { tracker.lock.withLock { tracker.callbackEntered } })
         monitor?.stop()
         monitor = nil
+        allowCallbackExit.signal()
 
         #expect(await Self.waitUntil {
-            tracker.lock.withLock { tracker.listenerStopped == 1 && tracker.tapStopped >= 1 }
+            tracker.lock.withLock { tracker.listenerStopped == 1 && tracker.tapStopped == 1 }
         })
         #expect(tracker.lock.withLock { !tracker.stoppedOnListenerQueue })
-        #expect(tracker.lock.withLock { tracker.listenerStopped == 1 })
+    }
+
+    /// Rapid stop → start must retire only the old generation's resources and
+    /// ignore any in-flight scan from the retired generation.
+    @Test @MainActor func rapidStopAndRestartDoesNotTearDownNewGenerationOrLeakStaleSnapshot() async {
+        final class GenHAL: @unchecked Sendable {
+            let lock = NSLock()
+            var listCalls = 0
+            var firstScanEntered = false
+            var listenerCount = 0
+            var openGenerations: [Int] = []
+            var stoppedGenerations: [Int] = []
+            var listenerStops: [Int] = []
+        }
+
+        let hal = GenHAL()
+        let releaseFirstScan = DispatchSemaphore(value: 0)
+        defer { releaseFirstScan.signal() }
+        let staleApp = AudioSourceApplication(
+            bundleID: "com.example.stale", name: "Stale",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.example.stale"]
+        )
+        let freshApp = AudioSourceApplication(
+            bundleID: "com.example.fresh", name: "Fresh",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.example.fresh"]
+        )
+
+        let monitor = AudioSourceMonitor(
+            backend: .init(
+                listApplications: {
+                    let call = hal.lock.withLock { () -> Int in
+                        hal.listCalls += 1
+                        return hal.listCalls
+                    }
+                    if call == 1 {
+                        hal.lock.withLock { hal.firstScanEntered = true }
+                        releaseFirstScan.wait()
+                        return [staleApp]
+                    }
+                    return [freshApp]
+                },
+                openTap: { tapIDs, _ in
+                    let gen = tapIDs.first == staleApp.bundleID ? 1 : 2
+                    hal.lock.withLock { hal.openGenerations.append(gen) }
+                    return { hal.lock.withLock { hal.stoppedGenerations.append(gen) } }
+                },
+                installListeners: { _ in
+                    let id = hal.lock.withLock { () -> Int in
+                        hal.listenerCount += 1
+                        return hal.listenerCount
+                    }
+                    return { hal.lock.withLock { hal.listenerStops.append(id) } }
+                }
+            ),
+            drainInterval: 0.02
+        )
+
+        monitor.start()
+        defer { monitor.stop() }
+        #expect(await Self.waitUntil { hal.lock.withLock { hal.firstScanEntered } })
+
+        // Stop gen 1 and immediately start gen 2 while gen 1's scan is still blocked.
+        monitor.stop()
+        monitor.start()
+        releaseFirstScan.signal()
+
+        #expect(await Self.waitUntil {
+            monitor.currentEntries.map(\.application.bundleID) == [freshApp.bundleID]
+                && hal.lock.withLock { hal.openGenerations == [2] && hal.listenerStops == [1] }
+        })
+        #expect(hal.lock.withLock { hal.stoppedGenerations.isEmpty })
     }
 
     /// Verifies `AudioSourcePopUp` behavior across open/closed states:
@@ -941,6 +1048,32 @@ struct AudioSourceProbingTests {
                 && button.item(at: 0)?.representedObject as? String == spotify.bundleID
                 && button.selectedItem?.representedObject as? String == lark.bundleID
         })
+
+        // Opening a menu that only holds an unresolved fallback bundle ID must
+        // upgrade its title to the resolved app name without inserting a bogus separator.
+        var fallbackSelected = lark.bundleID
+        let fallbackButton = NSPopUpButton(frame: .zero, pullsDown: false)
+        let fallbackCoordinator = AudioSourcePopUp.Coordinator(
+            selection: Binding(get: { fallbackSelected }, set: { fallbackSelected = $0 })
+        )
+        fallbackCoordinator.apply(entries: [], to: fallbackButton)
+        let fallbackMenu = try #require(fallbackButton.menu)
+        #expect(fallbackButton.item(at: 0)?.title == lark.bundleID)
+
+        fallbackCoordinator.menuNeedsUpdate(fallbackMenu)
+        fallbackCoordinator.menuWillOpen(fallbackMenu)
+        fallbackCoordinator.apply(
+            entries: [
+                AudioSourceEntry(application: lark, activity: .audible(peak: 0.4)),
+                AudioSourceEntry(application: spotify, activity: .idle),
+            ],
+            to: fallbackButton
+        )
+        #expect(fallbackButton.numberOfItems == 2)
+        #expect(fallbackButton.item(at: 0)?.title == lark.name)
+        #expect(fallbackButton.item(at: 0)?.badge?.stringValue == t("settings.audio.source.speakingInCall"))
+        #expect(fallbackButton.item(at: 1)?.title == spotify.name)
+        fallbackCoordinator.menuDidClose(fallbackMenu)
     }
 
     /// Proves live updates reach an open `AudioSourcePopUp` menu while
@@ -1004,6 +1137,17 @@ struct AudioSourceProbingTests {
         #expect(button.item(at: larkIndex)?.image != nil)
         #expect(button.item(at: larkIndex)?.image !== spacer)
         coordinator.menuDidClose(menu)
+
+        // Stopping the monitor while Lark is selected must clear live badges
+        // while keeping "Lark" as the displayed title (never raw bundle ID).
+        selected = lark.bundleID
+        button.selectItem(at: larkIndex)
+        monitor.stop()
+        #expect(await Self.waitUntil {
+            button.numberOfItems == 1
+                && button.selectedItem?.title == lark.name
+                && button.selectedItem?.badge == nil
+        })
     }
 
     @MainActor
