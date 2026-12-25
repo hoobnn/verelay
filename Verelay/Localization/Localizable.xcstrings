@@ -3442,13 +3442,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "playing"
+            "value" : "active"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在播放"
+            "value" : "音频活跃"
           }
         }
       }
@@ -3483,6 +3483,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "声音源"
+          }
+        }
+      }
+    },
+    "settings.audio.source.speaking" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sounding"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在发声"
+          }
+        }
+      }
+    },
+    "settings.audio.source.speakingInCall" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "in call"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通话发声中"
           }
         }
       }

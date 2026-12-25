@@ -93,6 +93,10 @@ nonisolated struct AudioSourceApplication: Identifiable, Hashable, Sendable {
     let bundleID: String
     let name: String
     let isProducingAudio: Bool
+    /// Whether any process owned by this app currently has an active Core Audio input stream.
+    let hasActiveInput: Bool
+    /// Owning app bundle ID plus every nested helper currently registered with Core Audio.
+    let processBundleIDs: [String]
 
     var id: String { bundleID }
 
@@ -103,18 +107,33 @@ nonisolated struct AudioSourceApplication: Identifiable, Hashable, Sendable {
         for process in AudioProcessObject.all() where process.ownerBundleID != ownBundleID {
             let key = process.ownerBundleID
             let producing = process.isRunningOutput
+            let activeInput = process.isRunningInput
             if let previous = byBundleID[key] {
+                var bundleIDs = previous.processBundleIDs
+                if !bundleIDs.contains(process.bundleID) {
+                    bundleIDs.append(process.bundleID)
+                }
                 byBundleID[key] = AudioSourceApplication(
                     bundleID: key,
                     name: previous.name,
-                    isProducingAudio: previous.isProducingAudio || producing
+                    isProducingAudio: previous.isProducingAudio || producing,
+                    hasActiveInput: previous.hasActiveInput || activeInput,
+                    processBundleIDs: bundleIDs
                 )
             } else {
                 let running = NSRunningApplication.runningApplications(withBundleIdentifier: key).first
                     ?? NSRunningApplication(processIdentifier: process.pid)
                 let name = running?.localizedName ?? process.ownerName ?? key
+                var bundleIDs = [key]
+                if !bundleIDs.contains(process.bundleID) {
+                    bundleIDs.append(process.bundleID)
+                }
                 byBundleID[key] = AudioSourceApplication(
-                    bundleID: key, name: name, isProducingAudio: producing
+                    bundleID: key,
+                    name: name,
+                    isProducingAudio: producing,
+                    hasActiveInput: activeInput,
+                    processBundleIDs: bundleIDs
                 )
             }
         }
@@ -122,6 +141,9 @@ nonisolated struct AudioSourceApplication: Identifiable, Hashable, Sendable {
         return byBundleID.values.sorted {
             if $0.isProducingAudio != $1.isProducingAudio {
                 return $0.isProducingAudio && !$1.isProducingAudio
+            }
+            if $0.hasActiveInput != $1.hasActiveInput {
+                return $0.hasActiveInput && !$1.hasActiveInput
             }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }

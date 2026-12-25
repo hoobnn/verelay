@@ -1,6 +1,8 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
+import SwiftUI
 import Synchronization
 import Testing
 @testable import Verelay
@@ -482,5 +484,516 @@ struct CaptureConversionTests {
         let helper = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/140/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
         #expect(AppOwnership.outermostApp(in: helper)?.path == "/Applications/Google Chrome.app")
         #expect(AppOwnership.outermostApp(in: "/usr/libexec/avconferenced") == nil)
+    }
+}
+
+struct AudioSourceProbingTests {
+    private static func waitUntil(
+        timeout: Duration = .seconds(2),
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return await condition()
+    }
+
+    @Test func multiInstanceAggregateUIDPreservesOwnerPIDForCleanup() {
+        let first = DownlinkTap.makeAggregateUID(instance: 1, pid: 4242)
+        let second = DownlinkTap.makeAggregateUID(instance: 2, pid: 4242)
+        #expect(first != second)
+        #expect(DownlinkTap.ownerPID(ofAggregateUID: first) == 4242)
+        #expect(DownlinkTap.ownerPID(ofAggregateUID: second) == 4242)
+        #expect(DownlinkTap.ownerPID(ofAggregateUID: "call-audio-bridge-agg-4242") == 4242)
+        #expect(DownlinkTap.ownerPID(ofAggregateUID: "other-device-4242") == nil)
+    }
+
+    /// Verifies three distinct zero-signal cases:
+    /// 1. TCC-denied / all-zero before any real audio is ever observed stays `.streamActive`
+    ///    (no regression vs metadata-only labels).
+    /// 2. A probed tap that never delivered any PCM buffer (`nil`) stays `.streamActive`.
+    /// 3. Once real PCM audio is observed, digital silence (`0.0`) past the grace window
+    ///    is demoted to `.silentStream`, while real speech holds across brief pauses and
+    ///    prioritizes active-input apps first.
+    @Test func trackerDistinguishesNoSampleTCCZeroDigitalSilenceAndSpeechHold() {
+        let lark = AudioSourceApplication(
+            bundleID: "com.larksuite.larkApp", name: "Lark",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.larksuite.larkApp"]
+        )
+        let music = AudioSourceApplication(
+            bundleID: "com.netease.163music", name: "NetEase",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.netease.163music"]
+        )
+        let chrome = AudioSourceApplication(
+            bundleID: "com.google.Chrome", name: "Google Chrome",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.google.Chrome"]
+        )
+        let stalled = AudioSourceApplication(
+            bundleID: "com.example.stalled", name: "Stalled",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.example.stalled"]
+        )
+        let idle = AudioSourceApplication(
+            bundleID: "com.tencent.xinWeChat", name: "WeChat",
+            isProducingAudio: false, hasActiveInput: false,
+            processBundleIDs: ["com.tencent.xinWeChat"]
+        )
+        let apps = [idle, stalled, chrome, music, lark]
+
+        var tracker = AudioSourceActivityTracker()
+        let t0 = ContinuousClock.now
+        let probedSince = [
+            lark.bundleID: t0,
+            music.bundleID: t0,
+            chrome.bundleID: t0,
+            stalled.bundleID: t0,
+        ]
+
+        // All taps return 0.0 (as macOS does when System Audio Recording permission
+        // is denied): must remain `.streamActive`, never silently dropping badges.
+        let tccZero = tracker.evaluate(
+            apps: apps,
+            probedSince: probedSince,
+            peaks: [lark.bundleID: 0, music.bundleID: 0, chrome.bundleID: 0, stalled.bundleID: nil],
+            now: t0 + .milliseconds(400)
+        )
+        #expect(tccZero.first { $0.application.bundleID == lark.bundleID }?.activity == .streamActive)
+        #expect(tccZero.first { $0.application.bundleID == chrome.bundleID }?.activity == .streamActive)
+        #expect(tccZero.first { $0.application.bundleID == idle.bundleID }?.activity == .idle)
+
+        // Real PCM arrives on Lark and Music; Chrome delivers valid digital silence (0.0);
+        // Stalled never delivers a buffer (`nil`).
+        let active = tracker.evaluate(
+            apps: apps,
+            probedSince: probedSince,
+            peaks: [lark.bundleID: 0.25, music.bundleID: 0.12, chrome.bundleID: 0, stalled.bundleID: nil],
+            now: t0 + .milliseconds(500)
+        )
+        #expect(active.map(\.application.bundleID) == [
+            lark.bundleID, music.bundleID, stalled.bundleID, chrome.bundleID, idle.bundleID,
+        ])
+        #expect(active.first { $0.application.bundleID == chrome.bundleID }?.activity == .silentStream)
+        #expect(active.first { $0.application.bundleID == stalled.bundleID }?.activity == .streamActive)
+
+        // Lark stays `.audible` across a 1.0 s pause while receiving quiet digital silence.
+        let duringPause = tracker.evaluate(
+            apps: apps,
+            probedSince: probedSince,
+            peaks: [lark.bundleID: 0, music.bundleID: 0.15, chrome.bundleID: 0.0005, stalled.bundleID: nil],
+            now: t0 + .milliseconds(1500)
+        )
+        if case .audible = duringPause.first(where: { $0.application.bundleID == lark.bundleID })?.activity {
+            // Held across inter-word pause.
+        } else {
+            Issue.record("expected Lark to remain audible across a brief pause")
+        }
+
+        // Past the 1.5 s hold with continued silence, Lark drops to `.silentStream`
+        // and actively sounding Music moves to first place.
+        let afterHold = tracker.evaluate(
+            apps: apps,
+            probedSince: probedSince,
+            peaks: [lark.bundleID: 0, music.bundleID: 0.18, chrome.bundleID: 0, stalled.bundleID: nil],
+            now: t0 + .milliseconds(2200)
+        )
+        #expect(afterHold.first { $0.application.bundleID == lark.bundleID }?.activity == .silentStream)
+        #expect(afterHold.first?.application.bundleID == music.bundleID)
+    }
+
+    @Test func probeCandidateCapPrefersActiveInputAndUnprobedFallsBackToStreamActive() {
+        let call = AudioSourceApplication(
+            bundleID: "com.apple.avconferenced", name: "FaceTime",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.apple.avconferenced"]
+        )
+        let playerA = AudioSourceApplication(
+            bundleID: "com.example.a", name: "Alpha",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.example.a"]
+        )
+        let playerB = AudioSourceApplication(
+            bundleID: "com.example.b", name: "Beta",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.example.b"]
+        )
+        let candidates = AudioSourceActivityTracker.probeCandidates(
+            from: [playerB, playerA, call], limit: 2
+        )
+        #expect(candidates.map(\.bundleID) == [call.bundleID, playerA.bundleID])
+
+        var tracker = AudioSourceActivityTracker()
+        let t0 = ContinuousClock.now
+        let entries = tracker.evaluate(
+            apps: [playerB, playerA, call],
+            probedSince: [call.bundleID: t0, playerA.bundleID: t0],
+            peaks: [call.bundleID: 0.2, playerA.bundleID: 0],
+            now: t0 + .milliseconds(500)
+        )
+        #expect(entries.first { $0.application.bundleID == playerA.bundleID }?.activity == .silentStream)
+        #expect(entries.first { $0.application.bundleID == playerB.bundleID }?.activity == .streamActive)
+    }
+
+    /// Drives `AudioSourceMonitor` through the real HAL listener callback path:
+    /// listener notification opens taps, new helper widens an existing tap,
+    /// tap failure falls back until `refresh()` retries, listener notification
+    /// closes taps when output stops, and stop→restart with an empty snapshot
+    /// clears stale `currentEntries`.
+    @Test @MainActor func monitorListenerPathWidensRetriesAndClearsOnEmptyRestart() async {
+        final class FakeHAL: @unchecked Sendable {
+            let lock = NSLock()
+            var apps: [AudioSourceApplication] = []
+            var openCalls: [(bundleIDs: [String], count: Int)] = []
+            var handlers: [String: @Sendable (Float) -> Void] = [:]
+            var stoppedCount = 0
+            var failFirstFor: Set<String> = []
+            var onHALChange: (@Sendable () -> Void)?
+            var listenerRemoved = 0
+        }
+
+        let hal = FakeHAL()
+        let lark = AudioSourceApplication(
+            bundleID: "com.larksuite.larkApp", name: "Lark",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.larksuite.larkApp"]
+        )
+        let chrome = AudioSourceApplication(
+            bundleID: "com.google.Chrome", name: "Google Chrome",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.google.Chrome"]
+        )
+        let flaky = AudioSourceApplication(
+            bundleID: "com.example.flaky", name: "Flaky",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.example.flaky"]
+        )
+        hal.apps = [lark, chrome, flaky]
+        hal.failFirstFor = [flaky.bundleID]
+
+        let monitor = AudioSourceMonitor(
+            backend: .init(
+                listApplications: { hal.lock.withLock { hal.apps } },
+                openTap: { tapIDs, onPeak in
+                    let owner = tapIDs.first ?? ""
+                    try hal.lock.withLock {
+                        hal.openCalls.append((tapIDs, hal.openCalls.count + 1))
+                        if hal.failFirstFor.contains(owner) {
+                            throw CallAudioError("temporary failure")
+                        }
+                        hal.handlers[owner] = onPeak
+                    }
+                    return {
+                        hal.lock.withLock {
+                            hal.handlers.removeValue(forKey: owner)
+                            hal.stoppedCount += 1
+                        }
+                    }
+                },
+                installListeners: { onChange in
+                    hal.lock.withLock { hal.onHALChange = onChange }
+                    return {
+                        hal.lock.withLock {
+                            hal.onHALChange = nil
+                            hal.listenerRemoved += 1
+                        }
+                    }
+                }
+            ),
+            drainInterval: 0.02
+        )
+
+        monitor.start()
+        defer { monitor.stop() }
+
+        #expect(await Self.waitUntil {
+            hal.lock.withLock { hal.handlers[lark.bundleID] != nil && hal.handlers[chrome.bundleID] != nil }
+        })
+        let failedAttemptsBefore = hal.lock.withLock {
+            hal.openCalls.filter { $0.bundleIDs.first == flaky.bundleID }.count
+        }
+        #expect(failedAttemptsBefore == 1)
+
+        // Feed real audio to Lark and digital silence to Chrome past grace window.
+        let feedStart = ContinuousClock.now
+        while ContinuousClock.now - feedStart < .milliseconds(320) {
+            hal.lock.withLock {
+                hal.handlers[lark.bundleID]?(0.35)
+                hal.handlers[chrome.bundleID]?(0)
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+
+        #expect(await Self.waitUntil {
+            let larkAudible: Bool
+            if case .audible(let peak) = monitor.currentEntries.first(where: { $0.application.bundleID == lark.bundleID })?.activity {
+                larkAudible = peak > 0.1
+            } else {
+                larkAudible = false
+            }
+            let chromeSilent = monitor.currentEntries.first(where: { $0.application.bundleID == chrome.bundleID })?.activity == .silentStream
+            let flakyFallback = monitor.currentEntries.first(where: { $0.application.bundleID == flaky.bundleID })?.activity == .streamActive
+            return larkAudible && chromeSilent && flakyFallback
+        })
+
+        // Without refresh, flaky is not retried on ticks.
+        #expect(hal.lock.withLock { hal.openCalls.filter { $0.bundleIDs.first == flaky.bundleID }.count } == 1)
+
+        // Explicit refresh clears failure cache and retries flaky.
+        _ = hal.lock.withLock { hal.failFirstFor.remove(flaky.bundleID) }
+        monitor.refresh()
+        #expect(await Self.waitUntil { hal.lock.withLock { hal.handlers[flaky.bundleID] != nil } })
+
+        // New helper bundle ID arrives via HAL listener: Lark's tap must widen.
+        let larkWidened = AudioSourceApplication(
+            bundleID: lark.bundleID, name: lark.name,
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: [lark.bundleID, "com.larksuite.larkApp.helper"]
+        )
+        let chromeIdle = AudioSourceApplication(
+            bundleID: chrome.bundleID, name: chrome.name,
+            isProducingAudio: false, hasActiveInput: false,
+            processBundleIDs: [chrome.bundleID]
+        )
+        hal.lock.withLock { hal.apps = [larkWidened, chromeIdle, flaky] }
+        hal.lock.withLock { hal.onHALChange }?()
+
+        #expect(await Self.waitUntil {
+            hal.lock.withLock {
+                hal.handlers[chrome.bundleID] == nil
+                    && hal.openCalls.contains { $0.bundleIDs.contains("com.larksuite.larkApp.helper") }
+            }
+        })
+
+        // Stop tears down all taps and listeners, and restarting with an empty
+        // process list must replace stale `currentEntries` with `[]`.
+        monitor.stop()
+        #expect(await Self.waitUntil {
+            hal.lock.withLock { hal.handlers.isEmpty && hal.listenerRemoved == 1 }
+        })
+        #expect(monitor.currentEntries.isEmpty)
+
+        hal.lock.withLock { hal.apps = [] }
+        monitor.start()
+        #expect(await Self.waitUntil {
+            hal.lock.withLock { hal.onHALChange != nil } && monitor.currentEntries.isEmpty
+        })
+        monitor.stop()
+    }
+
+    /// Regression for P1: closing the audio panel while a HAL listener callback
+    /// is running on the listener's own serial queue must tear down asynchronously
+    /// without running listener removal synchronously on the listener queue.
+    @Test @MainActor func stoppingAndReleasingDuringHALCallbackNeverDeadlocksOnListenerQueue() async {
+        let listenerQueue = DispatchQueue(label: "test.audio.hal-listener")
+        let key = DispatchSpecificKey<Bool>()
+        listenerQueue.setSpecific(key: key, value: true)
+
+        final class TeardownTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var tapStopped = 0
+            var listenerStopped = 0
+            var stoppedOnListenerQueue = false
+            var trigger: (@Sendable () -> Void)?
+        }
+
+        let tracker = TeardownTracker()
+        let app = AudioSourceApplication(
+            bundleID: "com.example.call", name: "Call",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.example.call"]
+        )
+
+        var monitor: AudioSourceMonitor? = AudioSourceMonitor(
+            backend: .init(
+                listApplications: { [app] },
+                openTap: { _, _ in
+                    return { tracker.lock.withLock { tracker.tapStopped += 1 } }
+                },
+                installListeners: { onChange in
+                    tracker.lock.withLock { tracker.trigger = onChange }
+                    return {
+                        let onSelf = DispatchQueue.getSpecific(key: key) == true
+                        tracker.lock.withLock {
+                            if onSelf { tracker.stoppedOnListenerQueue = true }
+                            tracker.listenerStopped += 1
+                        }
+                    }
+                }
+            ),
+            drainInterval: 0.02
+        )
+
+        monitor?.start()
+        #expect(await Self.waitUntil { tracker.lock.withLock { tracker.trigger != nil } })
+
+        // Fire HAL callback on listenerQueue while immediately stopping and releasing monitor.
+        let trigger = tracker.lock.withLock { tracker.trigger }
+        listenerQueue.async { trigger?() }
+        monitor?.stop()
+        monitor = nil
+
+        #expect(await Self.waitUntil {
+            tracker.lock.withLock { tracker.listenerStopped == 1 && tracker.tapStopped >= 1 }
+        })
+        #expect(tracker.lock.withLock { !tracker.stoppedOnListenerQueue })
+        #expect(tracker.lock.withLock { tracker.listenerStopped == 1 })
+    }
+
+    /// Verifies `AudioSourcePopUp` behavior across open/closed states:
+    /// - Exact badge strings distinguish active-input calls, plain sounding, and unconfirmed streams.
+    /// - Pure peak fluctuations while closed do NOT rebuild menu items.
+    /// - While open, existing rows keep order, new sounding apps append at the bottom,
+    ///   disappeared apps are disabled with badges cleared, and clicking a row commits selection
+    ///   even though AppKit fires `menuDidClose` before `select(_:)`.
+    @Test @MainActor func audioSourcePopUpHandlesClosedCacheOpenMutationsAndSelectionCommit() async throws {
+        var selected = "com.apple.avconferenced"
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        let coordinator = AudioSourcePopUp.Coordinator(
+            selection: Binding(get: { selected }, set: { selected = $0 })
+        )
+
+        let lark = AudioSourceApplication(
+            bundleID: "com.larksuite.larkApp", name: "Lark",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.larksuite.larkApp"]
+        )
+        let chrome = AudioSourceApplication(
+            bundleID: "com.google.Chrome", name: "Google Chrome",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.google.Chrome"]
+        )
+        let spotify = AudioSourceApplication(
+            bundleID: "com.spotify.client", name: "Spotify",
+            isProducingAudio: true, hasActiveInput: false,
+            processBundleIDs: ["com.spotify.client"]
+        )
+
+        coordinator.apply(
+            entries: [
+                AudioSourceEntry(application: lark, activity: .audible(peak: 0.3)),
+                AudioSourceEntry(application: chrome, activity: .silentStream),
+            ],
+            to: button
+        )
+        let menu = try #require(button.menu)
+        #expect(button.numberOfItems == 4)
+        #expect(button.item(at: 2)?.badge?.stringValue == t("settings.audio.source.speakingInCall"))
+        #expect(button.item(at: 3)?.badge == nil)
+        #expect(button.item(at: 2)?.image == nil)
+
+        // Peak-only change while closed must NOT rebuild NSMenuItem instances.
+        let larkItemBefore = try #require(button.item(at: 2))
+        coordinator.apply(
+            entries: [
+                AudioSourceEntry(application: lark, activity: .audible(peak: 0.7)),
+                AudioSourceEntry(application: chrome, activity: .silentStream),
+            ],
+            to: button
+        )
+        #expect(button.item(at: 2) === larkItemBefore)
+
+        // Open menu: menuNeedsUpdate prepares level column, menuWillOpen locks order.
+        let spacer = AudioSourcePopUp.Coordinator.spacerImage
+        coordinator.menuNeedsUpdate(menu)
+        coordinator.menuWillOpen(menu)
+        #expect(button.item(at: 2)?.image != nil)
+        #expect(button.item(at: 2)?.image !== spacer)
+        #expect(button.item(at: 3)?.image === spacer)
+
+        // While open: Chrome disappears, Spotify appears and sounds, Lark becomes silent.
+        // Existing order stays frozen, Spotify appends at bottom, Chrome disables.
+        coordinator.apply(
+            entries: [
+                AudioSourceEntry(application: spotify, activity: .audible(peak: 0.5)),
+                AudioSourceEntry(application: lark, activity: .silentStream),
+            ],
+            to: button
+        )
+        #expect(button.numberOfItems == 5)
+        #expect(button.item(at: 2)?.representedObject as? String == lark.bundleID)
+        #expect(button.item(at: 2)?.badge == nil)
+        #expect(button.item(at: 2)?.image === spacer)
+        #expect(button.item(at: 3)?.representedObject as? String == chrome.bundleID)
+        #expect(button.item(at: 3)?.isEnabled == false)
+        #expect(button.item(at: 4)?.representedObject as? String == spotify.bundleID)
+        #expect(button.item(at: 4)?.badge?.stringValue == t("settings.audio.source.speaking"))
+        #expect(button.item(at: 4)?.image != nil)
+        #expect(button.item(at: 4)?.image !== spacer)
+
+        // User clicks Lark (index 2): AppKit fires menuDidClose BEFORE select(_:).
+        button.selectItem(at: 2)
+        coordinator.menuDidClose(menu)
+        coordinator.select(button)
+
+        #expect(selected == lark.bundleID)
+        #expect(button.selectedItem?.image == nil)
+        #expect(await Self.waitUntil {
+            button.numberOfItems == 2
+                && button.item(at: 0)?.representedObject as? String == spotify.bundleID
+                && button.selectedItem?.representedObject as? String == lark.bundleID
+        })
+    }
+
+    /// Proves live updates reach an open `AudioSourcePopUp` menu while
+    /// `RunLoop.main` runs strictly in `.eventTracking` mode (the real mode
+    /// AppKit uses during menu tracking).
+    @Test @MainActor func monitorTimerUpdatesOpenPopUpDuringEventTrackingRunLoopMode() async throws {
+        var selected = "com.apple.avconferenced"
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        let coordinator = AudioSourcePopUp.Coordinator(
+            selection: Binding(get: { selected }, set: { selected = $0 })
+        )
+        let handlerBox = Mutex<(@Sendable (Float) -> Void)?>(nil)
+        let lark = AudioSourceApplication(
+            bundleID: "com.larksuite.larkApp", name: "Lark",
+            isProducingAudio: true, hasActiveInput: true,
+            processBundleIDs: ["com.larksuite.larkApp"]
+        )
+        let monitor = AudioSourceMonitor(
+            backend: .init(
+                listApplications: { [lark] },
+                openTap: { _, onPeak in
+                    handlerBox.withLock { $0 = onPeak }
+                    return {}
+                },
+                installListeners: { _ in {} }
+            ),
+            drainInterval: 0.02
+        )
+        coordinator.attach(monitor: monitor, to: button)
+        monitor.start()
+        defer { monitor.stop() }
+
+        #expect(await Self.waitUntil {
+            handlerBox.withLock { $0 != nil } && button.numberOfItems == 3
+        })
+        let menu = try #require(button.menu)
+        let larkIndex = try #require(
+            menu.items.firstIndex { ($0.representedObject as? String) == lark.bundleID }
+        )
+
+        coordinator.menuNeedsUpdate(menu)
+        coordinator.menuWillOpen(menu)
+        #expect(button.item(at: larkIndex)?.badge?.stringValue == t("settings.audio.source.active"))
+
+        // Inject real audio and pump RunLoop strictly in `.eventTracking` mode:
+        // if the timer were scheduled in `.default` mode only, this would never fire.
+        handlerBox.withLock { $0 }?(0.45)
+        Self.pumpEventTrackingRunLoop(for: 0.08)
+
+        let spacer = AudioSourcePopUp.Coordinator.spacerImage
+        #expect(button.item(at: larkIndex)?.badge?.stringValue == t("settings.audio.source.speakingInCall"))
+        #expect(button.item(at: larkIndex)?.image != nil)
+        #expect(button.item(at: larkIndex)?.image !== spacer)
+        coordinator.menuDidClose(menu)
+    }
+
+    @MainActor
+    private static func pumpEventTrackingRunLoop(for interval: TimeInterval) {
+        RunLoop.main.run(mode: .eventTracking, before: Date(timeIntervalSinceNow: interval))
     }
 }

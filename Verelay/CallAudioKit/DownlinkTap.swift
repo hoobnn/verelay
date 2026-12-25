@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Foundation
+import Synchronization
 
 /// Captures the far end of a call by tapping the selected app's output.
 ///
@@ -19,6 +20,7 @@ import Foundation
 nonisolated final class DownlinkTap: @unchecked Sendable {
     private static let aggregatePrefix = "call-audio-bridge-agg"
     private static let tapNamePrefix = "call-audio-bridge-tap"
+    private static let nextInstanceID = Atomic<UInt64>(0)
 
     private var tapID: AudioObjectID = 0
     private var aggregateID: AudioObjectID = 0
@@ -41,10 +43,11 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
 
         Self.sweepStaleAggregates()
 
+        let instanceID = Self.nextInstanceID.wrappingAdd(1, ordering: .relaxed).newValue
         let description = CATapDescription(stereoMixdownOfProcesses: [])
         description.bundleIDs = bundleIDs
         description.isProcessRestoreEnabled = true
-        description.name = "\(Self.tapNamePrefix)-\(getpid())"
+        description.name = "\(Self.tapNamePrefix)-\(instanceID)-\(getpid())"
         description.isPrivate = true
         // When the original is routed through our mixer, suppress the app's
         // direct hardware path so it is heard once and the configured gain
@@ -80,7 +83,7 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
             throw CallAudioError("unsupported tap format: \(asbd)")
         }
 
-        let aggregateUID = "\(Self.aggregatePrefix)-\(getpid())"
+        let aggregateUID = Self.makeAggregateUID(instance: instanceID, pid: getpid())
         let aggregateDescription: [String: Any] = [
             kAudioAggregateDeviceNameKey as String: "Verelay Audio",
             kAudioAggregateDeviceUIDKey as String: aggregateUID,
@@ -172,6 +175,17 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
         bundleIDs = []
     }
 
+    static func makeAggregateUID(instance: UInt64, pid: pid_t) -> String {
+        "\(aggregatePrefix)-\(instance)-\(pid)"
+    }
+
+    static func ownerPID(ofAggregateUID uid: String) -> pid_t? {
+        guard uid.hasPrefix(aggregatePrefix + "-"),
+              let pidPart = uid.split(separator: "-").last,
+              let pid = pid_t(pidPart), pid > 0 else { return nil }
+        return pid
+    }
+
     /// Removes aggregates this tool created in a previous run that died before
     /// it could clean up. Only our own prefix is touched.
     static func sweepStaleAggregates() {
@@ -179,15 +193,10 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
             AudioObjectID(kAudioObjectSystemObject),
             kAudioHardwarePropertyDevices
         )
-        let selfUID = "\(aggregatePrefix)-\(getpid())"
         for device in devices {
             guard let uid = AudioObject.string(device, kAudioDevicePropertyDeviceUID),
-                  uid.hasPrefix(aggregatePrefix),
-                  uid != selfUID else { continue }
-            // A live owner keeps its aggregate; only sweep dead ones.
-            if let pidPart = uid.split(separator: "-").last,
-               let pid = pid_t(pidPart),
-               kill(pid, 0) == 0 { continue }
+                  let pid = ownerPID(ofAggregateUID: uid),
+                  kill(pid, 0) != 0 else { continue }
             AudioHardwareDestroyAggregateDevice(device)
         }
     }
