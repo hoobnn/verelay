@@ -1650,6 +1650,108 @@
         }
       }
     },
+    "audio.holdOriginal" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hold to speak untranslated"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住直接说原声"
+          }
+        }
+      }
+    },
+    "audio.holdOriginal.active" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speaking untranslated"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在直接说原声"
+          }
+        }
+      }
+    },
+    "audio.holdOriginal.help" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hold the shortcut during a call, from any app, to let the other side hear your own voice. What you say meanwhile is not translated or subtitled; pending translated speech continues when you let go."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通话中在任意应用里按住快捷键，对方会直接听到你的原声。按住期间说的话不翻译、不出字幕；未播完的译声在松开后继续。"
+          }
+        }
+      }
+    },
+    "audio.holdOriginal.shortcut" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hold to speak untranslated"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住直接说原声"
+          }
+        }
+      }
+    },
+    "audio.holdOriginal.shortcut.failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The hold-to-speak shortcut could not be registered. Choose another in Audio settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「按住直接说原声」的快捷键注册失败，请在音频设置中换一个。"
+          }
+        }
+      }
+    },
+    "audio.holdOriginal.shortcut.off" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
     "audio.inputMissing" : {
       "extractionState" : "stale",
       "localizations" : {

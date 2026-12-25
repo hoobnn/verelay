@@ -25,6 +25,8 @@ extension SubtitleModel {
         /// Set apart from the client: an internal restart reinstalls the
         /// client, but the recording carries on under the same session.
         private var recorder: SessionRecorder?
+        /// While set the service hears silence instead of this side.
+        private var withholdsSpeech = false
         private let queue: RealtimeAudioQueue
         private let callback: Callback
 
@@ -74,6 +76,13 @@ extension SubtitleModel {
         /// Starts or, with nil, stops handing converted audio to `recorder`.
         func record(into recorder: SessionRecorder?) {
             queue.perform { [weak self] in self?.recorder = recorder }
+        }
+
+        /// Sends silence in place of speech, so the service closes the
+        /// sentence before it and never translates what is said meanwhile.
+        /// The recording still gets the real audio.
+        func withholdSpeech(_ withholds: Bool) {
+            queue.perform { [weak self] in self?.withholdsSpeech = withholds }
         }
 
         /// Realtime conversational VAD needs the quiet spans as well as speech.
@@ -128,7 +137,7 @@ extension SubtitleModel {
             pcmObserver?(pcm)
             guard let client else { return }
             report(sent: pcm)
-            stage(pcm, to: client)
+            stage(withholdsSpeech ? Data(count: pcm.count) : pcm, to: client)
         }
 
         /// Regroups the converted PCM into `Self.chunkBytes` chunks and passes

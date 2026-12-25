@@ -188,10 +188,55 @@ final class SubtitleModel {
     }
 
     private func applyLocalVolumes() {
+        // Held, our voice has to be heard even if its slider is down.
         localPlaybackPath.setVolumes(
-            original: Float(gains.localOriginal),
-            translation: Float(gains.localTranslation)
+            original: Float(holdsOriginal ? max(gains.localOriginal, 1) : gains.localOriginal),
+            translation: Float(gains.localTranslation),
+            holdsTranslation: holdsOriginal
         )
+    }
+
+    // MARK: - hold to speak untranslated
+
+    /// True while the user holds the key or button that puts their own voice
+    /// on the call instead of its translation.
+    private(set) var holdsOriginal = false
+
+    /// Whether our side is being translated into an open output, which is
+    /// the only time there is a translation to step in front of.
+    private(set) var canHoldOriginal = false {
+        didSet { if !canHoldOriginal { setHoldsOriginal(false) } }
+    }
+
+    var holdShortcut = Defaults.holdShortcut {
+        didSet {
+            guard holdShortcut != oldValue else { return }
+            Defaults.holdShortcut = holdShortcut
+            if canHoldOriginal { registerHoldShortcut() }
+        }
+    }
+
+    @ObservationIgnored private let holdHotKey = HoldHotKey()
+
+    /// Speech withheld here is never translated, so nothing of it can arrive
+    /// late; a translation of what was said before is held back meanwhile
+    /// and plays on afterwards.
+    func setHoldsOriginal(_ holds: Bool) {
+        guard holds != holdsOriginal, canHoldOriginal || !holds else { return }
+        holdsOriginal = holds
+        uplinkPath.withholdSpeech(holds)
+        applyLocalVolumes()
+        // The agent recognises us taking the floor from the transcript,
+        // which this speech never gets.
+        if holds, agent.phase.isActive { agent.takeOver() }
+    }
+
+    private func registerHoldShortcut() {
+        setHoldsOriginal(false)
+        let registered = holdHotKey.register(holdShortcut) { [weak self] isDown in
+            self?.setHoldsOriginal(isDown)
+        }
+        if !registered { audioNotice = t("audio.holdOriginal.shortcut.failed") }
     }
 
     /// Sides whose route could play translated speech but whose translation
@@ -703,6 +748,8 @@ final class SubtitleModel {
             )
         } else { localRouteReady = false }
         guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
+        canHoldOriginal = translates && localRouteReady
+        if canHoldOriginal { registerHoldShortcut() }
         startupTask = nil
         textOnlyLanes = []
         if provider.supportsTextOnlyMode {
@@ -860,6 +907,8 @@ final class SubtitleModel {
             if preserveRouteWatcher { board.seal(direction) }
         }
         isRunning = false
+        canHoldOriginal = false
+        holdHotKey.unregister()
         startupTask?.cancel()
         startupTask = nil
         session?.stop()
@@ -1252,6 +1301,13 @@ final class SubtitleModel {
         runningScope = scope
         if !preserveTranscript { clearEntries() }
         if !preserveTranscript || boardSetup == nil { pinBoard() }
+    }
+
+    /// Stands in for the local output `start()` would have opened.
+    func installLocalPlayerForTesting(_ player: TranslationPlayer) {
+        localPlaybackPath.install(player)
+        canHoldOriginal = true
+        applyLocalVolumes()
     }
 
     /// Feeds one call-state change through the status machine.

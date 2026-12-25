@@ -170,10 +170,15 @@ struct AudioRoutingSettings: View {
                            disabled: model.outputDeviceUID.isEmpty
                              || model.mode == .transcribe)
 
+            Picker(t("audio.holdOriginal.shortcut"), selection: $model.holdShortcut) {
+                ForEach(HoldShortcut.allCases) { Text($0.label).tag($0) }
+            }
+            .disabled(model.outputDeviceUID.isEmpty || model.mode == .transcribe)
         } header: {
             Text(t("settings.audio.local.section"))
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
+                Text(t("audio.holdOriginal.help"))
                 Text(t("settings.audio.local.footer"))
                 Link(t("settings.voice.blackhole"),
                      destination: URL(string: "https://existential.audio/blackhole/")!)

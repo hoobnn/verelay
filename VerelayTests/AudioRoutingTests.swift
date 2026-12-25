@@ -221,6 +221,50 @@ struct AudioQueueGenerationTests {
         #expect(audible)
     }
 
+    /// Holding the talk key swaps our voice in for the translation, even with
+    /// the original turned down, and loses none of the translation queued.
+    @MainActor
+    @Test func holdingOriginalReplacesTranslationUntilReleased() throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let model = SubtitleModel()
+        SubtitleModel.withTemporaryDefaults { model.localOriginalVolume = 0 }
+        model.beginForTesting()
+        model.setHoldsOriginal(true)
+        #expect(!model.holdsOriginal) // no output to speak into yet
+        model.installLocalPlayerForTesting(player)
+        func peak(blocks: Int) throws -> Float {
+            var peak: Float = 0
+            for _ in 0..<blocks {
+                let output = try player.renderOffline(frames: 1024)
+                for frame in 0..<Int(output.frameLength) {
+                    peak = max(peak, abs(output.floatChannelData![0][frame]))
+                }
+            }
+            return peak
+        }
+        let samples = (0..<24_000).map { Int16(9_000 * sin(Double($0) * 2 * .pi * 440 / 24_000)) }
+        player.enqueue(samples.withUnsafeBytes { Data($0) })
+        #expect(try peak(blocks: 4) > 0.1)
+
+        model.setHoldsOriginal(true)
+        _ = try peak(blocks: 8) // fade out
+        let held = player.queuedTranslationSeconds
+        #expect(held > 0.5)
+        #expect(try peak(blocks: 4) < 0.001)
+        player.enqueueStagedOriginal(tone(rate: 48_000, channels: 1))
+        #expect(try peak(blocks: 4) > 0.05)
+        #expect(player.queuedTranslationSeconds == held)
+
+        model.setHoldsOriginal(false)
+        #expect(try peak(blocks: 8) > 0.1)
+        #expect(player.queuedTranslationSeconds < held)
+
+        model.setHoldsOriginal(true)
+        model.stop()
+        #expect(!model.holdsOriginal && !model.canHoldOriginal)
+    }
+
     @Test func staleSocketAudioCannotReachReplacementPlayer() throws {
         let path = TranslationPlaybackPath()
         let first = TranslationPlayer(manualRendering: true)
@@ -414,6 +458,35 @@ struct CaptureConversionTests {
         #expect(abs(hertz - 440) < 5)
         let loudest = samples.map { abs(Int32($0)) }.max() ?? 0
         #expect(abs(Double(loudest) / 32_768 - 0.3) < 0.02)
+    }
+
+    /// Withheld speech reaches the service as silence of the same length, so
+    /// its clock and its end-of-sentence detection keep working.
+    @Test func withheldSpeechIsUploadedAsSilence() throws {
+        let client = QwenTranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "en"))
+        client.simulateDropForTesting()
+        let path = SubtitleModel.AudioPath(direction: .local)
+        path.install(client: client)
+        path.withholdSpeech(true)
+        /// The ring wakes its worker through a dispatch source, which a
+        /// block queued later may overtake, so wait for the result itself.
+        func chunks(atLeast count: Int) -> [Data] {
+            let deadline = Date.now.addingTimeInterval(3)
+            while client.bufferedChunksForTesting.count < count, Date.now < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            return client.bufferedChunksForTesting
+        }
+        path.drainForTesting()
+        // 100 ms each: 12 whole chunks of 40 ms, and a remainder.
+        for _ in 0..<5 { path.enqueueForTesting(tone(rate: 48_000, channels: 1)) }
+        let withheld = chunks(atLeast: 12)
+        #expect(withheld.count == 12)
+        #expect(withheld.allSatisfy { $0.allSatisfy { $0 == 0 } })
+        path.withholdSpeech(false)
+        path.drainForTesting()
+        path.enqueueForTesting(tone(rate: 48_000, channels: 1))
+        #expect(chunks(atLeast: 14).last?.contains { $0 != 0 } == true)
     }
 
     /// Recording does not depend on a socket: the converted audio of a side
