@@ -301,17 +301,18 @@ final class DiagnosticsModel {
 
         fileTask = Task { [weak self] in
             // The keychain may stop to ask the user, and Vertex reads a file.
-            let credentials = await Task.detached(priority: .userInitiated) {
-                let loaded = CredentialStore.load(for: provider)
-                return loaded.isComplete ? loaded : nil
+            let loaded = await Task.detached(priority: .userInitiated) {
+                let credentials = CredentialStore.load(for: provider)
+                return (credentials, credentials.validationErrorKey)
             }.value
             guard !Task.isCancelled else { return }
-            guard let credentials else {
-                self?.fileLines = [FileLine(kind: .status, text: t(provider.missingCredentialsKey),
-                                            isError: true)]
+            if let errorKey = loaded.1 {
+                BridgeLog.socket.error("[diagnostics-file] rejected \(provider.rawValue) credentials: \(errorKey)")
+                self?.fileLines = [FileLine(kind: .status, text: t(errorKey), isError: true)]
                 self?.isStreamingFile = false
                 return
             }
+            let credentials = loaded.0
             let client = TranslationProvider.makeSession(
                 credentials: credentials,
                 region: region,

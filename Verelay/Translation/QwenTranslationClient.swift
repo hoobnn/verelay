@@ -88,15 +88,20 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             return session
         }
 
-        var url: URL {
+        var url: URL? {
+            let trimmed = workspaceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            // DNS label limit (RFC 1123): interpolated into `<workspaceID>.<region>.maas.aliyuncs.com`.
+            guard (1...63).contains(trimmed.count),
+                  trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }),
+                  !trimmed.hasPrefix("-"), !trimmed.hasSuffix("-") else { return nil }
             var components = URLComponents()
             components.scheme = "wss"
-            components.host = "\(workspaceID).\(region.rawValue).maas.aliyuncs.com"
+            components.host = "\(trimmed).\(region.rawValue).maas.aliyuncs.com"
             components.path = "/api-ws/v1/realtime"
             components.queryItems = [
                 URLQueryItem(name: "model", value: modelID)
             ]
-            return components.url!
+            return components.url
         }
     }
 
@@ -375,8 +380,16 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     func connect() {
         lock.lock()
         guard task == nil, !isRetired else { lock.unlock(); return }
+        guard let url = config.url else {
+            lock.unlock()
+            BridgeLog.socket.error("[\(self.diagnosticLabel)] invalid workspace ID")
+            onEvent?(.failed("Model Studio: the workspace ID is not valid"))
+            close()
+            resumeReady(false)
+            return
+        }
         lastAudioAt = Date()
-        openLocked()
+        openLocked(url: url)
         lock.unlock()
         startSweepTimer()
         startNetworkWatch()
@@ -386,8 +399,8 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// reopen has to swap the task in the same critical section that cleared
     /// the old one — otherwise audio arriving in between sees `task == nil`
     /// and is dropped rather than queued.
-    private func openLocked() {
-        var request = URLRequest(url: config.url)
+    private func openLocked(url: URL) {
+        var request = URLRequest(url: url)
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 30
 
@@ -408,7 +421,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         generation &+= 1
         let opened = generation
 
-        let host = config.url.host ?? "?"
+        let host = url.host ?? "?"
         BridgeLog.socket.notice("connecting to \(host)")
         task.resume()
         // Both reach for `lock` themselves, so they run after the caller has
@@ -485,7 +498,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         sweepQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            guard !self.isRetired else {
+            guard !self.isRetired, let url = self.config.url else {
                 self.isReconnecting = false
                 self.lock.unlock()
                 return
@@ -494,7 +507,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             // `receive` would otherwise keep a second stream alive.
             let stale = self.task
             self.task = nil
-            self.openLocked()
+            self.openLocked(url: url)
             self.isReconnecting = false
             self.lock.unlock()
             stale?.cancel(with: .goingAway, reason: nil)

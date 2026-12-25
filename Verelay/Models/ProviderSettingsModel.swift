@@ -151,8 +151,14 @@ final class ProviderSettingsModel {
     /// without sending audio.
     func test(_ provider: TranslationProvider, region: QwenTranslationClient.Config.Region) {
         tests[provider]?.cancel()
-        notices[provider] = .testing
+        tests[provider] = nil
         let credentials = drafts.credentials(for: provider)
+        if case .qwen = credentials, let errorKey = credentials.validationErrorKey {
+            BridgeLog.socket.error("[settings-test] rejected \(provider.rawValue) credentials: \(errorKey)")
+            notices[provider] = .testFailed(t(errorKey))
+            return
+        }
+        notices[provider] = .testing
         tests[provider] = Task {
             let session = TranslationProvider.makeSession(
                 credentials: credentials, region: region,
@@ -178,7 +184,7 @@ final class ProviderSettingsModel {
         configured = await Task.detached(priority: .userInitiated) {
             // An unreadable item is refused at start rather than guessed at.
             Set(TranslationProvider.allCases.filter {
-                stored.credentials(for: $0).isComplete
+                stored.credentials(for: $0).validationErrorKey == nil
                     && !($0 == .gemini && stored.gemini.keychainReadFailed)
             })
         }.value

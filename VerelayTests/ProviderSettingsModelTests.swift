@@ -38,4 +38,25 @@ struct ProviderSettingsModelTests {
         settings.drafts.gemini.authMode = .apiKey
         #expect(!settings.canSave(.gemini))
     }
+
+    /// Pasting a full URL or malformed workspace ID into Settings and clicking
+    /// Test Connection must report a clear error immediately instead of
+    /// crashing when constructing the WebSocket URL.
+    @Test func testingQwenWithMalformedWorkspaceIDFailsWithoutCrashing() {
+        for badWorkspace in [
+            "https://llm-123.cn-beijing.maas.aliyuncs.com",
+            "llm-123:443",
+            "llm-123/path",
+            "llm 123",
+            "llm-123.cn-beijing.maas.aliyuncs.com",
+        ] {
+            let settings = ProviderSettingsModel()
+            settings.drafts.qwen = .init(apiKey: "key", workspaceID: badWorkspace)
+            settings.test(.qwen, region: .beijing)
+            #expect(
+                settings.notices[.qwen] == .testFailed(t("error.invalidWorkspaceID")),
+                "Expected immediate invalid workspace error for \(badWorkspace)"
+            )
+        }
+    }
 }
