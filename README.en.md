@@ -50,8 +50,8 @@ Or download the signed and notarized DMG from [GitHub Releases](https://github.c
 ## Quick start
 
 1. Open Settings (⌘,), pick a provider under Services, and enter your credentials (stored in your login keychain).
-2. In Audio, select the audio source, microphone, and output devices for both sides.
-3. Back on Subtitles, choose the languages and click Start (macOS prompts for system audio and microphone access on first run).
+2. In Audio, select the audio source, microphone, and output devices for both sides. macOS may ask for system audio recording access the first time you open Audio, which Verelay uses to show which apps are making sound.
+3. Back on Subtitles, choose the languages and click Start (macOS prompts for microphone access on first run, and for system audio recording access if not yet granted).
 
 ### Supported translation providers
 
