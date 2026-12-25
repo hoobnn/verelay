@@ -1359,7 +1359,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// deterministic outbound queue tests.
     func installOpenSessionForTesting() {
         lock.lock()
-        task = urlSession.webSocketTask(with: config.url)
+        task = urlSession.webSocketTask(with: URL(string: "wss://example.invalid")!)
         isOpen = true
         isDead = false
         isClosing = false
