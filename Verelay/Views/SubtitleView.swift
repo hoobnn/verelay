@@ -75,8 +75,12 @@ struct SubtitleView: View {
                                             ? t("settings.audio.input.section") : sourceName)
                         .accessibilityIdentifier("session.source")
                         Spacer()
+                        if model.holdsOriginal {
+                            Label(t("audio.holdOriginal.active"), systemImage: "mic.fill")
+                                .foregroundStyle(Theme.localLane)
+                        }
                         StatusPill(status: model.status, callState: model.callState,
-                                   isSpeaking: model.isSpeaking)
+                                   isSpeaking: model.isSpeaking && !model.holdsOriginal)
                         if model.entryCount > 0 {
                             Text(t("subtitles.entryCount", model.entryCount))
                                 .monospacedDigit()
@@ -206,31 +210,51 @@ struct SubtitleView: View {
 
             Spacer(minLength: Theme.spacing8)
 
-            GlassEffectContainer(spacing: Theme.spacing8) {
-                HStack(spacing: Theme.spacing8) {
-                    if model.mode == .translate {
-                        AgentButton(model: model)
-                    }
-                    AudioRoutingButton(model: model, isPresented: $isShowingAudio)
-
-                    if model.isRunning, model.mode == .translate {
-                        Button(t("audio.skipSpeech"), systemImage: "forward.end") {
-                            model.interruptTranslation()
-                        }
-                        .buttonStyle(.glass)
-                        .help(t("audio.skipSpeech.help") + " (⌥⌘→)")
-                        .transition(.opacity)
-                    }
-                    TransportButton(isRunning: model.isRunning) {
-                        if model.isRunning { model.stop() } else { model.start() }
-                    }
-                }
+            // Skip gives up its title first when the window is too narrow.
+            ViewThatFits(in: .horizontal) {
+                sessionControls(compactSkip: false)
+                sessionControls(compactSkip: true)
             }
-            .animation(Theme.settle, value: model.isRunning)
         }
         .padding(.horizontal, 24)
         .padding(.top, 16)
         .padding(.bottom, 4)
+    }
+
+    private func sessionControls(compactSkip: Bool) -> some View {
+        GlassEffectContainer(spacing: Theme.spacing8) {
+            HStack(spacing: Theme.spacing8) {
+                if model.mode == .translate {
+                    AgentButton(model: model)
+                }
+                AudioRoutingButton(model: model, isPresented: $isShowingAudio)
+
+                if model.isRunning, model.mode == .translate {
+                    Button {
+                        model.interruptTranslation()
+                    } label: {
+                        if compactSkip {
+                            Label(t("audio.skipSpeech"), systemImage: "forward.end")
+                                .labelStyle(.iconOnly)
+                        } else {
+                            Label(t("audio.skipSpeech"), systemImage: "forward.end")
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .help(t("audio.skipSpeech.help") + " (⌥⌘→)")
+                    .transition(.opacity)
+                }
+                if model.canHoldOriginal {
+                    HoldOriginalButton(model: model)
+                        .transition(.opacity)
+                }
+                TransportButton(isRunning: model.isRunning) {
+                    if model.isRunning { model.stop() } else { model.start() }
+                }
+            }
+        }
+        .animation(Theme.settle, value: model.isRunning)
+        .animation(Theme.settle, value: model.canHoldOriginal)
     }
 
     @ToolbarContentBuilder
@@ -486,6 +510,30 @@ private struct JumpToLatestButton: View {
         .buttonStyle(.glass)
         .controlSize(.large)
         .help(t("subtitles.jumpToLatest") + " (⌘↓)")
+    }
+}
+
+/// Speaks untranslated for as long as it is pressed. Icon only: the header
+/// is already full at the window's minimum width.
+private struct HoldOriginalButton: View {
+    let model: SubtitleModel
+    /// Gesture state rather than `onEnded`, which a cancelled press skips.
+    @GestureState private var isPressed = false
+
+    var body: some View {
+        Button { } label: {
+            Label(t("audio.holdOriginal"), systemImage: model.holdsOriginal ? "mic.fill" : "mic")
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.glass)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0).updating($isPressed) { _, pressed, _ in pressed = true }
+        )
+        .onChange(of: isPressed) { _, pressed in model.setHoldsOriginal(pressed) }
+        .help(t("audio.holdOriginal") + (model.holdShortcut.symbols.map { " (\($0))" } ?? ""))
+        // Assistive technologies can press but not hold, so there it toggles.
+        .accessibilityAction { model.setHoldsOriginal(!model.holdsOriginal) }
+        .accessibilityIdentifier("session.holdOriginal")
     }
 }
 

@@ -42,6 +42,7 @@ extension SubtitleModel {
         private static let remoteTranslationVolumeKey = "remoteTranslationVolume"
         private static let localOriginalVolumeKey = "localOriginalVolume"
         private static let localTranslationVolumeKey = "localTranslationVolume"
+        private static let holdShortcutKey = "holdOriginalShortcut"
         private static let glossaryKey = "translationGlossary"
         private static let microphoneGateKey = "gatesMicrophoneSilence"
         private static let historyKey = "savesSessionHistory"
@@ -191,6 +192,14 @@ extension SubtitleModel {
         static var localTranslationVolume: Double {
             get { storedVolume(localTranslationVolumeKey) }
             set { store.set(newValue, forKey: localTranslationVolumeKey) }
+        }
+
+        static var holdShortcut: HoldShortcut {
+            get {
+                store.string(forKey: holdShortcutKey)
+                    .flatMap(HoldShortcut.init(rawValue:)) ?? .controlOptionO
+            }
+            set { store.set(newValue.rawValue, forKey: holdShortcutKey) }
         }
 
         /// One "source = target" pair per line; see `Glossary`.

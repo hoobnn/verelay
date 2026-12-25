@@ -77,6 +77,14 @@ Install a loopback audio device such as [BlackHole](https://existential.audio/bl
 3. Keep a real microphone under "My microphone" in Verelay so it doesn't pick up its own translated voice (the feedback-loop guard blocks startup if a loop is detected).
 4. To let the other side hear only the translation, set the original volume for "What others hear" to 0 and turn on "Use each speaker's voice".
 
+### Speaking untranslated for a moment
+
+With an output device chosen for "What others hear", hold ⌃⌥O (from any app) or the microphone button in the session bar to let the other side hear your own voice, without the delay of translation and speech synthesis. This works even if the original volume is 0. Change or turn off the shortcut in Settings › Audio.
+
+- What you say while holding is neither translated nor subtitled; it is still recorded if recordings are on.
+- Translated speech still playing from before pauses, and continues when you let go.
+- During an AI agent call, holding counts as taking over; click "Hand back to AI" to resume.
+
 ### Audio sources and aggregate devices
 
 - Capture any app; multi-process apps such as browsers are captured as a whole. The default source is `avconferenced`, the system process that plays Continuity call audio (see [Continuity call audio findings](findings.md), in Chinese).

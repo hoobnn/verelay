@@ -109,11 +109,12 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         player?.enqueue(data)
     }
 
-    func setVolumes(original: Float, translation: Float) {
+    func setVolumes(original: Float, translation: Float, holdsTranslation: Bool = false) {
         lock.lock()
         let player = self.player
         lock.unlock()
-        player?.setVolumes(original: original, translation: translation)
+        player?.setVolumes(original: original, translation: translation,
+                           holdsTranslation: holdsTranslation)
     }
 
     func enqueueOriginal(_ buffer: CapturedAudio) { originalQueue.enqueue(buffer) }

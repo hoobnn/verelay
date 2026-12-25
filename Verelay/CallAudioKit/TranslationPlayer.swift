@@ -81,6 +81,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         let originalGain = AtomicGain(1)
         let translationGain = AtomicGain(1)
         let ducks = Atomic<Bool>(false)
+        let holdsTranslation = Atomic<Bool>(false)
         let underruns = Atomic<Int>(0)
         let catchUps = Atomic<Int>(0)
     }
@@ -177,9 +178,12 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     }
 
     /// Takes effect on the next render cycle; the render thread ramps to it.
-    func setVolumes(original: Float, translation: Float) {
+    /// `holdsTranslation` fades translated speech out and keeps what is
+    /// queued, to play on from there once it is cleared.
+    func setVolumes(original: Float, translation: Float, holdsTranslation: Bool = false) {
         mix.originalGain.value = Self.clamped(original)
         mix.translationGain.value = Self.clamped(translation)
+        mix.holdsTranslation.store(holdsTranslation, ordering: .relaxed)
     }
 
     func stop() {
@@ -328,6 +332,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
 
             let goal = mix.originalGain.value
             let speaking = translation.availableFrames > 0 && mix.translationGain.value > 0
+                && !mix.holdsTranslation.load(ordering: .relaxed)
             let duckGoal: Float = mix.ducks.load(ordering: .relaxed) && speaking ? duckLevel : 1
             let duckStep = duckGoal < state.duck ? attack : release
             var gain = state.gain, duck = state.duck
@@ -355,9 +360,17 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
             guard let samples = list.first?.mData?.assumingMemoryBound(to: Float.self) else {
                 return kAudioUnitErr_FormatNotSupported
             }
+            let holds = mix.holdsTranslation.load(ordering: .relaxed)
+            // Held and faded out: leave the queue where it is.
+            if holds, state.gain < 0.01 {
+                state.gain = 0
+                samples.update(repeating: 0, count: frames)
+                isSilence.pointee = true
+                return noErr
+            }
             let copied = ring.read(frames: frames) { _ in samples }
             if copied < frames { (samples + copied).update(repeating: 0, count: frames - copied) }
-            let goal = mix.translationGain.value
+            let goal = holds ? 0 : mix.translationGain.value
             if copied == 0, goal == state.gain {
                 isSilence.pointee = true
                 return noErr
