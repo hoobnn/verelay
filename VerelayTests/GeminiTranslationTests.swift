@@ -80,7 +80,7 @@ private func makeMockSession() -> URLSession {
 
 /// Polls a condition on short intervals instead of sleeping a fixed duration,
 /// avoiding CI flakes while keeping passing tests fast.
-private func waitUntil(
+func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @Sendable () -> Bool
 ) async -> Bool {
@@ -88,7 +88,12 @@ private func waitUntil(
     let deadline = clock.now + timeout
     while clock.now < deadline {
         if condition() { return true }
-        try? await clock.sleep(for: .milliseconds(15))
+        do {
+            try await clock.sleep(for: .milliseconds(15))
+        } catch {
+            // Stop polling on cancellation instead of spinning until deadline.
+            return condition()
+        }
     }
     return condition()
 }
@@ -121,23 +126,18 @@ nonisolated final class LoopbackWebSocketServer: @unchecked Sendable {
 
     private(set) var port: UInt16 = 0
 
-    init(onConnection: @escaping @Sendable (Int, NWConnection) -> Void) throws {
+    init(
+        startupTimeout: TimeInterval = 5,
+        onConnection: @escaping @Sendable (Int, NWConnection) -> Void
+    ) async throws {
         self.onConnection = onConnection
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         let params = NWParameters.tcp
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
-        listener = try NWListener(using: params, on: .any)
+        let listener = try NWListener(using: params, on: .any)
+        self.listener = listener
 
-        let ready = DispatchSemaphore(value: 0)
-        let startError = LockedBox<Error?>(nil)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready: ready.signal()
-            case .failed(let error): startError.withLock { $0 = error }; ready.signal()
-            default: break
-            }
-        }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
             self.lock.lock()
@@ -148,10 +148,62 @@ nonisolated final class LoopbackWebSocketServer: @unchecked Sendable {
             connection.start(queue: self.queue)
             self.onConnection(index, connection)
         }
-        listener.start(queue: queue)
-        ready.wait()
-        if let err = startError.current { throw err }
+
+        try Task.checkCancellation()
+        let queue = self.queue
+        final class Startup: @unchecked Sendable {
+            var continuation: CheckedContinuation<Void, Error>?
+            var outcome: Result<Void, Error>?
+            var timeout: DispatchWorkItem?
+        }
+        let startup = Startup()
+        let finish: @Sendable (Result<Void, Error>) -> Void = { result in
+            guard startup.outcome == nil else { return }
+            startup.outcome = result
+            startup.timeout?.cancel()
+            startup.timeout = nil
+            listener.stateUpdateHandler = nil
+            if case .failure = result { listener.cancel() }
+            let continuation = startup.continuation
+            startup.continuation = nil
+            continuation?.resume(with: result)
+        }
+
+        // Serialize startup, timeout, and task cancellation on `queue` instead of blocking a cooperative pool thread.
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    if let existing = startup.outcome {
+                        continuation.resume(with: existing)
+                        return
+                    }
+                    startup.continuation = continuation
+                    listener.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready: finish(.success(()))
+                        case .failed(let error): finish(.failure(error))
+                        case .cancelled: finish(.failure(CancellationError()))
+                        default: break
+                        }
+                    }
+                    let timeout = DispatchWorkItem {
+                        finish(.failure(NSError(
+                            domain: "LoopbackWS",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "LoopbackWebSocketServer startup timed out"]
+                        )))
+                    }
+                    startup.timeout = timeout
+                    queue.asyncAfter(deadline: .now() + startupTimeout, execute: timeout)
+                    listener.start(queue: queue)
+                }
+            }
+        } onCancel: {
+            queue.async { finish(.failure(CancellationError())) }
+        }
+
         guard let p = listener.port?.rawValue else {
+            listener.cancel()
             throw NSError(domain: "LoopbackWS", code: 1)
         }
         port = p
@@ -686,7 +738,7 @@ struct GeminiIntegrationTests {
         let speechPCM = makePCM(sampleCount: 6_000, amplitude: 10_000)
         let silencePCM = makePCM(sampleCount: 6_000, amplitude: 40)
 
-        let server = try LoopbackWebSocketServer { _, conn in
+        let server = try await LoopbackWebSocketServer { _, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
@@ -726,6 +778,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-e2e"
         )
+        defer { client.close() }
 
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
@@ -755,7 +808,7 @@ struct GeminiIntegrationTests {
         let deadline = ContinuousClock.now + .seconds(3)
         while ContinuousClock.now < deadline {
             if model.entries.first?.isComplete == true { break }
-            try? await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(20))
         }
 
         let card = try #require(model.entries.first)
@@ -767,19 +820,19 @@ struct GeminiIntegrationTests {
         // Skipping translation flushes active response via ResponseAudioRouter.
         playbackPath.interrupt()
         #expect(player.queuedTranslationSeconds == 0)
-
-        client.close()
     }
 
     @Test func close1007AfterSetupCompleteFailsFastWithoutReconnectLoop() async throws {
         let connectionCount = LockedBox(0)
-        let server = try LoopbackWebSocketServer { _, conn in
+        let closeSent = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { _, conn in
             connectionCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
                     DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
                         LoopbackWebSocketServer.close(conn, code: .protocolCode(.invalidFramePayloadData), reason: "Invalid argument")
+                        closeSent.withLock { $0 = true }
                     }
                 }
             }
@@ -796,6 +849,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-1007"
         )
+        defer { client.close() }
         let failureMessages = LockedBox<[String]>([])
         client.onEvent = { event in
             if case .failed(let msg) = event.payload {
@@ -803,15 +857,16 @@ struct GeminiIntegrationTests {
             }
         }
         client.connect()
-        #expect(await waitUntil { !failureMessages.current.isEmpty })
+        #expect(await waitUntil(timeout: .seconds(5)) { closeSent.current })
+        // fail() emits `.failed` before close() asynchronously sets `isFailed`, so observe both together.
+        #expect(await waitUntil(timeout: .seconds(3)) { !failureMessages.current.isEmpty && client.isFailed })
         #expect(connectionCount.current == 1)
-        #expect(client.isFailed)
-        client.close()
     }
 
     @Test func goAwayRotatesGracefullyWithoutEmittingSecondStreamStarted() async throws {
         let connectionCount = LockedBox(0)
-        let server = try LoopbackWebSocketServer { index, conn in
+        let goAwaySent = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { index, conn in
             connectionCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -819,6 +874,7 @@ struct GeminiIntegrationTests {
                     if index == 0 {
                         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
                             LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "45s"]])
+                            goAwaySent.withLock { $0 = true }
                         }
                     }
                 }
@@ -838,16 +894,17 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-goaway"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .streamStarted = event.payload { streamStarts.withLock { $0 += 1 } }
             if case .sessionReady = event.payload { readyCount.withLock { $0 += 1 } }
         }
         client.connect()
-        #expect(await waitUntil { readyCount.current == 2 })
+        #expect(await waitUntil(timeout: .seconds(5)) { goAwaySent.current })
+        #expect(await waitUntil(timeout: .seconds(3)) { readyCount.current == 2 })
         #expect(connectionCount.current == 2)
         // Planned GoAway rotation must NOT emit a second `.streamStarted` that flushes active player audio.
         #expect(streamStarts.current == 1)
-        client.close()
     }
 
     @MainActor
@@ -886,7 +943,8 @@ struct GeminiIntegrationTests {
     /// events or `LogStore` (`BridgeLog` renders `.private` in plaintext).
     @Test func serverCloseErrorSanitizesAPIKeyFromEventsAndLogs() async throws {
         let secretKey = "AIzaSySecretUnitTestKey987654321"
-        let server = try LoopbackWebSocketServer { _, conn in
+        let closeSent = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { _, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     LoopbackWebSocketServer.close(
@@ -894,6 +952,7 @@ struct GeminiIntegrationTests {
                         code: .protocolCode(.invalidFramePayloadData),
                         reason: "Rejected request with key \(secretKey) and Bearer ya29.secret-token-xyz"
                     )
+                    closeSent.withLock { $0 = true }
                 }
             }
         }
@@ -909,6 +968,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-sanitize"
         )
+        defer { client.close() }
         let failures = LockedBox<[String]>([])
         client.onEvent = { event in
             if case .failed(let msg) = event.payload {
@@ -916,13 +976,16 @@ struct GeminiIntegrationTests {
             }
         }
         client.connect()
-        #expect(await waitUntil { !failures.current.isEmpty })
-        #expect(!failures.current.joined().contains(secretKey))
-        #expect(!failures.current.joined().contains("ya29.secret-token-xyz"))
+        #expect(await waitUntil(timeout: .seconds(5)) { closeSent.current })
+        #expect(await waitUntil(timeout: .seconds(3)) { !failures.current.isEmpty })
+        let joinedFailures = failures.current.joined()
+        #expect(joinedFailures.contains("Rejected request with key [redacted]"))
+        #expect(joinedFailures.contains("Bearer [redacted]"))
+        #expect(!joinedFailures.contains(secretKey))
+        #expect(!joinedFailures.contains("ya29.secret-token-xyz"))
         let logs = LogStore.shared.snapshot().map(\.message).joined(separator: "\n")
         #expect(!logs.contains(secretKey))
         #expect(!logs.contains("ya29.secret-token-xyz"))
-        client.close()
     }
 
     /// Fails if `GoAway` tears down the socket immediately while uploaded
@@ -933,7 +996,7 @@ struct GeminiIntegrationTests {
         let silencePCM = makePCM(sampleCount: 6_000, amplitude: 40)
         let connectionCount = LockedBox(0)
 
-        let server = try LoopbackWebSocketServer { index, conn in
+        let server = try await LoopbackWebSocketServer { index, conn in
             connectionCount.withLock { $0 += 1 }
             let sawAudio = LockedBox(false)
             LoopbackWebSocketServer.receiveText(conn) { text in
@@ -982,6 +1045,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-goaway-inflight"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .translationComplete(let t) = event.payload {
                 completedTranslations.withLock { $0.append(t) }
@@ -999,25 +1063,27 @@ struct GeminiIntegrationTests {
             completedTranslations.current == ["Speech before rotation."] && readyCount.current == 2
         })
         #expect(connectionCount.current == 2)
-        client.close()
     }
 
-    /// Fails if `finish()` emits `.finished` after a mid-stream fatal error
-    /// or while disconnected in reconnect backoff, which would make replay
-    /// scripts and Diagnostics report false success.
+    /// Fails if `finish()` emits `.finished` after a mid-stream disconnect
+    /// before a reconnected session is ready, which would make replay scripts
+    /// and Diagnostics report false success.
     @Test func finishAfterMidStreamDisconnectDoesNotEmitFinished() async throws {
-        let server = try LoopbackWebSocketServer { _, conn in
+        let reconnectStarted = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { index, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
-                if text.contains("\"setup\"") {
+                if index == 0, text.contains("\"setup\"") {
                     LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
-                } else if text.contains("\"realtimeInput\"") {
-                    // Transient close triggers reconnect backoff; calling finish()
-                    // while disconnected must fail rather than emit `.finished`.
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    // Transient close triggers reconnect backoff; leave the reconnect attempt
+                    // unconfirmed so finish() runs while the client is confirmed disconnected.
                     LoopbackWebSocketServer.close(
                         conn,
                         code: .protocolCode(.internalServerError),
                         reason: "Transient drop"
                     )
+                } else if index == 1, text.contains("\"setup\"") {
+                    reconnectStarted.withLock { $0 = true }
                 }
             }
         }
@@ -1035,6 +1101,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-finish-disconnect"
         )
+        defer { client.close() }
         client.onEvent = { event in
             switch event.payload {
             case .finished: sawFinished.withLock { $0 = true }
@@ -1045,8 +1112,7 @@ struct GeminiIntegrationTests {
         client.connect()
         #expect(await client.waitUntilReady(timeout: 5))
         client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
-        // Wait briefly for the close frame to arrive and transition into reconnect backoff.
-        try await Task.sleep(for: .milliseconds(80))
+        #expect(await waitUntil(timeout: .seconds(5)) { reconnectStarted.current })
 
         await client.finish()
         #expect(!sawFinished.current)
@@ -1056,7 +1122,7 @@ struct GeminiIntegrationTests {
     /// Fails if `finish()` reports success when the socket stalls and queued
     /// speech is discarded once the drain budget runs out.
     @Test func finishWithStalledSendDoesNotEmitFinished() async throws {
-        let server = try LoopbackWebSocketServer { _, conn in
+        let server = try await LoopbackWebSocketServer { _, conn in
             // Read only the setup message, then stop so TCP backpressure stalls the client.
             conn.receiveMessage { _, _, _, _ in
                 LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
@@ -1077,6 +1143,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-finish-stalled"
         )
+        defer { client.close() }
         client.onEvent = { event in
             switch event.payload {
             case .finished: sawFinished.withLock { $0 = true }
@@ -1100,10 +1167,13 @@ struct GeminiIntegrationTests {
     /// cancels a file replay via `cancelFileStream()`), spins through the
     /// drain loop, and reports `.finished` or `.failed` for a user cancel.
     @Test func finishCancelledByUserReportsNothing() async throws {
-        let server = try LoopbackWebSocketServer { _, conn in
+        let sawDrainAudio = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { _, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-cancel"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    sawDrainAudio.withLock { $0 = true }
                 }
             }
         }
@@ -1120,6 +1190,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-finish-cancel"
         )
+        defer { client.close() }
         client.onEvent = { event in
             switch event.payload {
             case .finished, .failed: terminalEvents.withLock { $0 += 1 }
@@ -1130,7 +1201,7 @@ struct GeminiIntegrationTests {
         #expect(await client.waitUntilReady(timeout: 5))
 
         let finishTask = Task { await client.finish() }
-        try await Task.sleep(for: .milliseconds(30))
+        #expect(await waitUntil(timeout: .seconds(5)) { sawDrainAudio.current })
         finishTask.cancel()
         await finishTask.value
 
@@ -1142,7 +1213,7 @@ struct GeminiIntegrationTests {
     @Test func goAwayDuringFinishDoesNotAbortDrain() async throws {
         let audioFrames = LockedBox(0)
         let connections = LockedBox(0)
-        let server = try LoopbackWebSocketServer { _, conn in
+        let server = try await LoopbackWebSocketServer { _, conn in
             connections.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -1171,6 +1242,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-goaway-finish"
         )
+        defer { client.close() }
         client.onEvent = { event in
             switch event.payload {
             case .finished: terminal.withLock { $0.append("finished") }
@@ -1188,7 +1260,7 @@ struct GeminiIntegrationTests {
 
     /// Fails if an utterance cut off by the GoAway deadline is reported as completed.
     @Test func forcedGoAwayRotationReportsInterruptedSegment() async throws {
-        let server = try LoopbackWebSocketServer { index, conn in
+        let server = try await LoopbackWebSocketServer { index, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s-\(index)"]])
@@ -1214,6 +1286,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-goaway-forced"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .responseFinished(let status) = event.payload {
                 statuses.withLock { $0.append(status) }
@@ -1224,14 +1297,13 @@ struct GeminiIntegrationTests {
         client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
         #expect(await waitUntil(timeout: .seconds(8)) { !statuses.current.isEmpty })
         #expect(statuses.current == ["interrupted"])
-        client.close()
     }
 
     /// Fails if a never-started session whose handshake times out past
     /// `dormantAfter` silently enters dormancy instead of retrying and failing.
     @Test func initialHandshakeTimeoutDoesNotGoDormant() async throws {
         let silentAttempts = LockedBox(0)
-        let silentServer = try LoopbackWebSocketServer { _, _ in
+        let silentServer = try await LoopbackWebSocketServer { _, _ in
             silentAttempts.withLock { $0 += 1 }
         }
         defer { silentServer.stop() }
@@ -1249,6 +1321,7 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-handshake-dormant"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .failed(let msg) = event.payload {
                 failures.withLock { $0.append(msg) }
@@ -1257,14 +1330,14 @@ struct GeminiIntegrationTests {
         client.connect()
         #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty })
         #expect(silentAttempts.current >= 2)
-        client.close()
     }
 
     /// Fails if WS 1011 carrying a quota message is treated as transient and
     /// loops reconnects instead of failing fast.
     @Test func close1011WithQuotaMessageFailsFast() async throws {
         let connectionCount = LockedBox(0)
-        let server = try LoopbackWebSocketServer { _, conn in
+        let closeSent = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { _, conn in
             connectionCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -1275,6 +1348,7 @@ struct GeminiIntegrationTests {
                             code: .protocolCode(.internalServerError),
                             reason: "Quota exceeded for project"
                         )
+                        closeSent.withLock { $0 = true }
                     }
                 }
             }
@@ -1292,15 +1366,16 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-quota-1011"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .failed(let msg) = event.payload {
                 failures.withLock { $0.append(msg) }
             }
         }
         client.connect()
-        #expect(await waitUntil(timeout: .seconds(2)) { !failures.current.isEmpty })
+        #expect(await waitUntil(timeout: .seconds(5)) { closeSent.current })
+        #expect(await waitUntil(timeout: .seconds(2)) { !failures.current.isEmpty && client.isFailed })
         #expect(connectionCount.current == 1)
-        client.close()
     }
 
     /// Fails if transient OAuth token errors bypass `earlyRetryLimit` and keep
@@ -1337,17 +1412,17 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-adc-retry-limit"
         )
+        defer { client.close() }
         client.onEvent = { event in
             if case .failed(let msg) = event.payload {
                 failures.withLock { $0.append(msg) }
             }
         }
         client.connect()
+        #expect(await waitUntil(timeout: .seconds(5)) { attempts.current >= 1 })
         // earlyRetryLimit = 3 retries -> 4 total OAuth attempts within ~2 s, then `.failed`.
-        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty })
+        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty && client.isFailed })
         #expect(attempts.current == 4)
-        #expect(client.isFailed)
-        client.close()
     }
 
     /// Fails if a WS 1008 auth rejection on an ADC session does not invalidate
@@ -1368,7 +1443,7 @@ struct GeminiIntegrationTests {
         }
 
         let wsCount = LockedBox(0)
-        let server = try LoopbackWebSocketServer { index, conn in
+        let server = try await LoopbackWebSocketServer { index, conn in
             wsCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -1403,11 +1478,11 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-adc-1008-refresh"
         )
+        defer { client.close() }
         client.connect()
         #expect(await client.waitUntilReady(timeout: 5))
         #expect(oauthCount.current == 2)
         #expect(wsCount.current == 2)
-        client.close()
     }
 
     /// Fails if WS 1008 quota errors mentioning "tokens" are misclassified as
@@ -1430,7 +1505,8 @@ struct GeminiIntegrationTests {
         }
 
         let authWSCount = LockedBox(0)
-        let authServer = try LoopbackWebSocketServer { _, conn in
+        let authClosesSent = LockedBox(0)
+        let authServer = try await LoopbackWebSocketServer { _, conn in
             authWSCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -1441,6 +1517,7 @@ struct GeminiIntegrationTests {
                             code: .protocolCode(.policyViolation),
                             reason: "Request had invalid authentication credentials."
                         )
+                        authClosesSent.withLock { $0 += 1 }
                     }
                 }
             }
@@ -1465,14 +1542,15 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-post-setup-1008"
         )
+        defer { clientA.close() }
         clientA.onEvent = { event in
             if case .failed(let msg) = event.payload { failuresA.withLock { $0.append(msg) } }
         }
         clientA.connect()
-        #expect(await waitUntil(timeout: .seconds(3)) { !failuresA.current.isEmpty })
+        #expect(await waitUntil(timeout: .seconds(5)) { authClosesSent.current >= 2 })
+        #expect(await waitUntil(timeout: .seconds(3)) { !failuresA.current.isEmpty && clientA.isFailed })
         #expect(authWSCount.current == 2)
         #expect(authOAuthCount.current == 2)
-        clientA.close()
 
         // Case B: WS 1008 quota reason mentioning "tokens" fails fast on attempt 1.
         let quotaEndpoint = URL(string: "https://oauth.test/quota1008-\(UUID().uuidString)")!
@@ -1484,7 +1562,8 @@ struct GeminiIntegrationTests {
             return (response, Data(#"{"access_token":"qtok-\#(n)","expires_in":3600}"#.utf8))
         }
         let quotaWSCount = LockedBox(0)
-        let quotaServer = try LoopbackWebSocketServer { _, conn in
+        let quotaCloseSent = LockedBox(false)
+        let quotaServer = try await LoopbackWebSocketServer { _, conn in
             quotaWSCount.withLock { $0 += 1 }
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
@@ -1495,6 +1574,7 @@ struct GeminiIntegrationTests {
                             code: .protocolCode(.policyViolation),
                             reason: "Quota exceeded for metric input tokens per minute"
                         )
+                        quotaCloseSent.withLock { $0 = true }
                     }
                 }
             }
@@ -1519,21 +1599,22 @@ struct GeminiIntegrationTests {
             ),
             diagnosticLabel: "test-quota-1008"
         )
+        defer { clientB.close() }
         clientB.onEvent = { event in
             if case .failed(let msg) = event.payload { failuresB.withLock { $0.append(msg) } }
         }
         clientB.connect()
-        #expect(await waitUntil(timeout: .seconds(3)) { !failuresB.current.isEmpty })
+        #expect(await waitUntil(timeout: .seconds(5)) { quotaCloseSent.current })
+        #expect(await waitUntil(timeout: .seconds(3)) { !failuresB.current.isEmpty && clientB.isFailed })
         #expect(quotaWSCount.current == 1)
         #expect(quotaOAuthCount.current == 1)
-        clientB.close()
     }
 
     /// Verifies `TranslationProvider.makeSession` wires `voiceName`,
     /// `echoTargetLanguage`, and `projectID` into the live `setup` payload.
     @Test func sessionFactoryWiresVoiceEchoAndProjectIntoSetupPayload() async throws {
         let receivedSetup = LockedBox<String?>(nil)
-        let server = try LoopbackWebSocketServer { _, conn in
+        let server = try await LoopbackWebSocketServer { _, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     receivedSetup.withLock { $0 = text }
@@ -1561,6 +1642,7 @@ struct GeminiIntegrationTests {
             diagnosticLabel: "test-factory",
             geminiCustomURL: server.url
         )
+        defer { session.close() }
         session.connect()
         #expect(await session.waitUntilReady(timeout: 5))
         let setupText = try #require(receivedSetup.current)
@@ -1573,7 +1655,6 @@ struct GeminiIntegrationTests {
         let vc = try #require(speech["voiceConfig"] as? [String: Any])
         let prebuilt = try #require(vc["prebuiltVoiceConfig"] as? [String: Any])
         #expect(prebuilt["voiceName"] as? String == "Kore")
-        session.close()
     }
 
     /// Fails if corrupted/unreadable Keychain storage silently falls back to

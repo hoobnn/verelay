@@ -39,7 +39,7 @@ struct OpenAITranslationTests {
     @Test func aSessionProducesAlignedCardsAudioAndACleanFinish() async throws {
         let speech = Data((0..<6_000).flatMap { _ in [UInt8(0x10), UInt8(0x27)] })
         let received = LockedBox<[String]>([])
-        let server = try LoopbackWebSocketServer { _, connection in
+        let server = try await LoopbackWebSocketServer { _, connection in
             @Sendable func send(_ json: [String: Any]) {
                 LoopbackWebSocketServer.send(connection, json: json, binary: false)
             }
@@ -66,6 +66,7 @@ struct OpenAITranslationTests {
         let client = OpenAITranslationClient(
             config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"), diagnosticLabel: "test-openai"
         )
+        defer { client.close() }
         client.onEvent = { event in events.withLock { $0.append(event) } }
         client.connect()
         #expect(await client.waitUntilReady(timeout: 5))
@@ -98,7 +99,7 @@ struct OpenAITranslationTests {
     /// reach the second.
     @Test func aDroppedSessionReopensAndCarriesTheAudioAcross() async throws {
         let audioOnSecond = LockedBox(0)
-        let server = try LoopbackWebSocketServer { index, connection in
+        let server = try await LoopbackWebSocketServer { index, connection in
             LoopbackWebSocketServer.receiveText(connection) { text in
                 if text.contains("session.update") {
                     LoopbackWebSocketServer.send(connection, json: ["type": "session.updated"], binary: false)
@@ -113,6 +114,7 @@ struct OpenAITranslationTests {
         defer { server.stop() }
         let starts = LockedBox(0), failures = LockedBox(0)
         let client = OpenAITranslationClient(config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"))
+        defer { client.close() }
         client.onEvent = {
             if case .streamStarted = $0.payload { starts.withLock { $0 += 1 } }
             if case .failed = $0.payload { failures.withLock { $0 += 1 } }
@@ -124,11 +126,10 @@ struct OpenAITranslationTests {
         for _ in 0..<250 where audioOnSecond.current == 0 { try await Task.sleep(for: .milliseconds(20)) }
         #expect(audioOnSecond.current == 1)
         #expect(starts.current == 2 && failures.current == 0)
-        client.close()
     }
 
     @Test func anErrorBeforeTheSessionStartsIsReportedOnce() async throws {
-        let server = try LoopbackWebSocketServer { _, connection in
+        let server = try await LoopbackWebSocketServer { _, connection in
             LoopbackWebSocketServer.send(connection, json: [
                 "type": "error", "error": ["code": "invalid_api_key", "message": "Incorrect API key"],
             ])
@@ -136,6 +137,7 @@ struct OpenAITranslationTests {
         defer { server.stop() }
         let failures = LockedBox<[String]>([])
         let client = OpenAITranslationClient(config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"))
+        defer { client.close() }
         client.onEvent = { if case .failed(let text) = $0.payload { failures.withLock { $0.append(text) } } }
         client.connect()
         #expect(await client.waitUntilReady(timeout: 5) == false)

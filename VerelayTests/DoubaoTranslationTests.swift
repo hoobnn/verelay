@@ -434,13 +434,15 @@ struct DoubaoClientEventTests {
     }
 
     /// The next clause arrives only once it is over, seconds after this one.
-    @Test func anOpeningWordAfterASilenceWaitsForItsSentence() {
+    @Test func anOpeningWordAfterASilenceWaitsForItsSentence() async throws {
         let (client, log) = client(target: "zh")
+        defer { client.close() }
         client.applyForTesting(frame(150))
         client.applyForTesting(frame(250, start: 17_052, end: 19_148))
         client.applyForTesting(frame(650, start: 19_400)); client.applyForTesting(frame(652, "Also, ", end: 19_720))
         client.applyForTesting(frame(653, start: 19_400)); client.applyForTesting(frame(655, "另外，", start: 19_400, end: 19_720))
-        Thread.sleep(forTimeInterval: 3.4)
+        // Suspend instead of Thread.sleep so low-core CI runners do not pin a cooperative pool thread.
+        try await Task.sleep(for: .milliseconds(3_400))
         client.applyForTesting(frame(650, start: 20_040))
         client.applyForTesting(frame(652, "the invoice had the wrong address on it. ", end: 22_920))
         client.applyForTesting(frame(653, start: 20_040))
@@ -449,7 +451,6 @@ struct DoubaoClientEventTests {
             "seg-1:transcriptComplete:Also, the invoice had the wrong address on it.",
             "seg-1:translationComplete:另外，发票上的地址有误。",
         ])
-        client.close()
     }
 
     /// "1500" arrives as "1", "5", "0", "0": the second zero is not a repeat.
