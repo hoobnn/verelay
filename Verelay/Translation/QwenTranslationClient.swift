@@ -268,6 +268,8 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     #if DEBUG
     /// Opt-in protocol trace for deterministic file replay; never enabled by UI.
     var onRawFrameForTesting: (@Sendable (String) -> Void)?
+    var outboundSendForTesting: (@Sendable (String, @escaping @Sendable (Error?) -> Void) -> Void)?
+    var beforeOutboundEnqueueForTesting: (@Sendable () -> Void)?
     #endif
 
     /// True once the socket has failed or been closed; callers should stop
@@ -743,6 +745,8 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         // caller is done, so nothing may reopen it. A reconnect already in
         // flight checks this flag before swapping a new task in.
         isRetired = true
+        let closedGeneration = generation
+        generation &+= 1
         sawSessionUpdated = false
         pendingAudio.removeAll()
         pendingAudioBytes = 0
@@ -750,8 +754,15 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         reconnectBufferedBytes = 0
         lock.unlock()
         outboundQueue.async { [weak self] in
-            self?.outboundMessages.removeAll()
-            self?.outboundHead = 0
+            guard let self else { return }
+            let pending = self.outboundMessages.count - self.outboundHead
+            if pending > 0 || self.outboundInFlight {
+                BridgeLog.socket.notice(
+                    "[\(self.diagnosticLabel)] closed generation=\(closedGeneration) dropping pending=\(pending) inFlight=\(self.outboundInFlight)"
+                )
+            }
+            self.outboundMessages.removeAll()
+            self.outboundHead = 0
         }
         timer?.cancel()
         monitor?.cancel()
@@ -917,19 +928,19 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             text: text, task: task, generation: generation,
             audioBytes: audioBytes
         )
+        #if DEBUG
+        beforeOutboundEnqueueForTesting?()
+        #endif
         outboundQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrent(generation) else { return }
             if audioBytes > 0 {
-                // The in-flight message is excluded: it is already with the
-                // socket and cannot be taken back.
-                let start = self.outboundHead + (self.outboundInFlight ? 1 : 0)
-                var queued = self.outboundMessages[start...]
+                var queued = self.outboundMessages[self.outboundHead...]
                     .reduce(0) { $0 + $1.audioBytes }
                 // Drop from the front until the new chunk fits. Oldest first,
                 // because on a backlog the stale audio is the part nobody is
                 // waiting for any more.
                 while queued + audioBytes > Self.outboundAudioBudget {
-                    guard let stale = self.outboundMessages[start...]
+                    guard let stale = self.outboundMessages[self.outboundHead...]
                         .firstIndex(where: \.isAudio) else { break }
                     queued -= self.outboundMessages[stale].audioBytes
                     self.outboundMessages.remove(at: stale)
@@ -952,20 +963,31 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             return
         }
         let message = outboundMessages[outboundHead]
+        outboundHead += 1
+        if outboundHead >= 64, outboundHead * 2 >= outboundMessages.count {
+            outboundMessages.removeFirst(outboundHead)
+            outboundHead = 0
+        }
         outboundInFlight = true
-        message.task.send(.string(message.text)) { [weak self] error in
-            guard let self else { return }
-            self.outboundQueue.async {
-                self.outboundInFlight = false
-                self.outboundHead += 1
-                if self.outboundHead >= 64,
-                   self.outboundHead * 2 >= self.outboundMessages.count {
-                    self.outboundMessages.removeFirst(self.outboundHead)
-                    self.outboundHead = 0
-                }
-                if let error { self.handleSendFailure(error, generation: message.generation) }
-                self.pumpOutbound()
+        #if DEBUG
+        if let sendForTesting = outboundSendForTesting {
+            sendForTesting(message.text) { [weak self] error in
+                self?.finishOutboundSend(error, generation: message.generation)
             }
+            return
+        }
+        #endif
+        message.task.send(.string(message.text)) { [weak self] error in
+            self?.finishOutboundSend(error, generation: message.generation)
+        }
+    }
+
+    private func finishOutboundSend(_ error: Error?, generation: Int) {
+        outboundQueue.async { [weak self] in
+            guard let self else { return }
+            self.outboundInFlight = false
+            if let error { self.handleSendFailure(error, generation: generation) }
+            self.pumpOutbound()
         }
     }
 
@@ -1331,6 +1353,26 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         lock.lock()
         isRetired = true
         lock.unlock()
+    }
+
+    /// Installs an open socket state without opening a network connection, for
+    /// deterministic outbound queue tests.
+    func installOpenSessionForTesting() {
+        lock.lock()
+        task = urlSession.webSocketTask(with: config.url)
+        isOpen = true
+        isDead = false
+        isClosing = false
+        isRetired = false
+        sawSessionUpdated = true
+        generation &+= 1
+        lock.unlock()
+    }
+
+    func outboundStateForTesting() -> (pending: Int, inFlight: Bool) {
+        outboundQueue.sync {
+            (outboundMessages.count - outboundHead, outboundInFlight)
+        }
     }
 
     /// The cap the replay buffer is trimmed to, so a test can state its

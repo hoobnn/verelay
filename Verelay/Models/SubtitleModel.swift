@@ -866,11 +866,11 @@ final class SubtitleModel {
         session = nil
         agent.end()
         downlinkPath.observePCM(nil)
+        downlinkPath.install(client: nil)
+        uplinkPath.install(client: nil)
         for client in clients.values { client.close() }
         clients.removeAll()
         eventBatchers.removeAll()
-        downlinkPath.install(client: nil)
-        uplinkPath.install(client: nil)
         remotePlaybackPath.stop()
         localPlaybackPath.stop()
         replaysRemoteOriginal = true
