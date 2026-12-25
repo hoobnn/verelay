@@ -3,12 +3,20 @@ import Foundation
 /// Kept separate from `LiveTranslationSession.swift` so standalone replay
 /// scripts for one provider do not have to compile every other client.
 extension CredentialStore.ForProvider {
-    nonisolated var isComplete: Bool {
+    /// Localization key for why these credentials cannot start a session, or nil if usable.
+    nonisolated var validationErrorKey: String? {
         switch self {
-        case .gemini(let credentials): credentials.isComplete
-        case .qwen(let credentials): credentials.isComplete
-        case .doubao(let credentials): credentials.isComplete
-        case .openai(let credentials): credentials.isComplete
+        case .gemini(let credentials):
+            return credentials.isComplete ? nil : TranslationProvider.gemini.missingCredentialsKey
+        case .qwen(let credentials):
+            guard credentials.isComplete else { return TranslationProvider.qwen.missingCredentialsKey }
+            return QwenTranslationClient.Config(
+                apiKey: credentials.apiKey, workspaceID: credentials.workspaceID, targetLanguage: nil
+            ).url == nil ? "error.invalidWorkspaceID" : nil
+        case .doubao(let credentials):
+            return credentials.isComplete ? nil : TranslationProvider.doubao.missingCredentialsKey
+        case .openai(let credentials):
+            return credentials.isComplete ? nil : TranslationProvider.openai.missingCredentialsKey
         }
     }
 }

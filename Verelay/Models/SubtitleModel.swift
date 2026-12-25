@@ -534,6 +534,10 @@ final class SubtitleModel {
     private var clients: [Direction: any LiveTranslationSession] = [:]
     @ObservationIgnored private var eventBatchers: [Direction: TranslationEventBatcher] = [:]
     @ObservationIgnored private var startupTask: Task<Void, Never>?
+    #if DEBUG
+    @ObservationIgnored var loadCredentialsForTesting: (@Sendable (TranslationProvider) -> CredentialStore.ForProvider)?
+    @ObservationIgnored var onAudioSessionStartForTesting: (@Sendable () -> Void)?
+    #endif
     @ObservationIgnored private var routeWatcher: AudioRouteWatcher?
     @ObservationIgnored private var sessionGeneration = 0
     var audioNotice: String?
@@ -611,25 +615,35 @@ final class SubtitleModel {
         let outputUID = outputDeviceUID
         let remoteOutputUID = remoteOutputDeviceUID
         let provider = provider
+        #if DEBUG
+        let loadCredentials = loadCredentialsForTesting
+        #endif
         startupTask = Task { [weak self] in
             let prepared = await Task.detached(priority: .userInitiated) {
+                #if DEBUG
+                let credentials = loadCredentials?(provider) ?? CredentialStore.load(for: provider)
+                #else
                 let credentials = CredentialStore.load(for: provider)
+                #endif
                 // Evaluate completeness off the main actor because Vertex ADC
                 // inspection reads the local credentials file.
-                let credentialsReady = credentials.isComplete
+                let credentialErrorKey = credentials.validationErrorKey
                 return (
                     credentials,
-                    credentialsReady,
+                    credentialErrorKey,
                     inputUID.isEmpty ? AudioInputDevice.systemDefault : AudioInputDevice.named(uid: inputUID),
                     AudioOutputDevice.named(uid: outputUID),
                     remoteOutputUID.isEmpty ? AudioOutputDevice.systemDefault : AudioOutputDevice.named(uid: remoteOutputUID)
                 )
             }.value
             guard !Task.isCancelled, let self, self.isRunning else { return }
-            guard prepared.1 else {
+            if let errorKey = prepared.1 {
+                BridgeLog.socket.error("[session-start] rejected \(provider.rawValue) credentials: \(errorKey)")
                 self.isRunning = false
                 self.stopWatchingRoutes()
-                self.status = .failed(t(provider.missingCredentialsKey))
+                self.startupTask = nil
+                self.endRecording()
+                self.status = .failed(t(errorKey))
                 return
             }
             await self.startPrepared(
@@ -794,6 +808,12 @@ final class SubtitleModel {
             }
         }
         self.session = session
+        #if DEBUG
+        if let onAudioSessionStartForTesting {
+            onAudioSessionStartForTesting()
+            return
+        }
+        #endif
         session.start()
         apply(callState: session.currentState)
     }

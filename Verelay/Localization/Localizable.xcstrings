@@ -2619,6 +2619,23 @@
         }
       }
     },
+    "error.invalidWorkspaceID" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Workspace ID is not valid. Enter the ID only (e.g. llm-xxxxxxxx), not a full URL."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "业务空间 ID 格式无效。请仅填写 ID（如 llm-xxxxxxxx），不要填完整网址。"
+          }
+        }
+      }
+    },
     "error.noCredentials" : {
       "extractionState" : "manual",
       "localizations" : {

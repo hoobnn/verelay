@@ -5,6 +5,7 @@
 //  Created by haobin on 2026/9/20.
 //
 
+import AVFoundation
 import Foundation
 import Observation
 import Testing
@@ -1511,6 +1512,119 @@ struct SessionConfigTests {
 
         let plain = config().sessionUpdate["translation"] as? [String: Any]
         #expect(plain?["corpus"] == nil)
+    }
+
+    @Test func addressValidatesWorkspaceID() async {
+        let valid = QwenTranslationClient.Config(
+            apiKey: "test", workspaceID: " llm-abc123 ", region: .singapore, targetLanguage: "zh"
+        )
+        #expect(valid.url?.absoluteString
+                == "wss://llm-abc123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=\(QwenTranslationClient.model)")
+        for invalid in ["", "   ", "-llm", "llm-", String(repeating: "a", count: 64)] {
+            let candidate = QwenTranslationClient.Config(
+                apiKey: "test", workspaceID: invalid, targetLanguage: "zh"
+            )
+            #expect(candidate.url == nil)
+        }
+
+        let failures = LockedBox<[String]>([])
+        let client = QwenTranslationClient(config: .init(
+            apiKey: "test", workspaceID: "https://llm-123.cn-beijing.maas.aliyuncs.com",
+            targetLanguage: "zh"
+        ))
+        client.onEvent = { event in
+            if case .failed(let message) = event.payload { failures.withLock { $0.append(message) } }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 1) == false)
+        #expect(client.isFailed)
+        #expect(failures.current.count == 1)
+    }
+
+    @Test @MainActor func startingWithMalformedQwenWorkspaceIDFailsWithoutStartingCapture() async throws {
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.provider = .qwen
+            model.scope = .localOnly
+            created = model
+        }
+        let model = try #require(created)
+        let captureStarts = LockedBox(0)
+        model.loadCredentialsForTesting = { _ in
+            .qwen(.init(apiKey: "key", workspaceID: "https://llm-123.cn-beijing.maas.aliyuncs.com"))
+        }
+        model.onAudioSessionStartForTesting = {
+            captureStarts.withLock { $0 += 1 }
+        }
+
+        model.start()
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(model.status == .failed(t("error.invalidWorkspaceID")))
+        #expect(!model.isRunning)
+        #expect(captureStarts.current == 0)
+    }
+
+    @Test @MainActor func internalRestartWithMalformedQwenWorkspaceIDFinalizesRecording() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "verelay-restart-recording-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SessionHistory(directory: directory)
+
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel(history: history)
+            model.provider = .qwen
+            model.scope = .localOnly
+            model.inputDeviceUID = ""
+            model.outputDeviceUID = ""
+            model.savesHistory = true
+            model.savesRecording = true
+            created = model
+        }
+        let model = try #require(created)
+        let workspace = LockedBox("llm-valid")
+        let captureStarts = LockedBox(0)
+        model.loadCredentialsForTesting = { _ in
+            .qwen(.init(apiKey: "key", workspaceID: workspace.current))
+        }
+        model.onAudioSessionStartForTesting = {
+            captureStarts.withLock { $0 += 1 }
+        }
+
+        model.start()
+        for _ in 0..<200 where captureStarts.current == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(captureStarts.current == 1)
+
+        model.ingestForTesting(.transcriptComplete("hello"), from: .remote)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        for frame in 0..<48_000 {
+            buffer.floatChannelData![0][frame] = 0.25 * sin(Float(frame) * 2 * .pi * 440 / 48_000)
+        }
+        model.feedAgentAudioForTesting(buffer)
+
+        // Internal route rebuild keeps the open recorder across stop/start.
+        model.stop(preserveRouteWatcher: true)
+        workspace.withLock { $0 = "https://llm-123.cn-beijing.maas.aliyuncs.com" }
+        model.start(preserveTranscript: true)
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(model.status == .failed(t("error.invalidWorkspaceID")))
+        #expect(!model.isRunning)
+        #expect(captureStarts.current == 1)
+        let files = history.recordings(for: model.liveSessionID)
+        #expect(files.count == 1)
+        let recorded = try AVAudioFile(forReading: try #require(files.first))
+        #expect(recorded.length > 0)
     }
 
     @Test func glossaryParsesOnePairPerLine() {
