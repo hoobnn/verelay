@@ -11,15 +11,17 @@ Key facts:
 - Requirements: macOS 27 or later, Apple Silicon only. Needs an internet connection.
 - Price: the app is free (MIT). Translation is billed by your own Alibaba Cloud Model Studio, Volcengine Doubao Speech, Google Cloud / Gemini, or OpenAI account.
 - Languages: Chinese, English, Japanese, Korean, French, German, Spanish, Russian, chosen per side (Doubao mode: no Korean or Russian, one side must be Chinese or English).
-- Use cases: iPhone calls on Mac (Continuity), cross-language video meetings (per-app capture, loopback device such as BlackHole to send translated voice into a meeting), foreign-language streams and lectures, plain transcription with Markdown / Word export.
+- Use cases: iPhone calls on Mac (Continuity), cross-language video meetings (per-app capture, loopback device such as BlackHole to send translated voice into a meeting), AI agent for holding calls with instant takeover, foreign-language streams and lectures, plain transcription with Markdown / Word export.
 - Data: subtitle history is stored locally; audio is not recorded unless "Also save audio recordings" is turned on; API keys are kept in the login keychain.
 - Not sandboxed, so not on the Mac App Store. No echo cancellation: use headphones or a loopback output.
 - Author: hoobnn (https://github.com/hoobnn, https://www.ikuyu.com)
 
 ## Docs
 
-- [README (简体中文)](https://raw.githubusercontent.com/hoobnn/verelay/main/README.md): features, install, first-time setup, Doubao mode, AI agent, FAQ, known limits
+- [README (简体中文)](https://raw.githubusercontent.com/hoobnn/verelay/main/README.md): overview, features, install, quick start, provider comparison, FAQ & limitations
 - [README (English)](https://raw.githubusercontent.com/hoobnn/verelay/main/README.en.md): the same in English
+- [使用指南 (简体中文)](https://raw.githubusercontent.com/hoobnn/verelay/main/docs/guide.md): provider setup, AI agent, voice enrollment, audio routing, recordings, debug env vars, releases
+- [User Guide (English)](https://raw.githubusercontent.com/hoobnn/verelay/main/docs/guide.en.md): the same in English
 - [Changelog](https://raw.githubusercontent.com/hoobnn/verelay/main/CHANGELOG.md): release notes
 - [接力通话音频实测 Call audio findings](https://raw.githubusercontent.com/hoobnn/verelay/main/docs/findings.md): how Continuity call audio is captured (Chinese)
 

@@ -50,17 +50,17 @@ Or download the signed and notarized DMG from [GitHub Releases](https://github.c
 ## Quick start
 
 1. Open Settings (⌘,), pick a provider under Services, and enter your credentials (stored in your login keychain).
-2. In Audio Routing, select the audio source, microphone, and output devices for both sides.
+2. In Audio, select the audio source, microphone, and output devices for both sides.
 3. Back on Subtitles, choose the languages and click Start (macOS prompts for system audio and microphone access on first run).
 
 ### Supported translation providers
 
-| Provider | Model | Notes |
-| --- | --- | --- |
-| Model Studio / Bailian (default) | `qwen3.8-livetranslate-flash-realtime` | 8 languages, voice cloning & glossary; text-only when volume is 0 |
-| Doubao 2.0 | Seed LiveInterpret 2.0 | 6 languages (no Korean/Russian; one side Chinese or English), voice cloning; text-only at 0 volume |
-| Gemini 4 Live Translate | `gemini-4-live-translate` | 8 languages, Vertex AI ADC or API key, native voice cloning; always bills audio |
-| OpenAI | `gpt-realtime-translate` | 8 languages, follows speaker's voice, no glossary; always bills audio |
+| Provider | Model | Languages | Notes |
+| --- | --- | --- | --- |
+| Model Studio / Bailian (default) | `qwen3.8-livetranslate-flash-realtime` | All 8 | Voice cloning & glossary; pauses on silence, text-only when translation volume is 0 |
+| Doubao 2.0 | Seed LiveInterpret 2.0 | 6 (no Korean or Russian; one side must be Chinese or English) | Voice cloning; text-only when translation volume is 0 |
+| Gemini 4 Live Translate | `gemini-4-live-translate` | All 8 | Vertex AI ADC or API key, native voice cloning; bills audio even for subtitles only |
+| OpenAI | `gpt-realtime-translate` | All 8 | Matches the speaker's voice, no glossary; bills audio even for subtitles only |
 
 See the [User Guide](docs/guide.en.md) for provider setup, AI agent, voice enrollment, recording formats, and debug environment variables.
 
@@ -70,7 +70,7 @@ Use a loopback device such as [BlackHole](https://existential.audio/blackhole/) 
 
 1. Set "What others hear" output to the loopback device, and select the same device as your meeting app's microphone.
 2. Keep a real microphone as Verelay's input to avoid feedback loops.
-3. Set "What others hear" original volume to 0 and enable voice cloning so the other side hears only the translation in your voice.
+3. Set "What others hear" original volume to 0 and turn on "Use each speaker's voice" so the other side hears only the translation in your voice.
 
 ## FAQ & limitations
 
