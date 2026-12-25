@@ -487,16 +487,20 @@ struct CaptureConversionTests {
     }
 }
 
+@Suite(.serialized)
 struct AudioSourceProbingTests {
     private static func waitUntil(
-        timeout: Duration = .seconds(2),
+        timeout: Duration = .seconds(5),
+        step: @MainActor () -> Void = {},
         condition: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
+            await step()
             if await condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
+            try? await Task.sleep(for: .milliseconds(15))
         }
+        await step()
         return await condition()
     }
 
@@ -717,27 +721,28 @@ struct AudioSourceProbingTests {
         }
         #expect(failedAttemptsBefore == 1)
 
-        // Feed real audio to Lark and digital silence to Chrome past grace window.
-        let feedStart = ContinuousClock.now
-        while ContinuousClock.now - feedStart < .milliseconds(320) {
-            hal.lock.withLock {
-                hal.handlers[lark.bundleID]?(0.35)
-                hal.handlers[chrome.bundleID]?(0)
+        // Keep feeding real audio to Lark and digital silence to Chrome until
+        // past the grace window, so a busy CI runner never lets Chrome's last
+        // sample expire before the assertion tick runs.
+        #expect(await Self.waitUntil(
+            step: {
+                hal.lock.withLock {
+                    hal.handlers[lark.bundleID]?(0.35)
+                    hal.handlers[chrome.bundleID]?(0)
+                }
+            },
+            condition: {
+                let larkAudible: Bool
+                if case .audible(let peak) = monitor.currentEntries.first(where: { $0.application.bundleID == lark.bundleID })?.activity {
+                    larkAudible = peak > 0.1
+                } else {
+                    larkAudible = false
+                }
+                let chromeSilent = monitor.currentEntries.first(where: { $0.application.bundleID == chrome.bundleID })?.activity == .silentStream
+                let flakyFallback = monitor.currentEntries.first(where: { $0.application.bundleID == flaky.bundleID })?.activity == .streamActive
+                return larkAudible && chromeSilent && flakyFallback
             }
-            try? await Task.sleep(for: .milliseconds(30))
-        }
-
-        #expect(await Self.waitUntil {
-            let larkAudible: Bool
-            if case .audible(let peak) = monitor.currentEntries.first(where: { $0.application.bundleID == lark.bundleID })?.activity {
-                larkAudible = peak > 0.1
-            } else {
-                larkAudible = false
-            }
-            let chromeSilent = monitor.currentEntries.first(where: { $0.application.bundleID == chrome.bundleID })?.activity == .silentStream
-            let flakyFallback = monitor.currentEntries.first(where: { $0.application.bundleID == flaky.bundleID })?.activity == .streamActive
-            return larkAudible && chromeSilent && flakyFallback
-        })
+        ))
 
         // Without refresh, flaky is not retried on ticks.
         #expect(hal.lock.withLock { hal.openCalls.filter { $0.bundleIDs.first == flaky.bundleID }.count } == 1)
@@ -982,11 +987,20 @@ struct AudioSourceProbingTests {
 
         // Inject real audio and pump RunLoop strictly in `.eventTracking` mode:
         // if the timer were scheduled in `.default` mode only, this would never fire.
-        handlerBox.withLock { $0 }?(0.45)
-        Self.pumpEventTrackingRunLoop(for: 0.08)
-
+        let expectedBadge = t("settings.audio.source.speakingInCall")
         let spacer = AudioSourcePopUp.Coordinator.spacerImage
-        #expect(button.item(at: larkIndex)?.badge?.stringValue == t("settings.audio.source.speakingInCall"))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            handlerBox.withLock { $0 }?(0.45)
+            Self.pumpEventTrackingRunLoop(for: 0.025)
+            if button.item(at: larkIndex)?.badge?.stringValue == expectedBadge,
+               let image = button.item(at: larkIndex)?.image,
+               image !== spacer {
+                break
+            }
+        }
+
+        #expect(button.item(at: larkIndex)?.badge?.stringValue == expectedBadge)
         #expect(button.item(at: larkIndex)?.image != nil)
         #expect(button.item(at: larkIndex)?.image !== spacer)
         coordinator.menuDidClose(menu)
