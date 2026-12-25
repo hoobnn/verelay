@@ -1410,6 +1410,62 @@ struct ReconnectBufferTests {
         client.sendAudio(audio(bytes: 3_200))
         #expect(client.bufferedBytesForTesting == 0)
     }
+
+    /// Covers sequential head advancement under backlog (A → B) and the exact
+    /// close/enqueue race (C capturing the live task right before `close()`
+    /// clears the queue while B is still in flight).
+    @Test func closingWhileAudioStreamsDoesNotCrashOutboundQueue() {
+        let client = makeClient()
+        let sent = LockedBox<(payloads: [String], completions: [@Sendable (Error?) -> Void])>(([], []))
+        client.outboundSendForTesting = { text, completion in
+            sent.withLock {
+                $0.payloads.append(text)
+                $0.completions.append(completion)
+            }
+        }
+        client.installOpenSessionForTesting()
+
+        let chunkA = Data(repeating: 0x01, count: 64)
+        let chunkB = Data(repeating: 0x02, count: 64)
+        let chunkC = Data(repeating: 0x03, count: 64)
+
+        client.sendAudio(chunkA)
+        client.sendAudio(chunkB)
+        let whileAInFlight = client.outboundStateForTesting()
+        #expect(whileAInFlight.pending == 1)
+        #expect(whileAInFlight.inFlight)
+        #expect(sent.current.payloads.count == 1)
+        #expect(sent.current.payloads[0].contains(chunkA.base64EncodedString()))
+
+        // Completing A must advance to B without skipping a frame.
+        sent.current.completions[0](nil)
+        let whileBInFlight = client.outboundStateForTesting()
+        #expect(whileBInFlight.pending == 0)
+        #expect(whileBInFlight.inFlight)
+        #expect(sent.current.payloads.count == 2)
+        #expect(sent.current.payloads[1].contains(chunkB.base64EncodedString()))
+
+        // While B is in flight, close() clears the queue after C already read
+        // the live task and generation, before C submits to outboundQueue.
+        client.beforeOutboundEnqueueForTesting = { [weak client] in
+            client?.close()
+            _ = client?.outboundStateForTesting()
+        }
+        client.sendAudio(chunkC)
+        client.beforeOutboundEnqueueForTesting = nil
+
+        let afterLateEnqueue = client.outboundStateForTesting()
+        #expect(afterLateEnqueue.pending == 0)
+        #expect(afterLateEnqueue.inFlight)
+        #expect(sent.current.payloads.count == 2)
+
+        sent.current.completions[1](URLError(.cancelled))
+        let afterCompletion = client.outboundStateForTesting()
+        #expect(afterCompletion.pending == 0)
+        #expect(!afterCompletion.inFlight)
+        #expect(sent.current.payloads.count == 2)
+        #expect(client.isFailed)
+    }
 }
 
 /// qwen3.8 owns segmentation, and the session schema is the one thing a
