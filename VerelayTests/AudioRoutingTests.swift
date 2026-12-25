@@ -120,7 +120,7 @@ struct AudioPlaybackTests {
         #expect(peak <= 1.05)
     }
 
-    @Test func concurrentStopCannotScheduleOnDetachedNodes() throws {
+    @Test func concurrentStopCannotScheduleOnDetachedNodes() async throws {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let workers = DispatchGroup()
@@ -131,8 +131,10 @@ struct AudioPlaybackTests {
                 workers.leave()
             }
         }
+        let finished = Mutex(false)
+        workers.notify(queue: .global()) { finished.withLock { $0 = true } }
         player.stop()
-        #expect(workers.wait(timeout: .now() + 3) == .success)
+        #expect(await waitUntil(timeout: .seconds(5)) { finished.withLock { $0 } })
         #expect(!player.isPlaying)
     }
 
@@ -237,36 +239,44 @@ struct AudioQueueGenerationTests {
         #expect(second.queuedTranslationSeconds > 0)
     }
 
-    @Test func invalidationDiscardsPreviousCaptureGeneration() {
-        let entered = DispatchSemaphore(value: 0)
+    @Test func invalidationDiscardsPreviousCaptureGeneration() async throws {
+        let entered = Mutex(false)
         let release = DispatchSemaphore(value: 0)
-        let delivered = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let outcomes = Mutex<(delivered: [AVAudioFrameCount], dropped: Int)>(([], 0))
         let queue = RealtimeAudioQueue(label: "test.audio.epoch", maximumAge: 3) { buffer in
-            #expect(buffer.frameLength == 200)
-            delivered.signal()
-        } onDrop: { _ in }
-        queue.perform { entered.signal(); release.wait() }
-        #expect(entered.wait(timeout: .now() + 3) == .success)
+            outcomes.withLock { $0.delivered.append(buffer.frameLength) }
+        } onDrop: { count in
+            outcomes.withLock { $0.dropped += count }
+        }
+        queue.perform { entered.withLock { $0 = true }; release.wait() }
+        try #require(await waitUntil { entered.withLock { $0 } })
         queue.enqueue(tone(rate: 48_000, channels: 1, frames: 100))
         queue.invalidate()
         queue.enqueue(tone(rate: 48_000, channels: 1, frames: 200))
         release.signal()
-        #expect(delivered.wait(timeout: .now() + 3) == .success)
+        try #require(await waitUntil { outcomes.withLock { $0.delivered.count + $0.dropped >= 2 } })
+        #expect(outcomes.withLock { $0.delivered } == [200])
     }
 
-    @Test func oldAudioExpiresBeforeProcessing() {
-        let entered = DispatchSemaphore(value: 0)
+    @Test func oldAudioExpiresBeforeProcessing() async throws {
+        let entered = Mutex(false)
         let release = DispatchSemaphore(value: 0)
-        let dropped = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let outcomes = Mutex<(delivered: Int, dropped: Int)>((0, 0))
         let queue = RealtimeAudioQueue(label: "test.audio.expiry", maximumAge: 0.001) { _ in
             Issue.record("expired audio reached the consumer")
-        } onDrop: { _ in dropped.signal() }
-        queue.perform { entered.signal(); release.wait() }
-        #expect(entered.wait(timeout: .now() + 3) == .success)
+            outcomes.withLock { $0.delivered += 1 }
+        } onDrop: { count in
+            outcomes.withLock { $0.dropped += count }
+        }
+        queue.perform { entered.withLock { $0 = true }; release.wait() }
+        try #require(await waitUntil { entered.withLock { $0 } })
         queue.enqueue(tone(rate: 48_000, channels: 1, frames: 100))
-        Thread.sleep(forTimeInterval: 0.02)
+        try await Task.sleep(for: .milliseconds(20))
         release.signal()
-        #expect(dropped.wait(timeout: .now() + 3) == .success)
+        try #require(await waitUntil { outcomes.withLock { $0.delivered + $0.dropped >= 1 } })
+        #expect(outcomes.withLock { $0.dropped } == 1)
     }
 }
 
@@ -284,20 +294,24 @@ struct CaptureConversionTests {
 
     /// Four-channel blocks through a fresh queue; returns each block's
     /// peak over its second half, past the gain ramp from the block before.
-    private func foldedPeaks(_ blocks: [AVAudioPCMBuffer]) throws -> [Float] {
-        let delivered = DispatchSemaphore(value: 0)
-        let peaks = Mutex<[Float]>([])
+    private func foldedPeaks(_ blocks: [AVAudioPCMBuffer]) async throws -> [Float] {
+        let state = Mutex<(peaks: [Float], dropped: Int)>(([], 0))
         let queue = RealtimeAudioQueue(label: "test.audio.fold") { mono in
             #expect(mono.format.channelCount == 1)
             let tail = (Int(mono.frameLength) / 2)..<Int(mono.frameLength)
-            peaks.withLock { $0.append(tail.map { abs(mono.floatChannelData![0][$0]) }.max() ?? 0) }
-            delivered.signal()
-        } onDrop: { _ in Issue.record("multichannel capture was dropped") }
-        for block in blocks {
-            queue.enqueue(block)
-            #expect(delivered.wait(timeout: .now() + 3) == .success)
+            let peak = tail.map { abs(mono.floatChannelData![0][$0]) }.max() ?? 0
+            state.withLock { $0.peaks.append(peak) }
+        } onDrop: { count in
+            Issue.record("multichannel capture was dropped")
+            state.withLock { $0.dropped += count }
         }
-        return peaks.withLock { $0 }
+        for (index, block) in blocks.enumerated() {
+            queue.enqueue(block)
+            try #require(await waitUntil { state.withLock { $0.peaks.count + $0.dropped > index } })
+        }
+        let result = state.withLock { $0.peaks }
+        try #require(result.count == blocks.count)
+        return result
     }
 
     /// A 480-frame four-channel block; `fill(channel, frame)` gives each sample.
@@ -323,19 +337,19 @@ struct CaptureConversionTests {
     /// mono, so a microphone on any input of an interface reaches ASR at level,
     /// and the same signal on two inputs is averaged rather than doubled.
     @Test(arguments: [false, true])
-    func multichannelCaptureIsFoldedToMono(interleaved: Bool) throws {
+    func multichannelCaptureIsFoldedToMono(interleaved: Bool) async throws {
         // Only input 3 carries signal.
         let single = try fourChannels(interleaved: interleaved) { $0 == 2 ? sine($1) : 0 }
-        #expect(abs(try foldedPeaks([single])[0] - 0.4) < 0.01)
+        #expect(abs(try await foldedPeaks([single])[0] - 0.4) < 0.01)
         // Inputs 1 and 2 carry the same programme: averaged, not summed to 0.8.
         let doubled = try fourChannels(interleaved: interleaved) { $0 < 2 ? sine($1) : 0 }
-        let peaks = try foldedPeaks([doubled, doubled])
+        let peaks = try await foldedPeaks([doubled, doubled])
         #expect(abs(peaks[1] - 0.4) < 0.01)
     }
 
     /// An idle input whose noise sits just under speech level must not flip
     /// in and out of the average and put a tremolo on the microphone.
-    @Test func idleInputNoiseDoesNotPumpTheFold() throws {
+    @Test func idleInputNoiseDoesNotPumpTheFold() async throws {
         var generator = SystemRandomNumberGenerator()
         // −58 dBFS of noise on input 2, the voice on input 1.
         let blocks = try (0..<40).map { _ in
@@ -344,14 +358,14 @@ struct CaptureConversionTests {
                     : channel == 1 ? Float.random(in: -0.00126...0.00126, using: &generator) : 0
             }
         }
-        let peaks = try foldedPeaks(blocks)
+        let peaks = try await foldedPeaks(blocks)
         #expect(peaks.allSatisfy { abs($0 - 0.4) < 0.01 })
     }
 
     /// An aggregate's input arrives as one buffer per member stream, each
     /// interleaving its own channels. Every channel of every stream has to
     /// reach the fold, not only the first stream's.
-    @Test func multiStreamCaptureReachesEveryChannel() throws {
+    @Test func multiStreamCaptureReachesEveryChannel() async throws {
         let frames = 256
         let first = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
         let second = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
@@ -368,17 +382,19 @@ struct CaptureConversionTests {
         #expect(captured.channelCount == 4)
         #expect(captured.frameCount == frames)
 
-        let delivered = DispatchSemaphore(value: 0)
-        let peak = Mutex<Float>(0)
+        let state = Mutex<(peak: Float?, dropped: Int)>((nil, 0))
         let queue = RealtimeAudioQueue(label: "test.audio.streams") { mono in
-            peak.withLock { value in
-                for frame in 0..<Int(mono.frameLength) { value = max(value, abs(mono.floatChannelData![0][frame])) }
-            }
-            delivered.signal()
-        } onDrop: { _ in Issue.record("multi-stream capture was dropped") }
+            var peak: Float = 0
+            for frame in 0..<Int(mono.frameLength) { peak = max(peak, abs(mono.floatChannelData![0][frame])) }
+            state.withLock { $0.peak = peak }
+        } onDrop: { count in
+            Issue.record("multi-stream capture was dropped")
+            state.withLock { $0.dropped += count }
+        }
         queue.enqueue(captured)
-        #expect(delivered.wait(timeout: .now() + 3) == .success)
-        #expect(abs(peak.withLock { $0 } - 0.4) < 0.01)
+        try #require(await waitUntil { state.withLock { $0.peak != nil || $0.dropped > 0 } })
+        let peak = try #require(state.withLock { $0.peak })
+        #expect(abs(peak - 0.4) < 0.01)
     }
 
     /// The whole in-app input path after capture: 48 kHz stereo in IO-sized
@@ -452,26 +468,32 @@ struct CaptureConversionTests {
     /// Translated speech arrives in bursts. The quiet between two replies
     /// is kept as silence, so the track stays on the session's timeline;
     /// the silence before anything was heard is not.
-    @Test func translationRecordingKeepsTheGapBetweenReplies() throws {
+    @Test func translationRecordingKeepsTheGapBetweenReplies() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
         let recorder = SessionRecorder(id: UUID(), directory: directory)
+        // Drain the recorder's async write queue before the directory cleanup defer runs.
+        defer { recorder.finish() }
         // What an idle microphone delivers before anyone speaks: not kept,
         // and the timeline does not start until there is sound.
         recorder.append(Data(count: 1_600 * 2), to: .original(.local))
-        Thread.sleep(forTimeInterval: 0.5)
+        try await Task.sleep(for: .milliseconds(500))
         let reply = Data(repeating: 0x40, count: 4_800 * 2) // 0.2 s at 24 kHz
+        let firstReplyAt = ContinuousClock.now
         recorder.append(reply, to: .translation(.remote))
-        Thread.sleep(forTimeInterval: 1)
+        try await Task.sleep(for: .seconds(1))
+        let secondReplyAt = ContinuousClock.now
         recorder.append(reply, to: .translation(.remote))
         recorder.finish()
         let file = try AVAudioFile(forReading: SessionHistory.recordingURL(
             for: recorder.id, track: .remoteTranslation, in: directory
         ))
         #expect(file.fileFormat.sampleRate == 24_000)
+        let elapsed = firstReplyAt.duration(to: secondReplyAt)
+        let gapSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
         let seconds = Double(file.length) / file.fileFormat.sampleRate
-        #expect(abs(seconds - 1.2) < 0.1)
+        #expect(abs(seconds - (gapSeconds + 0.2)) < 0.1)
         #expect(!FileManager.default.fileExists(atPath: SessionHistory.recordingURL(
             for: recorder.id, track: .local, in: directory
         ).path(percentEncoded: false)))
