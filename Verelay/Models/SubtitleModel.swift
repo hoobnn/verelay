@@ -1414,6 +1414,7 @@ extension SubtitleModel {
         let speaker = speech.agentSpeakerID
 
         let playback = localPlaybackPath
+        let playbackToken = playback.token
         // The player's queue hook records what it is handed, so the agent's
         // speech lands in the session recording without recording it here.
         agent.onAudio = nil
@@ -1421,13 +1422,13 @@ extension SubtitleModel {
         agent.onInterrupt = nil
         agent.playbackSink = .init(
             enqueue: { pcm, turn, onSettled in
-                playback.enqueueAgentAudio(pcm, turn: turn, onSettled: onSettled)
+                playback.enqueueAgentAudio(pcm, turn: turn, token: playbackToken, onSettled: onSettled)
             },
             endTurn: { turn in
-                playback.agentSpeechEnded(turn: turn)
+                playback.agentSpeechEnded(turn: turn, token: playbackToken)
             },
             interrupt: { throughTurn in
-                playback.interruptAgent(through: throughTurn)
+                playback.interruptAgent(through: throughTurn, token: playbackToken)
             }
         )
         agent.onTurn = { [weak self] turn in
@@ -1480,6 +1481,7 @@ extension SubtitleModel {
         player: TranslationPlayer? = nil, resuming: Bool = false
     ) async {
         localPlaybackPath.install(player)
+        canHoldOriginal = player != nil && mode == .translate
         await beginAgentIfRequested(credentials: .doubao(speech), localRouteReady: true,
                                     resuming: resuming, loadCredentials: { (chat, speech) })
     }

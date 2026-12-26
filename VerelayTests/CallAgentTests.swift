@@ -437,8 +437,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 3.0, byte: 0x51)))
@@ -485,8 +483,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x61)))
@@ -741,8 +737,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x21)))
@@ -787,8 +781,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x22)))
@@ -1184,8 +1176,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0xB1)))
@@ -1229,8 +1219,6 @@ struct CallAgentTests {
             agent.replyDelay = .zero
             let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
             defer { model.stop(); harness.cleanUp() }
-            model.installLocalPlayerForTesting(player)
-            #expect(model.canHoldOriginal)
 
             let batcher = model.makeLocalEventBatcherForTesting()
             batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0xB2)))
@@ -1431,6 +1419,68 @@ struct CallAgentTests {
             #expect(order.withLock { $0 } == [0x01, 0x02, 0x03])
             player.flush()
         }
+    }
+
+    /// A Chat+TTS audio callback suspended across `stop()` + audio-route
+    /// rebuild (which installs a fresh `ResponseAudioRouter` with
+    /// `retiredAgentTurn == 0`) must be rejected by the playback generation
+    /// token and never speak withdrawn PCM into the rebuilt player.
+    @Test func staleAgentCallbackAfterRebuildCannotSpeakIntoNewPlayer() async throws {
+        let player1 = TranslationPlayer(manualRendering: true)
+        try player1.start(device: nil)
+        let player2 = TranslationPlayer(manualRendering: true)
+        try player2.start(device: nil)
+        let queued2 = OSAllocatedUnfairLock(initialState: [Data]())
+        player2.onTranslationQueued = { pcm in queued2.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player1)
+        defer { model.stop(); harness.cleanUp() }
+
+        // Start a Chat+TTS reply on session 1 and capture both the TTS callback
+        // and the session-1 playback sink (simulating a worker thread that
+        // already passed `audioState.active` just before `stop()`).
+        let staleSink = try #require(model.agent.playbackSink)
+        model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+        let staleOnAudio = harness.speeches[0].onAudio
+
+        // Stop & rebuild with a brand-new player/router (`retiredAgentTurn == 0`).
+        model.stop()
+        #expect(!model.agent.historyForTesting.contains { $0.content == "Friday works." })
+        SubtitleModel.withTemporaryDefaults {
+            model.beginForTesting()
+        }
+        await model.beginAgentForTesting(
+            chat: .init(apiKey: "k", model: "m"),
+            speech: .init(appID: "", accessToken: "t"),
+            player: player2,
+            resuming: true
+        )
+
+        // The suspended old callback and old sink resume now against `player2`.
+        let stalePCM = pcmChunk(seconds: 0.2, byte: 0xEE)
+        let delivery = staleSink.enqueue(stalePCM, 1) { _ in }
+        staleOnAudio(stalePCM)
+        #expect(delivery == .rejected)
+        #expect(queued2.withLock { $0 }.isEmpty)
+        #expect(player2.queuedTranslationSeconds == 0)
+
+        // Meanwhile the rebuilt session's own reply plays cleanly into `player2`.
+        await harness.until { harness.chats.count == 2 }
+        harness.finishChat(1, .success(#"{"say":"Rebuilt reply.","gloss":"重建回复。","hang_up":false}"#))
+        await harness.until { harness.speeches.count == 2 }
+        let freshPCM = pcmChunk(seconds: 0.2, byte: 0x55)
+        harness.speeches[1].onAudio(freshPCM)
+        harness.finishSpeech(1)
+        await harness.until { model.agent.phase == .listening }
+
+        #expect(queued2.withLock { $0 } == [freshPCM])
+        #expect(abs(player2.queuedTranslationSeconds - 0.2) < 0.001)
     }
 }
 

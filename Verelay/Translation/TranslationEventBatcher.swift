@@ -101,39 +101,34 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         if previous !== player { previous?.stop() }
     }
 
-    func enqueue(_ data: Data, token: Int? = nil) {
+    private func router(for token: Int?) -> ResponseAudioRouter? {
         lock.lock()
-        guard token == nil || token == generation else { lock.unlock(); return }
-        let router = responseRouter
-        lock.unlock()
-        router?.enqueueUnidentified(data)
+        defer { lock.unlock() }
+        guard token == nil || token == generation else { return nil }
+        return responseRouter
+    }
+
+    func enqueue(_ data: Data, token: Int? = nil) {
+        router(for: token)?.enqueueUnidentified(data)
     }
 
     func enqueueAgentAudio(
         _ data: Data,
         turn: Int,
+        token: Int? = nil,
         onSettled: @escaping @Sendable (Bool) -> Void
     ) -> CallAgent.AudioDelivery {
-        lock.lock()
-        let router = responseRouter
-        lock.unlock()
-        return router?.enqueueAgentAudio(
+        router(for: token)?.enqueueAgentAudio(
             data, turn: turn, onSettled: onSettled
         ) ?? .rejected
     }
 
-    func agentSpeechEnded(turn: Int? = nil) {
-        lock.lock()
-        let router = responseRouter
-        lock.unlock()
-        router?.agentSpeechEnded(turn: turn)
+    func agentSpeechEnded(turn: Int? = nil, token: Int? = nil) {
+        router(for: token)?.agentSpeechEnded(turn: turn)
     }
 
-    func interruptAgent(through turn: Int? = nil) {
-        lock.lock()
-        let router = responseRouter
-        lock.unlock()
-        router?.interruptAgent(through: turn)
+    func interruptAgent(through turn: Int? = nil, token: Int? = nil) {
+        router(for: token)?.interruptAgent(through: turn)
     }
 
     func setVolumes(original: Float, translation: Float, holdsTranslation: Bool = false) {
