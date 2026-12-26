@@ -1639,13 +1639,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The input would record this app's output (the same loopback device, or an aggregate that contains it). Stop and choose a separate microphone to avoid feedback."
+            "value" : "The input would record this app's output (the same loopback device, or an aggregate that contains it). Choose a separate microphone, then start again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "输入会采到本 App 的输出（同一个回环设备，或聚合设备里包含它），译声会被重复采集。请停止后选择独立麦克风。"
+            "value" : "输入会采到本 App 的输出（同一个回环设备，或聚合设备里包含它），译声会被重复采集。请选择独立麦克风后重新开始。"
           }
         }
       }
@@ -1758,13 +1758,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Selected microphone disconnected. Waiting for it to return without switching inputs."
+            "value" : "Selected microphone is unavailable. Reconnect it or choose another microphone, then start again."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所选麦克风已断开，等待设备恢复；不会改用其他输入。"
+            "value" : "所选麦克风不可用，请重新连接或选择其他麦克风后重新开始。"
           }
         }
       }
@@ -1799,6 +1799,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "音频输出启动失败，字幕仍可使用；请检查所选设备。"
+          }
+        }
+      }
+    },
+    "audio.remoteOutputMissing" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selected output device is unavailable. Reconnect it or choose another device, then start again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选输出设备不可用，请重新连接或选择其他设备后重新开始。"
           }
         }
       }
