@@ -35,6 +35,24 @@ final class CallAgent {
         case doubaoRealtime
         case chatAndTTS
     }
+    enum AudioDelivery: Sendable {
+        /// Accepted immediately by the output player.
+        case played
+        /// Deferred behind draining user translation; `onSettled` fires once
+        /// promoted (`true`) or dropped before playback (`false`).
+        case queued
+        /// Retired, over budget, or rejected by the output player.
+        case rejected
+    }
+
+    /// Turn-synchronized playback interface used by `SubtitleModel` so enqueue,
+    /// end-of-turn, and interrupt always coordinate around the same turn IDs.
+    struct PlaybackSink: Sendable {
+        var enqueue: @Sendable (_ pcm: Data, _ turn: Int, _ onSettled: @escaping @Sendable (Bool) -> Void) -> AudioDelivery
+        var endTurn: @Sendable (_ turn: Int) -> Void
+        var interrupt: @Sendable (_ throughTurn: Int) -> Void
+    }
+
     enum Phase: Equatable {
         /// No session, or the agent was not asked for.
         case off
@@ -116,6 +134,7 @@ final class CallAgent {
     @ObservationIgnored var onTurn: ((Turn) -> Void)?
     @ObservationIgnored var onTurnUpdated: ((Turn, Turn) -> Void)?
     @ObservationIgnored var onAudio: (@Sendable (Data) -> Void)?
+    @ObservationIgnored var playbackSink: PlaybackSink?
     /// The current reply's audio must stop now.
     @ObservationIgnored var onInterrupt: (() -> Void)?
     /// A reply finished streaming.
@@ -134,21 +153,34 @@ final class CallAgent {
     private struct AudioState {
         var active = true
         var heard = false
+        var queued = false
+        var dropped = false
     }
-    @ObservationIgnored private var pendingTurn: (
-        turn: Turn, index: Int, audio: OSAllocatedUnfairLock<AudioState>
-    )?
+    private struct UnsettledTurn {
+        let turnID: Int
+        let turn: Turn
+        /// Non-nil for Chat+TTS (already appended to `history` and removed if
+        /// unheard); nil for Realtime (appended to `history` once heard).
+        var historyIndex: Int?
+        let state: OSAllocatedUnfairLock<AudioState>
+    }
+    @ObservationIgnored private var unsettledTurns: [UnsettledTurn] = []
+    @ObservationIgnored private var activeReplyAudio: (turnID: Int, state: OSAllocatedUnfairLock<AudioState>)?
     /// Whether the user held the call when it last ended, for `resuming`.
     @ObservationIgnored private var endedHandedOver = false
     /// Bumped by everything that invalidates a reply in flight.
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var audioTurn = 0
+    @ObservationIgnored private var lastInterruptedTurn = 0
     @ObservationIgnored private var realtime: (any CallAgentRealtimeSession)?
     @ObservationIgnored private var realtimeEpoch = 0
     @ObservationIgnored private let realtimeDelivery = OSAllocatedUnfairLock(initialState: 0)
     @ObservationIgnored private let realtimeInput = RealtimeInput()
     @ObservationIgnored private var realtimeText = ""
     @ObservationIgnored private var realtimePublished: Turn?
-    @ObservationIgnored private var realtimeHeard = false
+    @ObservationIgnored private var realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
+    @ObservationIgnored private var realtimeAudioTurn = 0
+    @ObservationIgnored private var realtimeAudioOpen = false
     @ObservationIgnored private var realtimeCommitted = false
     @ObservationIgnored private var realtimeResponseID: String?
     @ObservationIgnored private var realtimeCanceledIDs: Set<String> = []
@@ -178,11 +210,9 @@ final class CallAgent {
     /// `resuming` keeps what was said so far, for a session rebuilt mid-call
     /// (an audio device came back, say) that is still the same conversation.
     func begin(_ config: Config, resuming: Bool = false) {
-        let shouldInterrupt = phase.isActive || isFailed
+        let shouldInterrupt = phase.isActive || isFailed || !unsettledTurns.isEmpty
         let wasHandedOver = phase == .handedOver || (phase == .off && endedHandedOver)
-        cancelReply()
-        closeRealtime()
-        if shouldInterrupt { onInterrupt?() }
+        stopActiveOutput(interrupting: shouldInterrupt)
         self.config = config
         if !resuming {
             history = []
@@ -210,12 +240,21 @@ final class CallAgent {
         // Ending twice (stop, then the restart's own reset) must not
         // forget how the first one found the call.
         if phase != .off { endedHandedOver = phase == .handedOver }
-        let shouldInterrupt = phase.isActive || isFailed
-        cancelReply()
-        closeRealtime()
-        if shouldInterrupt { onInterrupt?() }
+        let shouldInterrupt = phase.isActive || isFailed || !unsettledTurns.isEmpty
+        stopActiveOutput(interrupting: shouldInterrupt)
         config = nil
         phase = .off
+    }
+
+    /// Freezes any in-flight reply and realtime callbacks, interrupts the
+    /// playback lane synchronously, and only then decides whether an active
+    /// turn was actually heard before withdrawing it.
+    private func stopActiveOutput(interrupting: Bool) {
+        _ = freezeReply()
+        detachRealtime()
+        if interrupting { emitInterrupt(through: audioTurn) }
+        settleUnsettledTurns(through: audioTurn, interrupted: interrupting)
+        finishRealtimeTurn(interrupted: true)
     }
 
     /// Saves edits to the goal or material. Legacy replies use them next;
@@ -251,10 +290,7 @@ final class CallAgent {
     func noteRemoteSpeechStarted() {
         if config?.backend == .doubaoRealtime { return }
         guard phase.isActive else { return }
-        cancelReply()
-        // Synthesis can finish before the player's queued audio does.
-        // Every new remote utterance therefore interrupts that queue too.
-        onInterrupt?()
+        cancelReply(interrupting: true)
         phase = .listening
     }
 
@@ -274,8 +310,17 @@ final class CallAgent {
 
     /// The user started speaking: they have the floor.
     func noteLocalSpeech() {
-        guard phase.isActive else { return }
-        takeOver()
+        if phase.isActive {
+            takeOver()
+        } else if (phase == .handedOver || isFailed),
+                  !unsettledTurns.isEmpty || audioTurn > lastInterruptedTurn {
+            // After `hang_up = true` (`.handedOver`) or a partial TTS failure
+            // (`.failed`), agent audio may still be playing or queued behind
+            // draining user speech. Silence it without clearing `.failed` so
+            // muting or briefly intervening still allows `handBack()` to retry
+            // an unanswered question.
+            interruptPendingOutput()
+        }
     }
 
     /// Something the user said themselves, in the far end's language when
@@ -299,18 +344,20 @@ final class CallAgent {
 
     func takeOver() {
         guard config != nil else { return }
-        if config?.backend == .doubaoRealtime {
+        let isRealtime = config?.backend == .doubaoRealtime
+        if isRealtime {
             realtimeInput.install(nil)
             invalidateRealtimeOutput()
             realtime?.cancelResponse()
             realtime?.setMuted(true)
+        }
+        interruptPendingOutput()
+        if isRealtime {
             finishRealtimeTurn(interrupted: true)
             manualHistoryStart = history.last?.role == .user ? max(0, history.count - 1) : history.count
             manualBaseRecords = manualRecords
             manualCaptureActive = true
         }
-        cancelReply()
-        onInterrupt?()
         phase = .handedOver
     }
 
@@ -340,7 +387,7 @@ final class CallAgent {
         return false
     }
 
-    private func closeRealtime() {
+    private func detachRealtime() {
         realtimeEpoch &+= 1
         invalidateRealtimeOutput()
         realtimeInput.install(nil)
@@ -349,7 +396,6 @@ final class CallAgent {
         realtime = nil
         isRealtimeConnecting = false
         pendingRealtimeContext = []
-        finishRealtimeTurn(interrupted: true)
     }
 
     private func invalidateRealtimeOutput() {
@@ -365,7 +411,9 @@ final class CallAgent {
         }
         realtimeText = ""
         realtimePublished = nil
-        realtimeHeard = false
+        realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
+        realtimeAudioTurn = 0
+        realtimeAudioOpen = false
         realtimeCommitted = false
         realtimeResponseID = nil
         realtimeCanceledIDs = []
@@ -406,33 +454,46 @@ final class CallAgent {
             if phase != .handedOver { realtimeInput.install(realtime) }
         case .sourceSpeechStarted:
             guard phase != .handedOver else { return }
+            interruptPendingOutput()
             finishRealtimeTurn(interrupted: true)
-            if let id = realtimeResponseID { realtimeCanceledIDs.insert(id) }
             realtimeResponseID = nil
             realtimeText = ""
-            realtimeHeard = false
+            realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
+            realtimeAudioTurn = 0
             realtimeCommitted = false
             realtimeAcceptsOutput = true
-            onInterrupt?()
             phase = .listening
         case .sourceTranscript:
             guard phase != .handedOver, event.isFinal,
                   let text = event.text, !text.isEmpty else { return }
+            for entry in unsettledTurns where entry.state.withLock({ $0.heard }) {
+                settleTurn(entry.turnID, played: true)
+            }
             history.append(.init(role: .user, content: text))
             phase = .thinking
         case .responseText, .audio, .audioComplete, .responseDone:
             guard phase != .handedOver, realtimeAcceptsOutput,
                   event.responseID.map({ !realtimeCanceledIDs.contains($0) }) ?? true else { return }
             if let id = event.responseID, realtimeResponseID != id {
-                if realtimeResponseID != nil { finishRealtimeTurn(interrupted: true) }
+                if realtimeResponseID != nil {
+                    if !realtimeCommitted, realtimeAudioTurn != 0 {
+                        emitInterrupt(through: realtimeAudioTurn)
+                    }
+                    finishRealtimeTurn(interrupted: true, endOpenAudio: true)
+                } else if let prevMax = unsettledTurns.map(\.turnID).max() {
+                    emitInterrupt(through: prevMax)
+                    settleUnsettledTurns(through: prevMax, interrupted: true)
+                }
                 realtimeResponseID = id
                 realtimeText = ""
                 realtimePublished = nil
-                realtimeHeard = false
+                realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
+                realtimeAudioTurn = nextAudioTurn()
                 realtimeCommitted = false
             }
             switch event.kind {
             case .responseText:
+                guard !realtimeAudioState.withLock({ $0.dropped }) else { break }
                 if let text = event.text {
                     realtimeText = event.isFinal ? text : realtimeText + text
                     guard !realtimeText.isEmpty else { break }
@@ -444,51 +505,107 @@ final class CallAgent {
                 }
             case .audio:
                 if let audio = event.audio, !audio.isEmpty {
-                    realtimeHeard = true
+                    if realtimeAudioTurn == 0 {
+                        realtimeAudioTurn = nextAudioTurn()
+                        realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
+                    }
+                    let turnID = realtimeAudioTurn
+                    let stateLock = realtimeAudioState
+                    realtimeAudioOpen = true
                     phase = .speaking
-                    onAudio?(audio)
+                    if let playbackSink {
+                        let delivery = playbackSink.enqueue(audio, turnID) { [weak self] played in
+                            stateLock.withLock {
+                                if played { $0.heard = true } else { $0.dropped = true }
+                            }
+                            if !played, Thread.isMainThread {
+                                MainActor.assumeIsolated {
+                                    self?.handlePlaybackSettled(turnID: turnID, played: false)
+                                }
+                            } else {
+                                Task { @MainActor [weak self] in
+                                    self?.handlePlaybackSettled(turnID: turnID, played: played)
+                                }
+                            }
+                        }
+                        stateLock.withLock { state in
+                            switch delivery {
+                            case .played: state.heard = true
+                            case .queued: state.queued = true
+                            case .rejected: break
+                            }
+                        }
+                    } else {
+                        stateLock.withLock { $0.heard = true }
+                        onAudio?(audio)
+                    }
                 }
             case .audioComplete:
-                onSpeechEnd?()
+                realtimeAudioOpen = false
+                emitSpeechEnd(turn: realtimeAudioTurn)
             case .responseDone:
-                finishRealtimeTurn(interrupted: false)
+                finishRealtimeTurn(interrupted: false, endOpenAudio: true)
                 phase = .listening
             default: break
             }
         case .interrupted:
             guard phase != .handedOver else { return }
+            interruptPendingOutput()
             finishRealtimeTurn(interrupted: true)
-            onInterrupt?()
             phase = .listening
         case .failed:
-            finishRealtimeTurn(interrupted: true)
             invalidateRealtimeOutput()
             realtimeInput.install(nil)
             isRealtimeConnecting = false
-            onInterrupt?()
+            interruptPendingOutput()
+            finishRealtimeTurn(interrupted: true)
             phase = .failed(event.text ?? "Doubao realtime session failed")
         case .closed:
-            finishRealtimeTurn(interrupted: true)
             invalidateRealtimeOutput()
             realtimeInput.install(nil)
             isRealtimeConnecting = false
-            onInterrupt?()
+            interruptPendingOutput()
+            finishRealtimeTurn(interrupted: true)
             phase = .failed("Doubao realtime session closed")
         case .other:
             break
         }
     }
 
-    private func finishRealtimeTurn(interrupted: Bool) {
+    private func finishRealtimeTurn(interrupted: Bool, endOpenAudio: Bool = false) {
+        let turnID = realtimeAudioTurn
+        if let id = realtimeResponseID { realtimeCanceledIDs.insert(id) }
+        if realtimeAudioOpen {
+            realtimeAudioOpen = false
+            if endOpenAudio { emitSpeechEnd(turn: turnID) }
+        }
         if let turn = realtimePublished, !realtimeCommitted {
-            if realtimeHeard, !turn.say.isEmpty {
-                history.append(.init(role: .assistant, content: turn.say))
-                realtimeCommitted = true
+            let state = realtimeAudioState.withLock { $0 }
+            if state.heard {
+                if !turn.say.isEmpty {
+                    history.append(.init(role: .assistant, content: turn.say))
+                    realtimeCommitted = true
+                }
+            } else if !interrupted, state.queued, !state.dropped {
+                unsettledTurns.append(.init(
+                    turnID: turnID, turn: turn, historyIndex: nil, state: realtimeAudioState
+                ))
+                realtimePublished = nil
+                realtimeResponseID = nil
+                realtimeAudioTurn = 0
+                realtimeCommitted = false
+                return
             } else {
                 onTurnWithdrawn?(turn)
+                realtimePublished = nil
             }
         }
-        if interrupted { realtimePublished = nil }
+        if interrupted || realtimeCommitted {
+            realtimePublished = nil
+            realtimeAudioTurn = 0
+            realtimeCommitted = false
+        }
+        realtimeResponseID = nil
     }
 
     /// The protocol only accepts complete QA pairs. A trailing unanswered
@@ -580,22 +697,96 @@ final class CallAgent {
 
     // MARK: - replying
 
-    private func cancelReply() {
+    private func nextAudioTurn() -> Int {
+        audioTurn &+= 1
+        return audioTurn
+    }
+
+    private func emitInterrupt(through turn: Int) {
+        lastInterruptedTurn = max(lastInterruptedTurn, turn)
+        if let playbackSink {
+            playbackSink.interrupt(turn)
+        } else {
+            onInterrupt?()
+        }
+    }
+
+    private func emitSpeechEnd(turn: Int) {
+        if let playbackSink {
+            playbackSink.endTurn(turn)
+        } else {
+            onSpeechEnd?()
+        }
+    }
+
+    private func freezeReply() -> Int? {
         generation &+= 1
         replyTask?.cancel()
         replyTask = nil
-        if let pending = pendingTurn {
-            pendingTurn = nil
-            let heard = pending.audio.withLock { state in
-                state.active = false
-                return state.heard
+        guard let active = activeReplyAudio else { return nil }
+        activeReplyAudio = nil
+        active.state.withLock { $0.active = false }
+        return active.turnID
+    }
+
+    private func settleTurn(_ turnID: Int, played: Bool) {
+        guard let position = unsettledTurns.firstIndex(where: { $0.turnID == turnID }) else { return }
+        let entry = unsettledTurns.remove(at: position)
+        if played {
+            if entry.historyIndex == nil, !entry.turn.say.isEmpty {
+                history.append(.init(role: .assistant, content: entry.turn.say))
             }
-            if !heard { withdraw(pending.turn, at: pending.index) }
+        } else if let index = entry.historyIndex {
+            withdraw(entry.turn, at: index)
+        } else {
+            onTurnWithdrawn?(entry.turn)
+        }
+    }
+
+    private func handlePlaybackSettled(turnID: Int, played: Bool) {
+        if unsettledTurns.contains(where: { $0.turnID == turnID }) {
+            settleTurn(turnID, played: played)
+            return
+        }
+        if !played, turnID == realtimeAudioTurn, let turn = realtimePublished,
+           !realtimeCommitted, !realtimeAudioState.withLock({ $0.heard }) {
+            onTurnWithdrawn?(turn)
+            realtimePublished = nil
+        }
+    }
+
+    private func settleUnsettledTurns(through turnLimit: Int, interrupted: Bool) {
+        let candidates = unsettledTurns.filter { $0.turnID <= turnLimit }
+        for entry in candidates {
+            let state = entry.state.withLock { $0 }
+            if state.heard {
+                settleTurn(entry.turnID, played: true)
+            } else if interrupted || !state.queued || state.dropped {
+                settleTurn(entry.turnID, played: false)
+            }
+        }
+    }
+
+    private func interruptPendingOutput(through turnLimit: Int? = nil) {
+        let frozen = freezeReply()
+        let limit = max(turnLimit ?? audioTurn, frozen ?? 0)
+        emitInterrupt(through: limit)
+        settleUnsettledTurns(through: limit, interrupted: true)
+    }
+
+    private func cancelReply(interrupting: Bool = false) {
+        let frozen = freezeReply()
+        if interrupting {
+            let limit = max(audioTurn, frozen ?? 0)
+            emitInterrupt(through: limit)
+            settleUnsettledTurns(through: limit, interrupted: true)
+        } else if let frozen {
+            settleUnsettledTurns(through: frozen, interrupted: false)
         }
     }
 
     private func scheduleReply(after delay: Duration) {
-        cancelReply()
+        if replyTask != nil { cancelReply() } else { generation &+= 1 }
         let expected = generation
         let sleep = services.sleep
         replyTask = Task { [weak self] in
@@ -643,17 +834,44 @@ final class CallAgent {
         onTurn?(turn)
         phase = .speaking
 
+        let playbackSink = self.playbackSink
         let onAudio = self.onAudio
+        let turnID = nextAudioTurn()
         let audioState = OSAllocatedUnfairLock(initialState: AudioState())
-        pendingTurn = (turn, turnIndex, audioState)
+        unsettledTurns.append(.init(turnID: turnID, turn: turn, historyIndex: turnIndex, state: audioState))
+        activeReplyAudio = (turnID, audioState)
         var failure: (any Error)?
         do {
             try await services.synthesize(
                 turn.say, config.speakerID, Self.synthesisLanguage(config.theirLanguage), config.speech
-            ) { pcm in
-                audioState.withLock { state in
-                    guard state.active else { return }
-                    state.heard = true
+            ) { [weak self] pcm in
+                // Release `audioState` before entering `playbackSink.enqueue` so
+                // synchronous promotion callbacks never recursively lock it.
+                guard audioState.withLock({ $0.active }) else { return }
+                if let playbackSink {
+                    let delivery = playbackSink.enqueue(pcm, turnID) { [weak self] played in
+                        audioState.withLock {
+                            if played { $0.heard = true } else { $0.dropped = true }
+                        }
+                        if !played, Thread.isMainThread {
+                            MainActor.assumeIsolated {
+                                self?.handlePlaybackSettled(turnID: turnID, played: false)
+                            }
+                        } else {
+                            Task { @MainActor [weak self] in
+                                self?.handlePlaybackSettled(turnID: turnID, played: played)
+                            }
+                        }
+                    }
+                    audioState.withLock { state in
+                        switch delivery {
+                        case .played: state.heard = true
+                        case .queued: state.queued = true
+                        case .rejected: break
+                        }
+                    }
+                } else {
+                    audioState.withLock { $0.heard = true }
                     onAudio?(pcm)
                 }
             }
@@ -663,21 +881,25 @@ final class CallAgent {
         // A canceled provider may still return. It cannot mutate the history
         // or callbacks belonging to the next reply or rebuilt conversation.
         guard generation == expected else { return }
-        pendingTurn = nil
-        let heard = audioState.withLock { state in
+        if activeReplyAudio?.turnID == turnID { activeReplyAudio = nil }
+        let outcome = audioState.withLock { state -> (heard: Bool, queued: Bool, dropped: Bool) in
             state.active = false
-            return state.heard
+            return (state.heard, state.queued, state.dropped)
         }
-        // Once any of it played, the far end heard it — part of a reply is
-        // still something we said. Before that, it was never said at all.
-        if !heard { withdraw(turn, at: turnIndex) }
+        if outcome.heard {
+            settleTurn(turnID, played: true)
+        } else if !outcome.queued || outcome.dropped {
+            settleTurn(turnID, played: false)
+        }
         if let failure {
+            // Close the agent's playback turn so partial audio drains cleanly.
+            if outcome.heard || (outcome.queued && !outcome.dropped) { emitSpeechEnd(turn: turnID) }
             BridgeLog.socket.error("agent speech failed: \(failure.localizedDescription)")
             replyTask = nil
             phase = .failed(failure.localizedDescription)
             return
         }
-        onSpeechEnd?()
+        emitSpeechEnd(turn: turnID)
         replyTask = nil
         phase = turn.hangsUp ? .handedOver : .listening
         if phase == .listening, !unanswered.isEmpty { scheduleReply(after: replyDelay) }
@@ -688,6 +910,11 @@ final class CallAgent {
               history[index].content == turn.say else { return }
         history.remove(at: index)
         if let last = lastLocal, last.index > index { lastLocal = (last.utterance, last.index - 1) }
+        for i in unsettledTurns.indices {
+            if let tracked = unsettledTurns[i].historyIndex, tracked > index {
+                unsettledTurns[i].historyIndex = tracked - 1
+            }
+        }
         onTurnWithdrawn?(turn)
     }
 
