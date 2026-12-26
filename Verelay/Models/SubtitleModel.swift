@@ -159,9 +159,9 @@ final class SubtitleModel {
             requestSpeechIfUnmuted(.local, gain: gain)
             // Muted, the agent would go on answering into silence: muting
             // the far end's output is taking the call over.
-            if gain == 0, agent.phase.isActive {
-                agent.takeOver()
-                audioNotice = t("agent.outputMuted")
+            if gain == 0 {
+                if agent.phase.isActive { audioNotice = t("agent.outputMuted") }
+                agent.noteLocalSpeech()
             }
         }
     }
@@ -228,7 +228,7 @@ final class SubtitleModel {
         applyLocalVolumes()
         // The agent recognises us taking the floor from the transcript,
         // which this speech never gets.
-        if holds, agent.phase.isActive { agent.takeOver() }
+        if holds { agent.noteLocalSpeech() }
     }
 
     private func registerHoldShortcut() {
@@ -1163,10 +1163,17 @@ final class SubtitleModel {
             voice: voice,
             diagnosticLabel: direction.rawValue
         )
+        let batcher = makeEventBatcher(direction: direction)
+        eventBatchers[direction] = batcher
+        client.onEvent = { [weak batcher] event in batcher?.submit(event) }
+        return client
+    }
+
+    private func makeEventBatcher(direction: Direction) -> TranslationEventBatcher {
         let generation = sessionGeneration
         let playback = playbackPath(for: direction)
         let playbackToken = playback.token
-        let batcher = TranslationEventBatcher(
+        return TranslationEventBatcher(
             label: "com.ikuyu.verelay.events.\(direction.rawValue)"
         ) { [weak self] events in
             Task { @MainActor [weak self] in
@@ -1178,9 +1185,6 @@ final class SubtitleModel {
         } audioEvent: { [weak playback] event in
             playback?.audioEvent(event, token: playbackToken)
         }
-        eventBatchers[direction] = batcher
-        client.onEvent = { [weak batcher] event in batcher?.submit(event) }
-        return client
     }
 
     private nonisolated func playbackPath(
@@ -1410,11 +1414,23 @@ extension SubtitleModel {
         let speaker = speech.agentSpeakerID
 
         let playback = localPlaybackPath
+        let playbackToken = playback.token
         // The player's queue hook records what it is handed, so the agent's
         // speech lands in the session recording without recording it here.
-        agent.onAudio = { pcm in playback.enqueue(pcm) }
-        agent.onSpeechEnd = { playback.audioEvent(.audioComplete) }
-        agent.onInterrupt = { playback.interrupt() }
+        agent.onAudio = nil
+        agent.onSpeechEnd = nil
+        agent.onInterrupt = nil
+        agent.playbackSink = .init(
+            enqueue: { pcm, turn, onSettled in
+                playback.enqueueAgentAudio(pcm, turn: turn, token: playbackToken, onSettled: onSettled)
+            },
+            endTurn: { turn in
+                playback.agentSpeechEnded(turn: turn, token: playbackToken)
+            },
+            interrupt: { throughTurn in
+                playback.interruptAgent(through: throughTurn, token: playbackToken)
+            }
+        )
         agent.onTurn = { [weak self] turn in
             guard let self else { return }
             self.board.appendAgentTurn(turn)
@@ -1465,12 +1481,20 @@ extension SubtitleModel {
         player: TranslationPlayer? = nil, resuming: Bool = false
     ) async {
         localPlaybackPath.install(player)
+        canHoldOriginal = player != nil && mode == .translate
         await beginAgentIfRequested(credentials: .doubao(speech), localRouteReady: true,
                                     resuming: resuming, loadCredentials: { (chat, speech) })
     }
 
     func observeForAgentForTesting(_ event: TranslationEvent, from direction: Direction) {
         observeForAgent(event, from: direction)
+    }
+
+    /// Builds the production local `TranslationEventBatcher` wired to
+    /// `localPlaybackPath` and `handle(_:from: .local)` so tests exercise the
+    /// exact batching/audio split without a live socket.
+    func makeLocalEventBatcherForTesting() -> TranslationEventBatcher {
+        makeEventBatcher(direction: .local)
     }
 
     func feedAgentAudioForTesting(_ buffer: AVAudioPCMBuffer) {

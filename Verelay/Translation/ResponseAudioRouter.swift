@@ -2,9 +2,38 @@ import Foundation
 
 /// Streams the first response immediately. Interleaved later responses wait
 /// until its audio is complete and actually drained, so PCM never interleaves.
+///
+/// Also enforces strict single-owner playback on the shared local output ring
+/// between user translation audio and AI agent speech on one serial queue:
+/// user translation immediately preempts active agent playback, while agent
+/// speech arriving while user translation is still playing waits in
+/// `pendingAgent` rather than mixing owners in `TranslationPlayer`. Each
+/// deferred agent turn settles once — `true` when accepted by the player or
+/// `false` if retired/discarded/rejected before any frame plays — and
+/// settlement callbacks always fire outside `queue.sync` to prevent recursive
+/// locking or lock-order inversion with `CallAgent`.
 nonisolated final class ResponseAudioRouter: @unchecked Sendable {
+    private enum LaneOwner { case none, translation, agent }
+    private struct PendingAgentTurn {
+        let turn: Int
+        var chunks: [Data]
+        var bytes: Int
+        var closed: Bool
+        var onSettled: (@Sendable (Bool) -> Void)?
+    }
+    private typealias DropCallback = @Sendable (Bool) -> Void
+
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.response-audio")
     private weak var player: TranslationPlayer?
+    private var owner: LaneOwner = .none
+    private var unidentifiedOpen = false
+    private var suppressUnidentified = false
+    private var activeAgentTurn: Int?
+    private var settledPlayedTurn = 0
+    private var suppressedAgentTurn = 0
+    private var retiredAgentTurn = 0
+    private var pendingAgent: [PendingAgentTurn] = []
+    private var pendingAgentBytes = 0
     private var active: String?
     private var order: [String] = []
     private var pending: [String: [Data]] = [:]
@@ -22,35 +51,47 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
         let upstream = player.onPlaybackChange
         player.onPlaybackChange = { [weak self] playing in
             upstream?(playing)
-            if !playing { self?.queue.async { [weak self] in self?.advanceIfDrained() } }
+            if !playing {
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    let drops = self.advanceIfDrained()
+                    Self.fireDrops(drops)
+                }
+            }
         }
     }
 
     func accept(_ identity: TranslationEvent.Identity, event: TranslationEvent) {
-        queue.sync {
+        let drops: [DropCallback] = queue.sync {
             if case .itemLinked(let output, let source) = event {
                 if outputSources.count >= 2048 { outputSources.removeAll() }
                 outputSources[identity.streamID + "/" + output] = identity.streamID + "/" + source
-                return
+                return []
             }
             if case .speechStopped = event, let source = identity.itemID {
                 if sourceStops.count >= 2048 { sourceStops.removeAll() }
                 sourceStops[identity.streamID + "/" + source] = .now
-                return
+                return []
             }
-            guard let id = identity.responseID ?? identity.itemID else { return }
+            guard let id = identity.responseID ?? identity.itemID else { return [] }
             let key = identity.streamID + "/" + id
-            guard !retired.contains(key) else { return }
+            guard !retired.contains(key) else { return [] }
             switch event {
             case .responseOpened:
                 if active != key, pending[key] == nil {
                     order.append(key)
                     pending[key] = []
                 }
-                advanceIfDrained()
+                return advanceIfDrained()
             case .audio(let data):
-                guard !ended.contains(key) else { return }
-                if reported.insert(key).inserted, let output = identity.itemID,
+                guard !ended.contains(key) else { return [] }
+                advanceTranslationResponses()
+                // Detect a brand-new response by first PCM arrival, not by
+                // `active`/`pending` membership — `.responseOpened` already
+                // registers `key` before any audio arrives.
+                let isFirstAudio = reported.insert(key).inserted
+                var drops = claimForUserTranslation(isNewSentence: isFirstAudio)
+                if isFirstAudio, let output = identity.itemID,
                    let source = outputSources[identity.streamID + "/" + output],
                    let stopped = sourceStops[source] {
                     BridgeLog.audio.notice(
@@ -65,8 +106,8 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                         if retired.insert(key).inserted { retiredOrder.append(key) }
                     } else { discard(key) }
                     player?.onWarning?("audio.backlog")
-                    advanceIfDrained()
-                    return
+                    drops += advanceIfDrained()
+                    return drops
                 }
                 if active == nil { active = key; player?.responseEnded() }
                 if active == key { player?.enqueue(data) }
@@ -75,10 +116,11 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                     pending[key, default: []].append(data)
                     pendingBytes += data.count
                 }
+                return drops
             case .audioComplete:
-                guard active == key || pending[key] != nil else { discard(key); return }
+                guard active == key || pending[key] != nil else { discard(key); return [] }
                 ended.insert(key)
-                advanceIfDrained()
+                return advanceIfDrained()
             case .responseFinished(let status):
                 if status != "completed" {
                     if active == key {
@@ -89,23 +131,226 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                     discard(key)
                 } else if active == key || pending[key] != nil { ended.insert(key) }
                 else { discard(key) }
-                advanceIfDrained()
-            default: break
+                return advanceIfDrained()
+            default: return []
+            }
+        }
+        Self.fireDrops(drops)
+    }
+
+    /// Streams un-identified translation audio (e.g. Doubao) directly into the
+    /// player so consecutive sentences keep continuous catch-up speed scaling.
+    func enqueueUnidentified(_ data: Data) {
+        let drops: [DropCallback] = queue.sync {
+            guard !suppressUnidentified else { return [] }
+            let startingSentence = !unidentifiedOpen
+            let drops = claimForUserTranslation(isNewSentence: startingSentence)
+            if startingSentence, active == nil {
+                player?.responseEnded()
+            }
+            unidentifiedOpen = true
+            player?.enqueue(data)
+            return drops
+        }
+        Self.fireDrops(drops)
+    }
+
+    /// Ends any open translation audio (un-identified sentence or in-flight
+    /// identified responses from a disconnected/finished stream) without
+    /// flushing already-queued user PCM, allowing queued AI speech to follow
+    /// once the player drains.
+    func translationStreamEnded() {
+        let drops: [DropCallback] = queue.sync {
+            unidentifiedOpen = false
+            suppressUnidentified = false
+            if let active { ended.insert(active) }
+            for key in order { ended.insert(key) }
+            guard owner == .translation else { return [] }
+            player?.responseEnded()
+            return advanceIfDrained()
+        }
+        Self.fireDrops(drops)
+    }
+
+    /// Enqueues AI agent speech for `turn`, returning `.played` if accepted now,
+    /// `.queued` if deferred in `pendingAgent` while user translation drains
+    /// (invoking `onSettled` once promoted or dropped), or `.rejected` if
+    /// retired, over budget, or rejected by the player.
+    func enqueueAgentAudio(
+        _ data: Data,
+        turn: Int,
+        onSettled: @escaping @Sendable (Bool) -> Void
+    ) -> CallAgent.AudioDelivery {
+        let (delivery, drops): (CallAgent.AudioDelivery, [DropCallback]) = queue.sync {
+            guard turn > retiredAgentTurn, turn > suppressedAgentTurn else { return (.rejected, []) }
+            let drops = advanceIfDrained()
+            // `advanceIfDrained()` already cleared `.translation` if the player
+            // had drained; checking `owner` directly avoids a second `isPlaying`
+            // read that could let chunk 2 overtake a still-pending chunk 1.
+            if owner == .translation {
+                if let index = pendingAgent.firstIndex(where: { $0.turn == turn }) {
+                    guard pendingAgentBytes + data.count <= Self.budget else {
+                        suppressedAgentTurn = max(suppressedAgentTurn, turn)
+                        player?.onWarning?("audio.backlog")
+                        return (.rejected, drops)
+                    }
+                    pendingAgent[index].chunks.append(data)
+                    pendingAgent[index].bytes += data.count
+                    pendingAgentBytes += data.count
+                    return (.queued, drops)
+                }
+                guard pendingAgentBytes + data.count <= Self.budget else {
+                    suppressedAgentTurn = max(suppressedAgentTurn, turn)
+                    player?.onWarning?("audio.backlog")
+                    return (.rejected, drops)
+                }
+                pendingAgent.append(.init(
+                    turn: turn, chunks: [data], bytes: data.count,
+                    closed: false, onSettled: onSettled
+                ))
+                pendingAgentBytes += data.count
+                return (.queued, drops)
+            }
+            if owner != .agent || activeAgentTurn != turn {
+                player?.responseEnded()
+                owner = .agent
+                activeAgentTurn = turn
+            }
+            let played = player?.enqueue(data) == true
+            if played, turn > settledPlayedTurn {
+                // Mark heard before releasing `queue` so a concurrent
+                // `interruptAgent(through:)` serialized behind us sees `heard`.
+                settledPlayedTurn = turn
+                onSettled(true)
+            }
+            return (played ? .played : .rejected, drops)
+        }
+        Self.fireDrops(drops)
+        return delivery
+    }
+
+    func agentSpeechEnded(turn: Int? = nil) {
+        queue.sync {
+            if let turn, let index = pendingAgent.firstIndex(where: { $0.turn == turn }) {
+                pendingAgent[index].closed = true
+                return
+            }
+            if turn == nil || activeAgentTurn == turn {
+                activeAgentTurn = nil
+                if owner == .agent {
+                    player?.responseEnded()
+                    if player?.isPlaying != true { owner = .none }
+                }
             }
         }
     }
 
+    /// Global Skip Translation: interrupts every source on this lane without
+    /// un-retiring already preempted agent turns, settling any dropped deferred
+    /// agent turns as unheard.
     func interrupt() {
-        queue.sync {
-            if let active { discard(active) }
-            for key in order { discard(key) }
-            active = nil
+        let drops: [DropCallback] = queue.sync {
+            clearTranslationResponses()
+            let drops = retireAgentTurns(through: nil)
+            if unidentifiedOpen { suppressUnidentified = true }
+            owner = .none
             player?.flush()
             player?.responseEnded()
+            return drops
         }
+        Self.fireDrops(drops)
     }
 
-    private func advanceIfDrained() {
+    /// Interrupts only AI agent playback and queued agent turns up to `turn`
+    /// (or all agent turns when `nil`), preserving any active or draining user
+    /// translation audio.
+    func interruptAgent(through turn: Int? = nil) {
+        let drops: [DropCallback] = queue.sync {
+            let target = turn.map { max(retiredAgentTurn, $0) }
+            let drops = retireAgentTurns(through: target)
+            guard owner == .agent else { return drops }
+            if let target, let active = activeAgentTurn, active > target {
+                return drops
+            }
+            BridgeLog.audio.notice("interrupting agent playback")
+            owner = .none
+            activeAgentTurn = nil
+            player?.flush()
+            player?.responseEnded()
+            return drops
+        }
+        Self.fireDrops(drops)
+    }
+
+    /// Interrupts only translation streams (on translation socket reconnect),
+    /// preserving any ongoing AI agent speech on the shared local lane.
+    func interruptTranslation() {
+        let drops: [DropCallback] = queue.sync {
+            clearTranslationResponses()
+            unidentifiedOpen = false
+            suppressUnidentified = false
+            guard owner == .translation else { return [] }
+            BridgeLog.audio.notice("interrupting translation playback for stream restart")
+            owner = .none
+            player?.flush()
+            player?.responseEnded()
+            return promotePendingAgentIfIdle()
+        }
+        Self.fireDrops(drops)
+    }
+
+    private func claimForUserTranslation(isNewSentence: Bool) -> [DropCallback] {
+        var drops: [DropCallback] = []
+        if owner == .agent {
+            BridgeLog.audio.notice("preempting agent playback for user translation")
+            player?.flush()
+            player?.responseEnded()
+            drops = retireAgentTurns(through: nil)
+        } else if isNewSentence, !pendingAgent.isEmpty {
+            // A fresh user utterance supersedes any AI reply still waiting
+            // behind previous draining audio; trailing chunks of an already-open
+            // pre-handback sentence do not retire queued post-handback replies.
+            BridgeLog.audio.notice("retiring queued agent speech for new user translation")
+            drops = retireAgentTurns(through: nil)
+        }
+        owner = .translation
+        return drops
+    }
+
+    private func clearTranslationResponses() {
+        if let active { discard(active) }
+        for key in order { discard(key) }
+        active = nil
+    }
+
+    private func retireAgentTurns(through target: Int?) -> [DropCallback] {
+        if let target {
+            retiredAgentTurn = max(retiredAgentTurn, target)
+            if let active = activeAgentTurn, active <= target {
+                activeAgentTurn = nil
+            }
+        } else if let active = activeAgentTurn {
+            retiredAgentTurn = max(retiredAgentTurn, active)
+            activeAgentTurn = nil
+        }
+        var drops: [DropCallback] = []
+        var kept: [PendingAgentTurn] = []
+        var keptBytes = 0
+        for entry in pendingAgent {
+            if target == nil || entry.turn <= target! {
+                retiredAgentTurn = max(retiredAgentTurn, entry.turn)
+                if let cb = entry.onSettled { drops.append(cb) }
+            } else {
+                kept.append(entry)
+                keptBytes += entry.bytes
+            }
+        }
+        pendingAgent = kept
+        pendingAgentBytes = keptBytes
+        return drops
+    }
+
+    private func advanceTranslationResponses() {
         if let active {
             guard ended.contains(active), player?.isPlaying != true else { return }
             discard(active)
@@ -126,6 +371,62 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
         }
     }
 
+    private func promotePendingAgentIfIdle() -> [DropCallback] {
+        guard owner != .translation || (active == nil && order.isEmpty && !unidentifiedOpen),
+              player?.isPlaying != true else { return [] }
+        let queued = pendingAgent
+        pendingAgent.removeAll()
+        pendingAgentBytes = 0
+        var drops: [DropCallback] = []
+        var valid: [PendingAgentTurn] = []
+        for entry in queued {
+            if entry.turn > retiredAgentTurn {
+                valid.append(entry)
+            } else if let cb = entry.onSettled {
+                drops.append(cb)
+            }
+        }
+        guard !valid.isEmpty else {
+            if owner == .translation || (owner == .agent && activeAgentTurn == nil) {
+                owner = .none
+            }
+            return drops
+        }
+        owner = .agent
+        var anyPlayed = false
+        for entry in valid {
+            player?.responseEnded()
+            var turnPlayed = false
+            for chunk in entry.chunks {
+                if player?.enqueue(chunk) == true { turnPlayed = true }
+            }
+            if turnPlayed { anyPlayed = true }
+            if entry.closed {
+                player?.responseEnded()
+                activeAgentTurn = nil
+            } else {
+                activeAgentTurn = entry.turn
+            }
+            if turnPlayed {
+                if entry.turn > settledPlayedTurn {
+                    settledPlayedTurn = entry.turn
+                    entry.onSettled?(true)
+                }
+            } else if let cb = entry.onSettled {
+                drops.append(cb)
+            }
+        }
+        if !anyPlayed, activeAgentTurn == nil, player?.isPlaying != true {
+            owner = .none
+        }
+        return drops
+    }
+
+    private func advanceIfDrained() -> [DropCallback] {
+        advanceTranslationResponses()
+        return promotePendingAgentIfIdle()
+    }
+
     private func discard(_ key: String) {
         pendingBytes -= (pending.removeValue(forKey: key) ?? []).reduce(0) { $0 + $1.count }
         order.removeAll { $0 == key }
@@ -133,6 +434,10 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
         reported.remove(key)
         if retired.insert(key).inserted { retiredOrder.append(key) }
         while retiredOrder.count > 4096 { retired.remove(retiredOrder.removeFirst()) }
+    }
+
+    private static func fireDrops(_ drops: [DropCallback]) {
+        for callback in drops { callback(false) }
     }
 
     var activeResponseForTesting: String? { queue.sync { active } }

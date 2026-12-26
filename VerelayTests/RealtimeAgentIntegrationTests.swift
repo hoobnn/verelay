@@ -4,7 +4,7 @@ import os
 import Testing
 @testable import Verelay
 
-private nonisolated final class RealtimeAgentFixture: CallAgentRealtimeSession, @unchecked Sendable {
+nonisolated final class RealtimeAgentFixture: CallAgentRealtimeSession, @unchecked Sendable {
     struct State {
         var callback: (@Sendable (DoubaoRealtimeClient.Event) -> Void)?
         var audio = Data()

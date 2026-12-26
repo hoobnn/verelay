@@ -101,12 +101,34 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         if previous !== player { previous?.stop() }
     }
 
-    func enqueue(_ data: Data, token: Int? = nil) {
+    private func router(for token: Int?) -> ResponseAudioRouter? {
         lock.lock()
-        guard token == nil || token == generation else { lock.unlock(); return }
-        let player = self.player
-        lock.unlock()
-        player?.enqueue(data)
+        defer { lock.unlock() }
+        guard token == nil || token == generation else { return nil }
+        return responseRouter
+    }
+
+    func enqueue(_ data: Data, token: Int? = nil) {
+        router(for: token)?.enqueueUnidentified(data)
+    }
+
+    func enqueueAgentAudio(
+        _ data: Data,
+        turn: Int,
+        token: Int? = nil,
+        onSettled: @escaping @Sendable (Bool) -> Void
+    ) -> CallAgent.AudioDelivery {
+        router(for: token)?.enqueueAgentAudio(
+            data, turn: turn, onSettled: onSettled
+        ) ?? .rejected
+    }
+
+    func agentSpeechEnded(turn: Int? = nil, token: Int? = nil) {
+        router(for: token)?.agentSpeechEnded(turn: turn)
+    }
+
+    func interruptAgent(through turn: Int? = nil, token: Int? = nil) {
+        router(for: token)?.interruptAgent(through: turn)
     }
 
     func setVolumes(original: Float, translation: Float, holdsTranslation: Bool = false) {
@@ -139,9 +161,12 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
             return
         }
         switch event {
-        case .audioComplete, .sessionReady: player?.responseEnded()
-        case .streamStarted: router?.interrupt()
-        case .speechStopped: player?.speechStopped()
+        case .audioComplete, .sessionReady, .failed, .finished:
+            router?.translationStreamEnded()
+        case .streamStarted:
+            router?.interruptTranslation()
+        case .speechStopped:
+            player?.speechStopped()
         default: break
         }
     }

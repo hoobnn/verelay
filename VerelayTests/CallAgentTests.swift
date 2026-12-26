@@ -145,6 +145,1343 @@ struct CallAgentTests {
         #expect(model.agent.phase == .handedOver)
         model.agent.end()
     }
+
+    private func pcmChunk(seconds: Double, byte: UInt8 = 0x01) -> Data {
+        Data(repeating: byte, count: Int(seconds * 24_000) * 2)
+    }
+
+    private func waitUntilMain(
+        timeout: Duration = .seconds(3),
+        _ condition: () -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if condition() { return true }
+            do {
+                try await clock.sleep(for: .milliseconds(10))
+            } catch {
+                return condition()
+            }
+        }
+        return condition()
+    }
+
+    private func setupAgentModel(
+        agent: CallAgent? = nil,
+        backend: CallAgent.Backend = .chatAndTTS,
+        player: TranslationPlayer
+    ) async -> SubtitleModel {
+        let resolvedAgent = agent ?? CallAgent()
+        var created: SubtitleModel!
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel(agent: resolvedAgent)
+            model.agentEnabled = true
+            model.agentBackend = backend
+            model.myLanguage = "zh"
+            model.theirLanguage = "en"
+            model.beginForTesting()
+            created = model
+        }
+        await created.beginAgentForTesting(
+            chat: .init(apiKey: "k", model: "m"),
+            speech: .init(appID: "", accessToken: "t"),
+            player: player
+        )
+        return created
+    }
+
+    /// Real `.doubaoRealtime` backend + real `TranslationEventBatcher`:
+    /// identified audio bypasses the 16 ms text batcher, so `takeOver()` runs
+    /// after chunk 1 opens the user's response and must neither flush nor
+    /// retire it.
+    @Test func userTakeoverPreservesFirstIdentifiedTranslationSentence() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+        #expect(model.agent.phase == .listening)
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "local-stream", responseID: "resp-1")
+        let chunk1 = pcmChunk(seconds: 0.1, byte: 0x11)
+        let chunk2 = pcmChunk(seconds: 0.1, byte: 0x22)
+
+        batcher.submit(.identified(id, .responseOpened))
+        batcher.submit(.identified(id, .audio(chunk1)))
+        batcher.submit(.identified(id, .transcriptDelta("我")))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+        batcher.submit(.identified(id, .audio(chunk2)))
+        batcher.submit(.identified(id, .audioComplete))
+
+        #expect(player.isPlaying)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+        #expect(queued.withLock { $0 } == [chunk1, chunk2])
+    }
+
+    /// Real `.doubaoRealtime` + identified stream: if AI already published text
+    /// but its *first* audio chunk arrives *after* user chunk 1 and *before*
+    /// batched takeover fires, AI's chunk must be deferred (not overwrite
+    /// player ownership), discarded on takeover, and the unheard AI turn withdrawn.
+    @Test func userTakeoverPreservesFirstSentenceWhenAgentFirstChunkArrivesLate() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        // Agent starts a reply (text published, no audio emitted yet).
+        realtime.emit(.responseText, text: "Sure, one moment.", final: true, response: "rt-1")
+        try #require(await waitUntilMain { model.agent.phase == .speaking })
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "local-stream", responseID: "resp-1")
+        let userChunk1 = pcmChunk(seconds: 0.1, byte: 0x11)
+        let aiFirstChunk = pcmChunk(seconds: 0.1, byte: 0xAB)
+        let userChunk2 = pcmChunk(seconds: 0.1, byte: 0x22)
+
+        batcher.submit(.identified(id, .responseOpened))
+        batcher.submit(.identified(id, .audio(userChunk1)))
+        // AI's first audio chunk arrives while userChunk1 is already playing.
+        // Follow with a text update so waiting for it on MainActor proves
+        // `aiFirstChunk` was already delivered before takeover fires.
+        realtime.emit(.audio, audio: aiFirstChunk, response: "rt-1")
+        realtime.emit(.responseText, text: "Sure, one moment. Still here.", final: true, response: "rt-1")
+        try #require(await waitUntilMain {
+            model.entries.contains { $0.translation == "Sure, one moment. Still here." }
+        })
+
+        batcher.submit(.identified(id, .transcriptDelta("我")))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+        batcher.submit(.identified(id, .audio(userChunk2)))
+        batcher.submit(.identified(id, .audioComplete))
+
+        #expect(player.isPlaying)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+        #expect(queued.withLock { $0 } == [userChunk1, userChunk2])
+        #expect(!model.agent.historyForTesting.contains { $0.content.contains("Sure, one moment.") })
+        #expect(!model.entries.contains { $0.translation.contains("Sure, one moment.") })
+    }
+
+    /// Real `.chatAndTTS` backend + real `TranslationEventBatcher` for
+    /// un-identified Doubao translation audio: automatic takeover must not
+    /// flush the user's own first chunk.
+    @Test func userTakeoverPreservesUnidentifiedTranslationSentence() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let model = await setupAgentModel(backend: .chatAndTTS, player: player)
+        defer { model.stop() }
+        #expect(model.agent.phase == .listening)
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let chunk1 = pcmChunk(seconds: 0.1, byte: 0x33)
+        let chunk2 = pcmChunk(seconds: 0.1, byte: 0x44)
+
+        batcher.submit(.audio(chunk1))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+        batcher.submit(.audio(chunk2))
+        batcher.submit(.audioComplete)
+
+        #expect(player.isPlaying)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+        #expect(queued.withLock { $0 } == [chunk1, chunk2])
+    }
+
+    /// Active barge-in while the AI agent has saturated the 15 s player budget:
+    /// covers both production pairs (Realtime + identified, Chat+TTS + Doubao),
+    /// drops late chunks from the preempted AI turn, and ensures clicking Skip
+    /// Translation cannot reopen that retired AI turn.
+    @Test func userBargeInDuringFullAgentBacklogPreemptsBothBackends() async throws {
+        // Pair 1: Realtime + identified stream (Gemini/OpenAI/Qwen) + Skip guard.
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let realtime = RealtimeAgentFixture()
+            let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+            let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+            defer { model.stop() }
+            realtime.emit(.ready)
+            try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+            let sinkCalls = OSAllocatedUnfairLock(initialState: 0)
+            let originalSink = try #require(model.agent.playbackSink)
+            let originalEnqueue = originalSink.enqueue
+            model.agent.playbackSink = .init(
+                enqueue: { pcm, turn, onSettled in
+                    let result = originalEnqueue(pcm, turn, onSettled)
+                    sinkCalls.withLock { $0 += 1 }
+                    return result
+                },
+                endTurn: originalSink.endTurn,
+                interrupt: originalSink.interrupt
+            )
+
+            let agentFull = pcmChunk(seconds: 15.0, byte: 0xAA)
+            let lateAgent = pcmChunk(seconds: 0.1, byte: 0xBB)
+            realtime.emit(.audio, audio: agentFull, response: "rt-full")
+            try #require(await waitUntilMain { abs(player.queuedTranslationSeconds - 15.0) < 0.01 })
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            let id = TranslationEvent.Identity(streamID: "local-stream", responseID: "resp-1")
+            let userChunk1 = pcmChunk(seconds: 0.1, byte: 0x11)
+            let userChunk2 = pcmChunk(seconds: 0.1, byte: 0x22)
+
+            batcher.submit(.identified(id, .responseOpened))
+            batcher.submit(.identified(id, .audio(userChunk1)))
+            // Late AI chunk arrives before takeover AND even if user skips translation.
+            realtime.emit(.audio, audio: lateAgent, response: "rt-full")
+            try #require(await waitUntilMain { sinkCalls.withLock { $0 } >= 2 })
+            batcher.submit(.speechStarted)
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+            batcher.submit(.identified(id, .audio(userChunk2)))
+            batcher.submit(.identified(id, .audioComplete))
+
+            #expect(player.isPlaying)
+            #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+            let recorded = queued.withLock { $0 }
+            #expect(!recorded.contains(lateAgent))
+            #expect(recorded.suffix(2) == [userChunk1, userChunk2])
+
+            // Skipping translation must not un-retire the preempted AI turn.
+            model.interruptTranslation()
+            let afterSkipCount = queued.withLock { $0.count }
+            _ = model.agent.playbackSink?.enqueue(lateAgent, 1, { _ in })
+            #expect(queued.withLock { $0.count } == afterSkipCount)
+            #expect(player.queuedTranslationSeconds == 0)
+        }
+
+        // Pair 2: Chat+TTS + un-identified Doubao stream.
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0)
+            await harness.until { harness.speeches.count == 1 }
+            #expect(model.agent.phase == .speaking)
+
+            let agentFull = pcmChunk(seconds: 15.0, byte: 0xCC)
+            let lateAgent = pcmChunk(seconds: 0.1, byte: 0xDD)
+            harness.speeches[0].onAudio(agentFull)
+            #expect(abs(player.queuedTranslationSeconds - 15.0) < 0.01)
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            let userChunk1 = pcmChunk(seconds: 0.1, byte: 0x31)
+            let userChunk2 = pcmChunk(seconds: 0.1, byte: 0x32)
+
+            batcher.submit(.audio(userChunk1))
+            harness.speeches[0].onAudio(lateAgent)
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+            batcher.submit(.audio(userChunk2))
+            batcher.submit(.audioComplete)
+
+            #expect(player.isPlaying)
+            #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+            let recorded = queued.withLock { $0 }
+            #expect(!recorded.contains(lateAgent))
+            #expect(recorded.suffix(2) == [userChunk1, userChunk2])
+        }
+    }
+
+    /// Handing back to AI while user's Doubao translation is still draining:
+    /// 1. AI audio waits in `pendingAgent` rather than stealing player ownership.
+    /// 2. Trailing Doubao `ttsSentenceEnd` audio appends cleanly without
+    ///    flushing the draining 3 s user buffer.
+    /// 3. If interrupted before promotion, the unheard AI reply is withdrawn;
+    ///    otherwise once user audio drains, the queued AI reply plays cleanly.
+    @Test func handbackWithDrainingDoubaoPreservesUserTailAndTracksDeferredHeard() async throws {
+        // Subcase A: interrupted before promotion -> unheard AI turn withdrawn.
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 3.0, byte: 0x51)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("Next question?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0)
+            await harness.until { harness.speeches.count == 1 }
+
+            let aiChunk = pcmChunk(seconds: 0.2, byte: 0xA1)
+            harness.speeches[0].onAudio(aiChunk)
+            harness.finishSpeech(0)
+            await harness.until { model.agent.phase == .listening }
+
+            // Trailing Doubao chunk arrives while 3 s user audio is still playing.
+            let trailingUser = pcmChunk(seconds: 0.1, byte: 0x52)
+            batcher.submit(.audio(trailingUser))
+            batcher.submit(.audioComplete)
+            #expect(abs(player.queuedTranslationSeconds - 3.1) < 0.01)
+
+            // Queued reply stays in history while waiting behind user speech,
+            // and is withdrawn if interrupted before promotion.
+            #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
+
+            // Far end speaks again before AI's queued audio ever entered the player.
+            model.observeForAgentForTesting(.speechStarted, from: .remote)
+            #expect(!queued.withLock { $0.contains(aiChunk) })
+            #expect(!model.agent.historyForTesting.contains { $0.content == "Friday works." })
+            #expect(abs(player.queuedTranslationSeconds - 3.1) < 0.01)
+        }
+
+        // Subcase B: user audio finishes draining -> queued AI reply plays cleanly.
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x61)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("Okay?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0)
+            await harness.until { harness.speeches.count == 1 }
+
+            let aiChunk = pcmChunk(seconds: 0.2, byte: 0xA2)
+            harness.speeches[0].onAudio(aiChunk)
+            harness.finishSpeech(0)
+            await harness.until { model.agent.phase == .listening }
+
+            batcher.submit(.audioComplete)
+            // Drain user's 50 ms chunk; playback drain promotes queued AI audio.
+            for _ in 0..<40 where !queued.withLock({ $0.contains(aiChunk) }) {
+                if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(queued.withLock { $0.contains(aiChunk) })
+            // A subsequent remote interrupt must keep the turn because
+            // `onDeferredPlayed` marked it heard when promotion succeeded.
+            model.observeForAgentForTesting(.speechStarted, from: .remote)
+            #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
+        }
+    }
+
+    /// Consecutive un-identified Doubao sentences must still accumulate in the
+    /// player ring so catch-up playback acceleration (1.15x) keeps working.
+    @Test func consecutiveUnidentifiedSentencesKeepCatchUpPlaybackRate() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let model = await setupAgentModel(backend: .chatAndTTS, player: player)
+        defer { model.stop() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        for index in 0..<4 {
+            batcher.submit(.audio(pcmChunk(seconds: 1.0, byte: UInt8(0x10 + index))))
+            batcher.submit(.audioComplete)
+        }
+        _ = try player.renderOffline(frames: 512)
+        #expect(player.queuedTranslationSeconds > 3.5)
+        #expect(player.playbackRateForTesting >= 1.15)
+    }
+
+    /// Even after Doubao hits the 15 s backlog limit (setting `suppressResponse`)
+    /// and then fails without `.audioComplete`, handing back to AI once the
+    /// player drains must still play the AI reply cleanly; conversely, if the
+    /// player rejects audio (stopped), the unheard AI turn must be withdrawn.
+    @Test func doubaoOverflowFailureDoesNotMuteHandbackAndRejectedAudioWithdrawsTurn() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        batcher.submit(.audio(pcmChunk(seconds: 15.0, byte: 0x55)))
+        // Overflow triggers `TranslationPlayer.suppressResponse = true`.
+        batcher.submit(.audio(pcmChunk(seconds: 0.2, byte: 0x56)))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        // Doubao fails mid-sentence without sending `.audioComplete`.
+        batcher.submit(.failed("45000000: quota"))
+
+        // Clear the 15 s ring as if it finished playing out.
+        player.flush()
+        #expect(!player.isPlaying)
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Hello?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let agentReply = pcmChunk(seconds: 0.2, byte: 0x66)
+        harness.speeches[0].onAudio(agentReply)
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+
+        #expect(queued.withLock { $0.last } == agentReply)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+        #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
+
+        // Now stop the player so `enqueue` rejects audio: an unheard AI turn
+        // must be withdrawn instead of recorded in history.
+        player.stop()
+        model.observeForAgentForTesting(.transcriptComplete("Still there?"), from: .remote)
+        await harness.until { harness.chats.count == 2 }
+        harness.finishChat(1, .success(#"{"say":"Never heard.","gloss":"没播出来。","hang_up":false}"#))
+        await harness.until { harness.speeches.count == 2 }
+        harness.speeches[1].onAudio(pcmChunk(seconds: 0.1, byte: 0x67))
+        harness.finishSpeech(1)
+        await harness.until { model.agent.phase == .listening }
+        #expect(!model.agent.historyForTesting.contains { $0.content == "Never heard." })
+    }
+
+    /// Skipping an un-identified sentence must drop late chunks from that
+    /// sentence without wedging the next sentence after `.audioComplete`.
+    @Test func skippingUnidentifiedSentenceDropsRemainderAndPlaysNextSentence() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let model = await setupAgentModel(backend: .chatAndTTS, player: player)
+        defer { model.stop() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let first = pcmChunk(seconds: 0.1, byte: 0x71)
+        let dropped = pcmChunk(seconds: 0.1, byte: 0x72)
+        let next = pcmChunk(seconds: 0.1, byte: 0x73)
+
+        batcher.submit(.audio(first))
+        model.interruptTranslation()
+        batcher.submit(.audio(dropped))
+        #expect(player.queuedTranslationSeconds == 0)
+
+        batcher.submit(.audioComplete)
+        batcher.submit(.audio(next))
+        #expect(abs(player.queuedTranslationSeconds - 0.1) < 0.001)
+        #expect(queued.withLock { $0 } == [first, next])
+    }
+
+    /// Directly verifies `CallAgent.onSpeechEnd` fires both when Chat+TTS fails
+    /// after emitting partial audio and when a Realtime turn completes via
+    /// `.responseDone` without a prior `.audioComplete`.
+    @Test func partialTTSFailureAndRealtimeResponseDoneCloseAgentAudioTurn() async throws {
+        // Chat+TTS partial speech failure after heard audio.
+        let harness = CallAgentServiceHarness()
+        let legacy = harness.agent()
+        defer { legacy.end(); harness.cleanUp() }
+        legacy.replyDelay = .zero
+        legacy.begin(config())
+        legacy.noteRemote("Friday?")
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+        harness.speeches[0].onAudio(pcmChunk(seconds: 0.05, byte: 0x81))
+        harness.finishSpeech(0, .failure(DoubaoVoiceServices.ServiceError(message: "stream lost")))
+        await harness.until { if case .failed = legacy.phase { true } else { false } }
+        #expect(harness.speechEnds == 1)
+
+        // Realtime `.responseDone` without `.audioComplete`.
+        let realtime = RealtimeAgentFixture()
+        let rtAgent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        defer { rtAgent.end() }
+        var realtimeSpeechEnds = 0
+        rtAgent.onSpeechEnd = { realtimeSpeechEnds += 1 }
+        var rtConfig = config()
+        rtConfig.backend = .doubaoRealtime
+        rtAgent.begin(rtConfig)
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !rtAgent.isRealtimeConnecting })
+        realtime.emit(.responseText, text: "Got it.", final: true, response: "rt-no-end")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.05, byte: 0x82), response: "rt-no-end")
+        realtime.emit(.responseDone, response: "rt-no-end")
+        try #require(await waitUntilMain { rtAgent.phase == .listening && realtimeSpeechEnds == 1 })
+        #expect(realtimeSpeechEnds == 1)
+    }
+
+    /// Reproduces the recursive `os_unfair_lock` scenario: chunk 1 of an active
+    /// Chat+TTS reply is deferred while user audio drains, user audio drains
+    /// before the async drain callback reaches the router, and chunk 2 of the
+    /// same TTS stream synchronously promotes chunk 1. Must not deadlock/crash,
+    /// must play chunk 1 then chunk 2 in order, and must keep the turn heard.
+    @Test func deferredTTSSecondChunkPromotesChunkOneWithoutRecursiveLock() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        batcher.submit(.audio(pcmChunk(seconds: 0.02, byte: 0x11)))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        batcher.submit(.audioComplete)
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Ready?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let chunk1 = pcmChunk(seconds: 0.1, byte: 0xA1)
+        let chunk2 = pcmChunk(seconds: 0.1, byte: 0xA2)
+        // Chunk 1 enters `pendingAgent` while user's 20 ms chunk is still queued.
+        harness.speeches[0].onAudio(chunk1)
+        #expect(!queued.withLock { $0.contains(chunk1) })
+
+        // Hold back `onPlaybackChange(false)` so the player drains before the
+        // router receives the async drain notification (matching the 20 ms
+        // status-timer gap in production).
+        let routerChange = player.onPlaybackChange
+        let drained = OSAllocatedUnfairLock(initialState: false)
+        player.onPlaybackChange = { playing in
+            if !playing {
+                drained.withLock { $0 = true }
+                return
+            }
+            routerChange?(playing)
+        }
+        for _ in 0..<20 where !drained.withLock({ $0 }) {
+            _ = try player.renderOffline(frames: 1024)
+        }
+        #expect(drained.withLock { $0 })
+        #expect(!player.isPlaying)
+
+        // Chunk 2 arrives outside `player.control` while chunk 1 is still in
+        // `pendingAgent` and `player.isPlaying == false`, forcing synchronous
+        // promotion of chunk 1 inside `enqueueAgentAudio`.
+        harness.speeches[0].onAudio(chunk2)
+        player.onPlaybackChange = routerChange
+
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+        model.observeForAgentForTesting(.speechStarted, from: .remote)
+
+        let recorded = queued.withLock { $0 }
+        #expect(recorded.suffix(2) == [chunk1, chunk2])
+        #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
+    }
+
+    /// User speaking again after an AI partial-TTS `.failed` or `hang_up=true`
+    /// `.handedOver` reply whose audio is still queued behind draining user
+    /// speech must retire that queued AI reply and withdraw it if unheard.
+    @Test func userSpeechAfterAgentFailureOrHangUpRetiresQueuedAgentReply() async throws {
+        // Subcase 1: partial TTS failure while queued (`phase == .failed`).
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x21)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+            batcher.submit(.audioComplete)
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0)
+            await harness.until { harness.speeches.count == 1 }
+
+            let failedAI = pcmChunk(seconds: 0.2, byte: 0xB1)
+            harness.speeches[0].onAudio(failedAI)
+            harness.finishSpeech(0, .failure(DoubaoVoiceServices.ServiceError(message: "lost")))
+            await harness.until { if case .failed = model.agent.phase { true } else { false } }
+
+            // User speaks again while AI is `.failed`.
+            batcher.submit(.transcriptDelta("不，周一"))
+            try #require(await waitUntilMain {
+                !model.agent.historyForTesting.contains { $0.content == "Friday works." }
+            })
+
+            for _ in 0..<20 {
+                _ = try player.renderOffline(frames: 1024)
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!queued.withLock { $0.contains(failedAI) })
+            #expect(!model.entries.contains { $0.translation == "Friday works." })
+        }
+
+        // Subcase 2: `hang_up = true` transitions directly to `.handedOver`.
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x22)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+            batcher.submit(.audioComplete)
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("All set?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0, .success(#"{"say":"Goodbye.","gloss":"再见。","hang_up":true}"#))
+            await harness.until { harness.speeches.count == 1 }
+
+            let goodbyeAI = pcmChunk(seconds: 0.2, byte: 0xB2)
+            harness.speeches[0].onAudio(goodbyeAI)
+            harness.finishSpeech(0)
+            await harness.until { model.agent.phase == .handedOver }
+
+            // User adds one more thing before Goodbye ever plays.
+            batcher.submit(.transcriptDelta("等等还有一件事"))
+            try #require(await waitUntilMain {
+                !model.agent.historyForTesting.contains { $0.content == "Goodbye." }
+            })
+
+            for _ in 0..<20 {
+                _ = try player.renderOffline(frames: 1024)
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!queued.withLock { $0.contains(goodbyeAI) })
+            #expect(!model.entries.contains { $0.translation == "Goodbye." })
+        }
+    }
+
+    /// A fatal socket `.failed` while identified response A is draining and
+    /// response B is already opened in `order` must mark both ended so B never
+    /// blocks AI playback permanently.
+    @Test func fatalTranslationFailureUnblocksQueuedIdentifiedResponsesForAgent() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let idA = TranslationEvent.Identity(streamID: "s1", responseID: "resp-A")
+        let idB = TranslationEvent.Identity(streamID: "s1", responseID: "resp-B")
+        batcher.submit(.identified(idA, .responseOpened))
+        batcher.submit(.identified(idA, .audio(pcmChunk(seconds: 0.05, byte: 0x31))))
+        batcher.submit(.identified(idA, .audioComplete))
+        batcher.submit(.identified(idB, .responseOpened))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        // Fatal socket failure closes stream before resp-B ever receives audio or completion.
+        batcher.submit(.failed("insufficient quota"))
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Hello?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let aiChunk = pcmChunk(seconds: 0.2, byte: 0xC1)
+        harness.speeches[0].onAudio(aiChunk)
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+
+        for _ in 0..<40 where !queued.withLock({ $0.contains(aiChunk) }) {
+            if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(queued.withLock { $0.contains(aiChunk) })
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.01)
+    }
+
+    /// Clicking Skip Translation while an AI reply is still queued behind user
+    /// speech must drop its audio AND withdraw the unheard reply from `history`
+    /// so the next Chat request does not claim it was already spoken.
+    @Test func skipTranslationWithdrawsUnheardQueuedAgentReplyFromHistory() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        batcher.submit(.audio(pcmChunk(seconds: 3.0, byte: 0x41)))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        batcher.submit(.audioComplete)
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let aiChunk = pcmChunk(seconds: 0.2, byte: 0xD1)
+        harness.speeches[0].onAudio(aiChunk)
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+        #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
+
+        // Skip Translation drops both draining user speech and queued AI speech.
+        model.interruptTranslation()
+        #expect(!queued.withLock { $0.contains(aiChunk) })
+        #expect(!model.agent.historyForTesting.contains { $0.content == "Friday works." })
+        #expect(!model.entries.contains { $0.translation == "Friday works." })
+
+        model.agent.speakFirst()
+        await harness.until { harness.chats.count == 2 }
+        #expect(!harness.chats[1].messages.contains { $0.content == "Friday works." })
+    }
+
+    /// Switching Realtime `responseID` while the previous turn's audio is still
+    /// queued behind draining user speech must retire the old turn's PCM in the
+    /// router BEFORE withdrawing it, so withdrawn audio never plays later.
+    @Test func realtimeResponseSwitchRetiresUnheardQueuedPreviousTurn() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "local-stream", responseID: "user-1")
+        batcher.submit(.identified(id, .responseOpened))
+        batcher.submit(.identified(id, .audio(pcmChunk(seconds: 0.05, byte: 0x51))))
+        batcher.submit(.identified(id, .transcriptDelta("我")))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        batcher.submit(.identified(id, .audioComplete))
+
+        // Hand back to a fresh realtime session while user's 50 ms is still draining.
+        model.agent.handBack()
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        let firstAI = pcmChunk(seconds: 0.2, byte: 0xE1)
+        let secondAI = pcmChunk(seconds: 0.2, byte: 0xE2)
+        realtime.emit(.responseText, text: "First reply.", final: true, response: "rt-1")
+        realtime.emit(.audio, audio: firstAI, response: "rt-1")
+        realtime.emit(.responseDone, response: "rt-1")
+        try #require(await waitUntilMain {
+            model.agent.phase == .listening && model.entries.contains { $0.translation == "First reply." }
+        })
+
+        // A new response starts while `rt-1` is still unheard in `pendingAgent`.
+        realtime.emit(.responseText, text: "Second reply.", final: true, response: "rt-2")
+        realtime.emit(.audio, audio: secondAI, response: "rt-2")
+        realtime.emit(.responseDone, response: "rt-2")
+        try #require(await waitUntilMain {
+            model.agent.phase == .listening && model.entries.contains { $0.translation == "Second reply." }
+        })
+
+        // Drain user audio; only `rt-2` may play and commit.
+        for _ in 0..<40 where !queued.withLock({ $0.contains(secondAI) }) {
+            if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await waitUntilMain {
+            model.agent.historyForTesting.contains { $0.content == "Second reply." }
+        })
+        #expect(!queued.withLock { $0.contains(firstAI) })
+        #expect(queued.withLock { $0.contains(secondAI) })
+        #expect(!model.agent.historyForTesting.contains { $0.content == "First reply." })
+        #expect(!model.entries.contains { $0.translation == "First reply." })
+    }
+
+    /// Even if an identified provider sends `.audio` without a preceding
+    /// `.responseOpened`, the router must still hold `.translation` ownership
+    /// so AI audio defers and auto-takeover preserves the user's first chunk.
+    @Test func identifiedAudioWithoutResponseOpenedStillOwnsLaneAgainstAgent() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "qwen-stream", responseID: "resp-no-open")
+        let userChunk = pcmChunk(seconds: 0.1, byte: 0x61)
+        let aiChunk = pcmChunk(seconds: 0.2, byte: 0xF1)
+
+        // Deliberately omit `.responseOpened`.
+        batcher.submit(.identified(id, .audio(userChunk)))
+        realtime.emit(.audio, audio: aiChunk, response: "rt-late")
+        realtime.emit(.responseText, text: "Late AI.", final: true, response: "rt-late")
+        try #require(await waitUntilMain {
+            model.entries.contains { $0.translation == "Late AI." }
+        })
+        #expect(abs(player.queuedTranslationSeconds - 0.1) < 0.001)
+
+        batcher.submit(.identified(id, .transcriptDelta("我")))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+
+        #expect(abs(player.queuedTranslationSeconds - 0.1) < 0.001)
+        #expect(queued.withLock { $0 } == [userChunk])
+        #expect(!model.entries.contains { $0.translation == "Late AI." })
+    }
+
+    /// A deferred AI reply that exceeds the 15 s backlog limit must stay bounded
+    /// and never leave `TranslationPlayer.suppressResponse` stuck for the next
+    /// AI reply.
+    @Test func deferredAgentOverflowDoesNotMuteSubsequentAgentTurn() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0x71)))
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        batcher.submit(.audioComplete)
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Long answer?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let firstPart = pcmChunk(seconds: 14.9, byte: 0x81)
+        let overflowPart = pcmChunk(seconds: 0.2, byte: 0x82)
+        let lateSameTurn = pcmChunk(seconds: 0.05, byte: 0x84)
+        harness.speeches[0].onAudio(firstPart)
+        harness.speeches[0].onAudio(overflowPart)
+
+        // Drain user audio so firstPart promotes while the TTS stream is still open.
+        for _ in 0..<40 where !queued.withLock({ $0.contains(firstPart) }) {
+            if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(queued.withLock { $0.contains(firstPart) })
+        #expect(!queued.withLock { $0.contains(overflowPart) })
+
+        // Even after promotion, late chunks of that same overflowed turn must
+        // stay suppressed (no mid-sentence gap followed by a trailing tail).
+        harness.speeches[0].onAudio(lateSameTurn)
+        #expect(!queued.withLock { $0.contains(lateSameTurn) })
+
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+
+        // Drain promoted AI audio, then start a second AI turn.
+        player.flush()
+        #expect(!player.isPlaying)
+
+        model.agent.speakFirst()
+        await harness.until { harness.chats.count == 2 }
+        harness.finishChat(1, .success(#"{"say":"Next turn.","gloss":"下一句。","hang_up":false}"#))
+        await harness.until { harness.speeches.count == 2 }
+        let nextAI = pcmChunk(seconds: 0.2, byte: 0x83)
+        harness.speeches[1].onAudio(nextAI)
+        harness.finishSpeech(1)
+        await harness.until { model.agent.phase == .listening }
+
+        #expect(queued.withLock { $0.last } == nextAI)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+    }
+
+    /// When the far end interrupts a Realtime reply (`.sourceSpeechStarted`),
+    /// late audio/text packets for that canceled `responseID` must stay ignored
+    /// instead of reopening the reply in player, board, or history.
+    @Test func realtimeSourceSpeechStartedCancelsLatePacketsOfInterruptedResponse() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        let chunk1 = pcmChunk(seconds: 0.1, byte: 0x91)
+        let lateChunk = pcmChunk(seconds: 0.1, byte: 0x92)
+        realtime.emit(.responseText, text: "Old reply.", final: true, response: "rt-canceled")
+        realtime.emit(.audio, audio: chunk1, response: "rt-canceled")
+        try #require(await waitUntilMain { queued.withLock { $0.contains(chunk1) } })
+
+        // Far end interrupts; then late packets of `rt-canceled` arrive.
+        realtime.emit(.sourceSpeechStarted)
+        realtime.emit(.responseText, text: "Old reply resurfaced.", final: true, response: "rt-canceled")
+        realtime.emit(.audio, audio: lateChunk, response: "rt-canceled")
+        realtime.emit(.responseDone, response: "rt-canceled")
+        // Follow with a marker transcript so waiting proves all late packets processed.
+        realtime.emit(.sourceTranscript, text: "New question.", final: true)
+        try #require(await waitUntilMain {
+            model.agent.historyForTesting.contains { $0.content == "New question." }
+        })
+
+        #expect(!queued.withLock { $0.contains(lateChunk) })
+        #expect(!model.agent.historyForTesting.contains { $0.content == "Old reply resurfaced." })
+        #expect(!model.entries.contains { $0.translation == "Old reply resurfaced." })
+    }
+
+    /// A new identified user translation sentence preceded by `.responseOpened`
+    /// (standard OpenAI/Gemini/Qwen flow) must still retire queued AI audio in
+    /// `pendingAgent` when its first PCM arrives ahead of takeover transcripts.
+    @Test func newOpenedIdentifiedSentenceRetiresQueuedAgentReply() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let idA = TranslationEvent.Identity(streamID: "s1", responseID: "user-A")
+        let userA = pcmChunk(seconds: 0.05, byte: 0xA1)
+        batcher.submit(.identified(idA, .responseOpened))
+        batcher.submit(.identified(idA, .audio(userA)))
+        batcher.submit(.identified(idA, .transcriptDelta("第一句")))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        batcher.submit(.identified(idA, .audioComplete))
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Next?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+        let aiChunk = pcmChunk(seconds: 0.2, byte: 0xAA)
+        harness.speeches[0].onAudio(aiChunk)
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+
+        // User starts a second identified sentence with standard `.responseOpened`
+        // before any transcript delta triggers `takeOver()`.
+        let idB = TranslationEvent.Identity(streamID: "s1", responseID: "user-B")
+        let userB = pcmChunk(seconds: 0.05, byte: 0xA2)
+        batcher.submit(.identified(idB, .responseOpened))
+        batcher.submit(.identified(idB, .audio(userB)))
+        batcher.submit(.identified(idB, .audioComplete))
+
+        // Drain both user sentences; retired AI chunk must never enter player.
+        for _ in 0..<40 where player.isPlaying || !queued.withLock({ $0.contains(userB) }) {
+            if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await waitUntilMain {
+            !model.agent.historyForTesting.contains { $0.content == "Friday works." }
+        })
+        #expect(queued.withLock { $0 } == [userA, userB])
+        #expect(!model.entries.contains { $0.translation == "Friday works." })
+    }
+
+    /// Holding Original Voice (`setHoldsOriginal(true)`) after a partial TTS
+    /// failure (`.failed`) or `hang_up = true` (`.handedOver`) must retire any
+    /// AI reply still queued behind draining user speech and withdraw it.
+    @Test func holdOriginalRetiresQueuedAgentReplyAfterFailureAndHangUp() async throws {
+        // Subcase 1: partial TTS failure (`.failed`).
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0xB1)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+            batcher.submit(.audioComplete)
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0)
+            await harness.until { harness.speeches.count == 1 }
+            let failedAI = pcmChunk(seconds: 0.2, byte: 0xC1)
+            harness.speeches[0].onAudio(failedAI)
+            harness.finishSpeech(0, .failure(DoubaoVoiceServices.ServiceError(message: "lost")))
+            await harness.until { if case .failed = model.agent.phase { true } else { false } }
+
+            model.setHoldsOriginal(true)
+            #expect(model.holdsOriginal)
+            model.setHoldsOriginal(false)
+            #expect({ if case .failed = model.agent.phase { true } else { false } }())
+
+            for _ in 0..<20 where player.isPlaying {
+                _ = try player.renderOffline(frames: 1024)
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!queued.withLock { $0.contains(failedAI) })
+            #expect(!model.agent.historyForTesting.contains { $0.content == "Friday works." })
+            #expect(!model.entries.contains { $0.translation == "Friday works." })
+        }
+
+        // Subcase 2: `hang_up = true` (`.handedOver`).
+        do {
+            let player = TranslationPlayer(manualRendering: true)
+            try player.start(device: nil)
+            let queued = OSAllocatedUnfairLock(initialState: [Data]())
+            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+            let harness = CallAgentServiceHarness()
+            let agent = harness.agent()
+            agent.replyDelay = .zero
+            let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+            defer { model.stop(); harness.cleanUp() }
+
+            let batcher = model.makeLocalEventBatcherForTesting()
+            batcher.submit(.audio(pcmChunk(seconds: 0.05, byte: 0xB2)))
+            batcher.submit(.transcriptDelta("我"))
+            try #require(await waitUntilMain { model.agent.phase == .handedOver })
+            batcher.submit(.audioComplete)
+
+            model.agent.handBack()
+            model.observeForAgentForTesting(.transcriptComplete("Done?"), from: .remote)
+            await harness.until { harness.chats.count == 1 }
+            harness.finishChat(0, .success(#"{"say":"Goodbye.","gloss":"再见。","hang_up":true}"#))
+            await harness.until { harness.speeches.count == 1 }
+            let goodbyeAI = pcmChunk(seconds: 0.2, byte: 0xC2)
+            harness.speeches[0].onAudio(goodbyeAI)
+            harness.finishSpeech(0)
+            await harness.until { model.agent.phase == .handedOver }
+
+            model.setHoldsOriginal(true)
+            #expect(model.holdsOriginal)
+            model.setHoldsOriginal(false)
+
+            for _ in 0..<20 where player.isPlaying {
+                _ = try player.renderOffline(frames: 1024)
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!queued.withLock { $0.contains(goodbyeAI) })
+            #expect(!model.agent.historyForTesting.contains { $0.content == "Goodbye." })
+            #expect(!model.entries.contains { $0.translation == "Goodbye." })
+        }
+    }
+
+    /// A temporary socket drop on the local Doubao client before `ttsSentenceEnd`
+    /// must close the open audio state without flushing queued user PCM, so
+    /// handing back to AI plays normally after the user's audio drains even if
+    /// the translation socket stays dormant.
+    @Test func droppedLocalDoubaoStreamUnblocksHandbackAfterDrain() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let doubao = DoubaoTranslationClient(config: .init(
+            appID: "app", accessToken: "token", sourceLanguage: "zh", targetLanguage: "en",
+            wantsAudio: true
+        ), diagnosticLabel: "local-test")
+        defer { doubao.close() }
+        doubao.onEvent = { [weak batcher] event in batcher?.submit(event) }
+
+        // User speech starts and Doubao delivers audio (Float32 LE @ 24 kHz)
+        // without `ttsSentenceEnd`, then the socket drops transiently.
+        let floatSamples = [Float](repeating: 0.25, count: 1_200) // 50 ms
+        let floatData = floatSamples.withUnsafeBufferPointer { Data(buffer: $0) }
+        var userAudioFrame = DoubaoProtocol.Response()
+        userAudioFrame.event = 352
+        userAudioFrame.data = floatData
+        doubao.applyForTesting(userAudioFrame)
+        batcher.submit(.transcriptDelta("我"))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        #expect(player.isPlaying)
+
+        // Socket drops before `ttsSentenceEnd`; queued user audio stays intact.
+        doubao.socketWillDrop()
+        #expect(player.isPlaying)
+
+        // Drain user audio, then hand back to AI without reconnecting Doubao.
+        for _ in 0..<20 where player.isPlaying {
+            _ = try player.renderOffline(frames: 1024)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!player.isPlaying)
+
+        model.agent.handBack()
+        model.observeForAgentForTesting(.transcriptComplete("Still there?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+
+        let aiChunk = pcmChunk(seconds: 0.2, byte: 0xD7)
+        harness.speeches[0].onAudio(aiChunk)
+        harness.finishSpeech(0)
+        await harness.until { model.agent.phase == .listening }
+
+        #expect(queued.withLock { $0.last } == aiChunk)
+        #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
+    }
+
+    /// Late text/audio packets carrying the `responseID` of an already-completed
+    /// Realtime turn (`.responseDone`) must stay ignored even after the far end
+    /// speaks again.
+    @Test func completedRealtimeResponseIgnoresLatePacketsAfterRemoteSpeech() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [Data]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !model.agent.isRealtimeConnecting })
+
+        let chunk = pcmChunk(seconds: 0.1, byte: 0xE7)
+        realtime.emit(.responseText, text: "All confirmed.", final: true, response: "rt-done")
+        realtime.emit(.audio, audio: chunk, response: "rt-done")
+        realtime.emit(.audioComplete, response: "rt-done")
+        realtime.emit(.responseDone, response: "rt-done")
+        try #require(await waitUntilMain {
+            model.agent.phase == .listening
+                && model.agent.historyForTesting.contains { $0.content == "All confirmed." }
+        })
+
+        // Far end speaks again, followed by stray late packets for `rt-done`.
+        realtime.emit(.sourceSpeechStarted)
+        realtime.emit(.responseText, text: "All confirmed.", final: true, response: "rt-done")
+        realtime.emit(.audio, audio: chunk, response: "rt-done")
+        realtime.emit(.responseDone, response: "rt-done")
+        realtime.emit(.sourceTranscript, text: "Thanks.", final: true)
+        try #require(await waitUntilMain {
+            model.agent.historyForTesting.contains { $0.content == "Thanks." }
+        })
+
+        #expect(queued.withLock { $0 } == [chunk])
+        #expect(model.agent.historyForTesting.filter { $0.content == "All confirmed." }.count == 1)
+    }
+
+    /// Muting and restoring local translation volume after a Chat failure must
+    /// keep `.failed` intact so handing back to AI still retries the owed reply.
+    @Test func muteAndRestoreAfterChatFailureStillRetriesOnHandBack() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0, .failure(ChatCompletionClient.ServiceError(message: "chat timeout")))
+        await harness.until { if case .failed = model.agent.phase { true } else { false } }
+
+        SubtitleModel.withTemporaryDefaults {
+            model.localTranslationVolume = 0
+            model.localTranslationVolume = 1
+        }
+        #expect({ if case .failed = model.agent.phase { true } else { false } }())
+
+        model.agent.handBack()
+        await harness.until { harness.chats.count == 2 }
+        #expect(model.agent.phase == .thinking)
+    }
+
+    /// Repeatedly races player drain against `enqueueAgentAudio` for chunk 2
+    /// while chunk 1 is queued in `pendingAgent`, verifying chunk 2 never
+    /// overtakes chunk 1 even if the render thread drains mid-call.
+    @Test func concurrentDrainAndSecondAgentChunkPreservesStrictOrder() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let router = ResponseAudioRouter(player: player)
+        let order = OSAllocatedUnfairLock(initialState: [UInt8]())
+        player.onTranslationQueued = { pcm in
+            if let tag = pcm.first { order.withLock { $0.append(tag) } }
+        }
+        let userChunk = pcmChunk(seconds: 0.01, byte: 0x01)
+        let aiChunk1 = pcmChunk(seconds: 0.01, byte: 0x02)
+        let aiChunk2 = pcmChunk(seconds: 0.01, byte: 0x03)
+
+        for turn in 1...120 {
+            order.withLock { $0.removeAll() }
+            router.enqueueUnidentified(userChunk)
+            router.translationStreamEnded()
+            let d1 = router.enqueueAgentAudio(aiChunk1, turn: turn) { _ in }
+            #expect(d1 == .queued)
+
+            // Race offline rendering on a background task against chunk 2.
+            let renderTask = Task.detached {
+                while player.isPlaying {
+                    _ = try? player.renderOffline(frames: 256)
+                }
+            }
+            _ = router.enqueueAgentAudio(aiChunk2, turn: turn) { _ in }
+            router.agentSpeechEnded(turn: turn)
+            await renderTask.value
+
+            for _ in 0..<40 where order.withLock({ $0.count }) < 3 {
+                if player.isPlaying { _ = try player.renderOffline(frames: 512) }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            #expect(order.withLock { $0 } == [0x01, 0x02, 0x03])
+            player.flush()
+        }
+    }
+
+    /// A Chat+TTS audio callback suspended across `stop()` + audio-route
+    /// rebuild (which installs a fresh `ResponseAudioRouter` with
+    /// `retiredAgentTurn == 0`) must be rejected by the playback generation
+    /// token and never speak withdrawn PCM into the rebuilt player.
+    @Test func staleAgentCallbackAfterRebuildCannotSpeakIntoNewPlayer() async throws {
+        let player1 = TranslationPlayer(manualRendering: true)
+        try player1.start(device: nil)
+        let player2 = TranslationPlayer(manualRendering: true)
+        try player2.start(device: nil)
+        let queued2 = OSAllocatedUnfairLock(initialState: [Data]())
+        player2.onTranslationQueued = { pcm in queued2.withLock { $0.append(pcm) } }
+
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player1)
+        defer { model.stop(); harness.cleanUp() }
+
+        // Start a Chat+TTS reply on session 1 and capture both the TTS callback
+        // and the session-1 playback sink (simulating a worker thread that
+        // already passed `audioState.active` just before `stop()`).
+        let staleSink = try #require(model.agent.playbackSink)
+        model.observeForAgentForTesting(.transcriptComplete("Friday?"), from: .remote)
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+        let staleOnAudio = harness.speeches[0].onAudio
+
+        // Stop & rebuild with a brand-new player/router (`retiredAgentTurn == 0`).
+        model.stop()
+        #expect(!model.agent.historyForTesting.contains { $0.content == "Friday works." })
+        SubtitleModel.withTemporaryDefaults {
+            model.beginForTesting()
+        }
+        await model.beginAgentForTesting(
+            chat: .init(apiKey: "k", model: "m"),
+            speech: .init(appID: "", accessToken: "t"),
+            player: player2,
+            resuming: true
+        )
+
+        // The suspended old callback and old sink resume now against `player2`.
+        let stalePCM = pcmChunk(seconds: 0.2, byte: 0xEE)
+        let delivery = staleSink.enqueue(stalePCM, 1) { _ in }
+        staleOnAudio(stalePCM)
+        #expect(delivery == .rejected)
+        #expect(queued2.withLock { $0 }.isEmpty)
+        #expect(player2.queuedTranslationSeconds == 0)
+
+        // Meanwhile the rebuilt session's own reply plays cleanly into `player2`.
+        await harness.until { harness.chats.count == 2 }
+        harness.finishChat(1, .success(#"{"say":"Rebuilt reply.","gloss":"重建回复。","hang_up":false}"#))
+        await harness.until { harness.speeches.count == 2 }
+        let freshPCM = pcmChunk(seconds: 0.2, byte: 0x55)
+        harness.speeches[1].onAudio(freshPCM)
+        harness.finishSpeech(1)
+        await harness.until { model.agent.phase == .listening }
+
+        #expect(queued2.withLock { $0 } == [freshPCM])
+        #expect(abs(player2.queuedTranslationSeconds - 0.2) < 0.001)
+    }
 }
 
 /// The continuations deliberately ignore cancellation until released. This
