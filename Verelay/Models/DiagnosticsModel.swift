@@ -76,7 +76,19 @@ final class DiagnosticsModel {
     private var meterInputDevice: AudioInputDevice?
     private let meter = Meter()
     private var meterTimer: Timer?
-    private var fileTask: Task<Void, Never>?
+    @ObservationIgnored private var fileGeneration: UInt64 = 0
+    @ObservationIgnored private var fileTask: Task<Void, Never>?
+    @ObservationIgnored private var fileClient: (any LiveTranslationSession)?
+    @ObservationIgnored private var pendingFileAccessRelease: (@Sendable () -> Void)?
+    #if DEBUG
+    @ObservationIgnored var loadCredentialsForTesting: (@Sendable (TranslationProvider) async -> CredentialStore.ForProvider)?
+    @ObservationIgnored var makeSessionForTesting: (@Sendable (CredentialStore.ForProvider) -> any LiveTranslationSession)?
+    @ObservationIgnored var acquireFileAccessForTesting: (@Sendable (URL) -> (@Sendable () -> Void)?)?
+    #endif
+
+    isolated deinit {
+        cancelFileStream()
+    }
 
     /// Peak levels written from the audio threads, drained on a timer.
     private nonisolated final class Meter: @unchecked Sendable {
@@ -292,6 +304,12 @@ final class DiagnosticsModel {
         let provider = model.provider, region = model.region
         let source = model.theirLanguage, target = model.myLanguage
         let phrases = model.glossary
+        fileGeneration &+= 1
+        let generation = fileGeneration
+        // Acquired synchronously before `.fileImporter`'s completion returns;
+        // owned by the model until reading begins so cancelling during
+        // credential lookup or handshake releases it immediately.
+        pendingFileAccessRelease = acquireFileAccess(for: url)
         fileLines = [FileLine(
             kind: .status,
             text: t("diagnostics.file.start", url.lastPathComponent,
@@ -299,61 +317,154 @@ final class DiagnosticsModel {
         )]
         isStreamingFile = true
 
+        #if DEBUG
+        let loadCredentials = loadCredentialsForTesting
+        let makeSession = makeSessionForTesting
+        #else
+        let loadCredentials: (@Sendable (TranslationProvider) async -> CredentialStore.ForProvider)? = nil
+        let makeSession: (@Sendable (CredentialStore.ForProvider) -> any LiveTranslationSession)? = nil
+        #endif
         fileTask = Task { [weak self] in
+            defer { self?.completeFileStream(generation: generation) }
+
             // The keychain may stop to ask the user, and Vertex reads a file.
-            let loaded = await Task.detached(priority: .userInitiated) {
-                let credentials = CredentialStore.load(for: provider)
-                return (credentials, credentials.validationErrorKey)
-            }.value
-            guard !Task.isCancelled else { return }
+            let loaded: (CredentialStore.ForProvider, String?)
+            if let loadCredentials {
+                let credentials = await loadCredentials(provider)
+                loaded = (credentials, credentials.validationErrorKey)
+            } else {
+                loaded = await Task.detached(priority: .userInitiated) {
+                    let credentials = CredentialStore.load(for: provider)
+                    return (credentials, credentials.validationErrorKey)
+                }.value
+            }
+            guard !Task.isCancelled, self?.fileGeneration == generation else { return }
             if let errorKey = loaded.1 {
                 BridgeLog.socket.error("[diagnostics-file] rejected \(provider.rawValue) credentials: \(errorKey)")
                 self?.fileLines = [FileLine(kind: .status, text: t(errorKey), isError: true)]
-                self?.isStreamingFile = false
                 return
             }
-            let credentials = loaded.0
-            let client = TranslationProvider.makeSession(
-                credentials: credentials,
+
+            guard let client = self?.beginFileSession(
+                generation: generation,
+                credentials: loaded.0,
                 region: region,
-                sourceLanguage: source,
-                targetLanguage: target,
-                wantsAudio: false,
+                source: source,
+                target: target,
                 phrases: phrases,
-                diagnosticLabel: "diagnostics-file"
-            )
-            client.onEvent = { [weak self] event in
-                Task { @MainActor [weak self] in self?.appendFileEvent(event) }
-            }
-            client.connect()
+                makeSession: makeSession
+            ) else { return }
+
             // Fail on a bad key here rather than after pacing out the whole
             // file into a socket that was never alive.
-            guard await client.waitUntilReady() else {
+            let ready = await client.waitUntilReady()
+            guard !Task.isCancelled, self?.fileGeneration == generation else { return }
+            guard ready else {
+                BridgeLog.socket.error("[diagnostics-file] session failed to become ready (generation=\(generation))")
                 self?.fileLines.append(FileLine(
                     kind: .status, text: t("diagnostics.file.sessionFailed"), isError: true
                 ))
-                self?.isStreamingFile = false
                 client.close()
                 return
             }
+
+            let releaseAccess = self?.takePendingFileAccess(generation: generation)
             do {
-                try await Self.stream(url: url, into: client)
+                try await Self.stream(url: url, into: client, releaseAccess: releaseAccess)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled, self?.fileGeneration == generation else { return }
+                BridgeLog.socket.error("[diagnostics-file] read failed (generation=\(generation)): \("\(error)")")
                 self?.fileLines.append(FileLine(
                     kind: .status, text: t("diagnostics.file.readFailed", "\(error)"), isError: true
                 ))
             }
+
+            guard !Task.isCancelled, self?.fileGeneration == generation else { return }
+            guard !client.isFailed else {
+                client.close()
+                return
+            }
             // The service drops the last utterance unless the session is
             // closed properly.
             await client.finish()
-            self?.isStreamingFile = false
         }
     }
 
     func cancelFileStream() {
-        fileTask?.cancel()
-        fileTask = nil
+        fileGeneration &+= 1
         isStreamingFile = false
+        let task = fileTask
+        let client = fileClient
+        let releaseAccess = pendingFileAccessRelease
+        fileTask = nil
+        fileClient = nil
+        pendingFileAccessRelease = nil
+        releaseAccess?()
+        guard task != nil || client != nil else { return }
+        BridgeLog.socket.notice("[diagnostics-file] cancelled")
+        task?.cancel()
+        client?.close()
+    }
+
+    private func beginFileSession(
+        generation: UInt64,
+        credentials: CredentialStore.ForProvider,
+        region: QwenTranslationClient.Config.Region,
+        source: String,
+        target: String,
+        phrases: [String: String],
+        makeSession: (@Sendable (CredentialStore.ForProvider) -> any LiveTranslationSession)? = nil
+    ) -> (any LiveTranslationSession)? {
+        guard fileGeneration == generation else { return nil }
+        let client = makeSession?(credentials) ?? TranslationProvider.makeSession(
+            credentials: credentials,
+            region: region,
+            sourceLanguage: source,
+            targetLanguage: target,
+            wantsAudio: false,
+            phrases: phrases,
+            diagnosticLabel: "diagnostics-file"
+        )
+        // Installed once before connect; old callbacks are ignored by
+        // `fileGeneration` rather than mutating `onEvent` concurrently.
+        client.onEvent = { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, self.fileGeneration == generation else { return }
+                self.appendFileEvent(event)
+            }
+        }
+        fileClient = client
+        client.connect()
+        return client
+    }
+
+    private func takePendingFileAccess(generation: UInt64) -> (@Sendable () -> Void)? {
+        guard fileGeneration == generation else { return nil }
+        let release = pendingFileAccessRelease
+        pendingFileAccessRelease = nil
+        return release
+    }
+
+    private func completeFileStream(generation: UInt64) {
+        guard fileGeneration == generation else { return }
+        fileTask = nil
+        fileClient = nil
+        let releaseAccess = pendingFileAccessRelease
+        pendingFileAccessRelease = nil
+        releaseAccess?()
+        isStreamingFile = false
+    }
+
+    private func acquireFileAccess(for url: URL) -> (@Sendable () -> Void)? {
+        #if DEBUG
+        if let acquire = acquireFileAccessForTesting {
+            return acquire(url)
+        }
+        #endif
+        guard url.startAccessingSecurityScopedResource() else { return nil }
+        return { url.stopAccessingSecurityScopedResource() }
     }
 
     private func appendFileEvent(_ event: TranslationEvent) {
@@ -377,8 +488,12 @@ final class DiagnosticsModel {
     }
 
     private nonisolated static func stream(
-        url: URL, into client: any LiveTranslationSession
+        url: URL,
+        into client: any LiveTranslationSession,
+        releaseAccess: (@Sendable () -> Void)?
     ) async throws {
+        defer { releaseAccess?() }
+        try Task.checkCancellation()
         let file = try AVAudioFile(forReading: url)
         let resampler = try Resampler(sourceFormat: file.processingFormat)
 
@@ -392,14 +507,15 @@ final class DiagnosticsModel {
         // Driven by frame count: reading past the end throws eofErr rather
         // than returning an empty buffer.
         while file.framePosition < file.length {
-            if Task.isCancelled || client.isFailed { break }
+            try Task.checkCancellation()
+            if client.isFailed { break }
             let remaining = file.length - file.framePosition
             let toRead = AVAudioFrameCount(min(Int64(framesPerChunk), remaining))
             try file.read(into: buffer, frameCount: toRead)
             guard buffer.frameLength > 0 else { break }
             client.sendAudio(try resampler.convert(buffer))
             // 100 ms per chunk, matching the service's expected input rate.
-            try? await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(100))
         }
     }
 }

@@ -387,7 +387,6 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             BridgeLog.socket.error("[\(self.diagnosticLabel)] invalid workspace ID")
             onEvent?(.failed("Model Studio: the workspace ID is not valid"))
             close()
-            resumeReady(false)
             return
         }
         lastAudioAt = Date()
@@ -765,7 +764,13 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         pendingAudioBytes = 0
         reconnectBuffer.removeAll()
         reconnectBufferedBytes = 0
+        let readyWaiters = readyContinuations
+        readyContinuations.removeAll()
+        let finishWaiter = finishContinuation
+        finishContinuation = nil
         lock.unlock()
+        for continuation in readyWaiters { continuation.resume(returning: false) }
+        finishWaiter?.resume()
         outboundQueue.async { [weak self] in
             guard let self else { return }
             let pending = self.outboundMessages.count - self.outboundHead
@@ -794,6 +799,11 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         _ continuation: CheckedContinuation<Void, Never>
     ) {
         lock.lock()
+        if isDead || isRetired {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
         finishContinuation = continuation
         lock.unlock()
     }
