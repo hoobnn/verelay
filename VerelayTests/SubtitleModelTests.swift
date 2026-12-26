@@ -1627,6 +1627,504 @@ struct SessionConfigTests {
         #expect(recorded.length > 0)
     }
 
+    /// Cold-start route validation failures (missing explicit input, feedback
+    /// loopback, missing remote output) must reset `isRunning` so the routing
+    /// controls unlock, stop the route watcher, leave existing board entries,
+    /// `liveSessionID`, `runningMode`, and `runningScope` intact, and allow an
+    /// immediate retry once fixed.
+    @Test @MainActor func routeValidationFailureUnlocksControlsAndPreservesExistingBoard() async throws {
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.provider = .openai
+            model.mode = .translate
+            model.scope = .localOnly
+            model.outputDeviceUID = ""
+            created = model
+        }
+        let model = try #require(created)
+        let captureStarts = LockedBox(0)
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.onAudioSessionStartForTesting = {
+            captureStarts.withLock { $0 += 1 }
+        }
+        SubtitleModel.withTemporaryDefaults {
+            model.ingestForTesting(.translationComplete("previous call"), from: .remote)
+            model.beginForTesting(mode: .translate, scope: .localOnly)
+            model.stop()
+        }
+        let preservedSessionID = model.liveSessionID
+        #expect(model.entries.count == 1)
+        #expect(model.runningMode == .translate)
+        #expect(model.runningScope == .localOnly)
+
+        // Case 1: missing explicit input device, while switching mode picker.
+        let emptyRoute = AudioRouteSnapshot.Resolution(
+            input: nil, remote: nil, local: nil,
+            snapshot: .init(input: nil, remote: nil, local: nil)
+        )
+        SubtitleModel.withTemporaryDefaults {
+            model.mode = .transcribe
+            model.inputDeviceUID = "disconnected-usb-mic-\(UUID().uuidString)"
+        }
+        model.resolveRouteForTesting = { _, _, _ in emptyRoute }
+        model.start()
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.inputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.count == 1)
+        #expect(model.entries.first?.translation == "previous call")
+        #expect(model.liveSessionID == preservedSessionID)
+        #expect(model.runningMode == .translate)
+        #expect(model.runningScope == .localOnly)
+        #expect(captureStarts.current == 0)
+
+        // Case 2: feedback loopback route (input reads back chosen loopback output).
+        let loopbackUID = "BlackHole2ch_UID"
+        let loopbackInput = AudioInputDevice(
+            id: 101, name: "BlackHole 2ch", uid: loopbackUID, hasOutputStreams: true
+        )
+        let loopbackOutput = AudioOutputDevice(
+            id: 101, name: "BlackHole 2ch", uid: loopbackUID, hasInputStreams: true
+        )
+        let loopbackEndpoint = AudioRouteSnapshot.Endpoint(
+            id: 101, sampleRate: 48_000, alive: 1, channels: 2
+        )
+        SubtitleModel.withTemporaryDefaults {
+            model.inputDeviceUID = loopbackUID
+            model.outputDeviceUID = loopbackUID
+        }
+        model.resolveRouteForTesting = { _, _, _ in
+            .init(
+                input: loopbackInput, remote: nil, local: loopbackOutput,
+                snapshot: .init(input: loopbackEndpoint, remote: nil, local: loopbackEndpoint)
+            )
+        }
+        model.start()
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.feedbackRoute")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.count == 1)
+        #expect(model.liveSessionID == preservedSessionID)
+        #expect(model.runningScope == .localOnly)
+        #expect(captureStarts.current == 0)
+
+        // Case 3: missing explicit remote output device after switching from
+        // `.localOnly` to `.remoteOnly`. During `.connecting`, `runningScope`
+        // reflects `.remoteOnly` so Diagnostics does not falsely yield the mic;
+        // once validation fails, `runningScope` restores to `.localOnly`.
+        SubtitleModel.withTemporaryDefaults {
+            model.scope = .remoteOnly
+            model.remoteOutputDeviceUID = "disconnected-headphones-\(UUID().uuidString)"
+        }
+        model.resolveRouteForTesting = { _, _, _ in emptyRoute }
+        model.start()
+        #expect(model.isRunning)
+        #expect(model.runningScope == .remoteOnly)
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.remoteOutputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.count == 1)
+        #expect(model.liveSessionID == preservedSessionID)
+        #expect(model.runningScope == .localOnly)
+        #expect(captureStarts.current == 0)
+
+        // Once the user fixes the route, Start works immediately without a manual Stop.
+        SubtitleModel.withTemporaryDefaults {
+            model.scope = .localOnly
+            model.inputDeviceUID = ""
+            model.outputDeviceUID = ""
+            model.remoteOutputDeviceUID = ""
+        }
+        model.resolveRouteForTesting = { _, _, _ in emptyRoute }
+        model.start()
+        for _ in 0..<200 where captureStarts.current == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.isRunning)
+        #expect(model.isWatchingRoutesForTesting)
+        #expect(captureStarts.current == 1)
+        model.stop()
+    }
+
+    /// Hot-unplugging the selected mic during a recorded call triggers an
+    /// internal rebuild (`stop(preserveRouteWatcher: true)` then
+    /// `start(preserveTranscript: true)`). When validation rejects the missing
+    /// device, the open recording must still be finalized cleanly and controls
+    /// unlocked.
+    @Test @MainActor func hotUnplugRouteFailureFinalizesOpenRecordingAndUnlocksControls() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "verelay-unplug-recording-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SessionHistory(directory: directory)
+        let micUID = "usb-mic-hot-unplug-\(UUID().uuidString)"
+        let usbMic = AudioInputDevice(id: 201, name: "USB Mic", uid: micUID, hasOutputStreams: false)
+        let micPresent = LockedBox(true)
+
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel(history: history)
+            model.provider = .openai
+            model.scope = .both
+            model.inputDeviceUID = micUID
+            model.outputDeviceUID = ""
+            model.remoteOutputDeviceUID = ""
+            model.savesHistory = true
+            model.savesRecording = true
+            created = model
+        }
+        let model = try #require(created)
+        let captureStarts = LockedBox(0)
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.onAudioSessionStartForTesting = {
+            captureStarts.withLock { $0 += 1 }
+        }
+        let usbMicEndpoint = AudioRouteSnapshot.Endpoint(
+            id: 201, sampleRate: 48_000, alive: 1, channels: 1
+        )
+        model.resolveRouteForTesting = { _, _, _ in
+            if micPresent.current {
+                return .init(
+                    input: usbMic, remote: nil, local: nil,
+                    snapshot: .init(input: usbMicEndpoint, remote: nil, local: nil)
+                )
+            }
+            return .init(
+                input: nil, remote: nil, local: nil,
+                snapshot: .init(input: nil, remote: nil, local: nil)
+            )
+        }
+
+        model.start()
+        for _ in 0..<200 where captureStarts.current == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(captureStarts.current == 1)
+        #expect(model.isWatchingRoutesForTesting)
+
+        model.ingestForTesting(.transcriptComplete("before unplug"), from: .remote)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        for frame in 0..<48_000 {
+            buffer.floatChannelData![0][frame] = 0.25 * sin(Float(frame) * 2 * .pi * 440 / 48_000)
+        }
+        model.feedAgentAudioForTesting(buffer)
+
+        // Same explicit mic disappears right before the internal route rebuild.
+        micPresent.withLock { $0 = false }
+        model.stop(preserveRouteWatcher: true)
+        model.start(preserveTranscript: true)
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(model.status == .failed(t("audio.inputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.count == 1)
+        #expect(captureStarts.current == 1)
+        let files = history.recordings(for: model.liveSessionID)
+        #expect(files.count == 1)
+        let recorded = try AVAudioFile(forReading: try #require(files.first))
+        #expect(recorded.length > 0)
+    }
+
+    /// If a flaky microphone goes offline between device lookup and snapshot
+    /// capture (alive=0, channels=0), validation must treat it as missing BEFORE
+    /// clearing previous board entries, changing `liveSessionID`, or starting
+    /// capture; an offline explicit local output degrades cleanly and rebuilds
+    /// when it returns. And when a running session rebuilds after a transient
+    /// disconnect, the watcher baseline must re-sync so a second disconnect is
+    /// still caught regardless of unrelated HAL/timer evaluations.
+    @Test @MainActor func routeWatcherSyncCatchesStartupAndPostRebuildDisconnects() async throws {
+        enum MicState: Sendable { case offlineSnapshot, online, transientDrop, missing }
+        let micUID = "usb-mic-flaky-\(UUID().uuidString)"
+        let localOutUID = "usb-out-flaky-\(UUID().uuidString)"
+        let usbMic = AudioInputDevice(id: 202, name: "USB Mic", uid: micUID, hasOutputStreams: false)
+        let localOut = AudioOutputDevice(id: 204, name: "USB DAC", uid: localOutUID, hasInputStreams: false)
+        let liveMicEndpoint = AudioRouteSnapshot.Endpoint(id: 202, sampleRate: 48_000, alive: 1, channels: 1)
+        let deadMicEndpoint = AudioRouteSnapshot.Endpoint(id: 202, sampleRate: 0, alive: 0, channels: 0)
+        let liveOutEndpoint = AudioRouteSnapshot.Endpoint(id: 204, sampleRate: 48_000, alive: 1, channels: 2)
+        let deadOutEndpoint = AudioRouteSnapshot.Endpoint(id: 204, sampleRate: 0, alive: 0, channels: 0)
+        let micState = LockedBox(MicState.offlineSnapshot)
+        let localOutLive = LockedBox(false)
+        let captureStarts = LockedBox(0)
+
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.provider = .openai
+            model.mode = .translate
+            model.scope = .remoteOnly
+            model.inputDeviceUID = micUID
+            model.outputDeviceUID = ""
+            created = model
+        }
+        let model = try #require(created)
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.onAudioSessionStartForTesting = { captureStarts.withLock { $0 += 1 } }
+        model.resolveRouteForTesting = { _, outputUID, _ in
+            let state = micState.withLock { current -> MicState in
+                if current == .transientDrop {
+                    current = .online
+                    return .missing
+                }
+                return current
+            }
+            let input: AudioInputDevice?
+            let inputEndpoint: AudioRouteSnapshot.Endpoint?
+            switch state {
+            case .offlineSnapshot:
+                input = usbMic
+                inputEndpoint = deadMicEndpoint
+            case .online:
+                input = usbMic
+                inputEndpoint = liveMicEndpoint
+            case .missing, .transientDrop:
+                input = nil
+                inputEndpoint = nil
+            }
+            let wantsLocalOut = !outputUID.isEmpty
+            let local: AudioOutputDevice? = wantsLocalOut ? localOut : nil
+            let localEndpoint: AudioRouteSnapshot.Endpoint? = wantsLocalOut
+                ? (localOutLive.current ? liveOutEndpoint : deadOutEndpoint)
+                : nil
+            return .init(
+                input: input, remote: nil, local: local,
+                snapshot: .init(input: inputEndpoint, remote: nil, local: localEndpoint)
+            )
+        }
+        SubtitleModel.withTemporaryDefaults {
+            model.ingestForTesting(.translationComplete("previous call"), from: .remote)
+            model.beginForTesting(mode: .translate, scope: .remoteOnly)
+            model.stop()
+            model.mode = .transcribe
+            model.scope = .localOnly
+        }
+        let previousSessionID = model.liveSessionID
+
+        // Part 1: lookup returned `usbMic`, but the same snapshot already read
+        // `alive = 0, channels = 0` — must abort BEFORE clearing the board.
+        model.start()
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.inputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.first?.translation == "previous call")
+        #expect(model.liveSessionID == previousSessionID)
+        #expect(model.runningMode == .translate)
+        #expect(model.runningScope == .remoteOnly)
+        #expect(captureStarts.current == 0)
+
+        // Part 1b: explicit remote output resolves to a device whose snapshot
+        // already reports `alive = 0` — must also abort BEFORE clearing board.
+        let remoteOutUID = "usb-remote-\(UUID().uuidString)"
+        let remoteOut = AudioOutputDevice(id: 205, name: "USB Headphones", uid: remoteOutUID, hasInputStreams: false)
+        let deadRemoteEndpoint = AudioRouteSnapshot.Endpoint(id: 205, sampleRate: 0, alive: 0, channels: 0)
+        SubtitleModel.withTemporaryDefaults {
+            model.scope = .remoteOnly
+            model.remoteOutputDeviceUID = remoteOutUID
+        }
+        let originalResolver = model.resolveRouteForTesting
+        model.resolveRouteForTesting = { _, _, _ in
+            .init(
+                input: nil, remote: remoteOut, local: nil,
+                snapshot: .init(input: nil, remote: deadRemoteEndpoint, local: nil)
+            )
+        }
+        model.start()
+        for _ in 0..<200 where model.status == .connecting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.remoteOutputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(model.entries.first?.translation == "previous call")
+        #expect(model.liveSessionID == previousSessionID)
+        #expect(model.runningScope == .remoteOnly)
+        #expect(captureStarts.current == 0)
+        model.resolveRouteForTesting = originalResolver
+
+        // Part 2: mic is online while explicit local output snapshot is dead
+        // (`alive = 0`): startup succeeds with downgrade notice and rebuilds
+        // once the local output comes online.
+        micState.withLock { $0 = .online }
+        localOutLive.withLock { $0 = false }
+        SubtitleModel.withTemporaryDefaults {
+            model.scope = .localOnly
+            model.remoteOutputDeviceUID = ""
+            model.outputDeviceUID = localOutUID
+        }
+        model.start()
+        for _ in 0..<200 where captureStarts.current < 1 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.isRunning)
+        #expect(model.isWatchingRoutesForTesting)
+        #expect(model.audioNotice == t("audio.outputMissing"))
+
+        localOutLive.withLock { $0 = true }
+        model.triggerRouteEvaluationForTesting()
+        for _ in 0..<200 where captureStarts.current < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.isRunning)
+        #expect(captureStarts.current == 2)
+        // Once live, `validated()` passes `localOut` through to `startPlayer`
+        // rather than reporting it missing (the synthetic device ID cannot
+        // open real Core Audio output, so `audioNotice` is never `outputMissing`).
+        #expect(model.audioNotice != t("audio.outputMissing"))
+
+        // Part 3: mic drops transiently (watcher catches nil, then mic is back
+        // online when rebuild syncs), then drops permanently. Because rebuild
+        // re-synced the watcher baseline to online, the second drop is caught
+        // deterministically without relying on call-count assumptions.
+        micState.withLock { $0 = .transientDrop }
+        model.triggerRouteEvaluationForTesting()
+        for _ in 0..<200 where captureStarts.current < 3 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.isRunning)
+        #expect(captureStarts.current == 3)
+
+        micState.withLock { $0 = .missing }
+        model.triggerRouteEvaluationForTesting()
+        for _ in 0..<200 {
+            if !model.isRunning, model.status == .failed(t("audio.inputMissing")) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.status == .failed(t("audio.inputMissing")))
+        #expect(!model.isRunning)
+        #expect(!model.isWatchingRoutesForTesting)
+        #expect(captureStarts.current == 3)
+    }
+
+    /// A queued route-change callback from an already-stopped watcher must be
+    /// ignored if the user stopped and immediately started a fresh session.
+    @Test @MainActor func staleWatcherCallbackAfterStopCannotInterruptNewSession() async throws {
+        let micUID = "usb-mic-stale-watcher-\(UUID().uuidString)"
+        let usbMic = AudioInputDevice(id: 203, name: "USB Mic", uid: micUID, hasOutputStreams: false)
+        let liveMicEndpoint = AudioRouteSnapshot.Endpoint(id: 203, sampleRate: 48_000, alive: 1, channels: 1)
+        let micPresent = LockedBox(true)
+        let captureStarts = LockedBox(0)
+
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.provider = .openai
+            model.scope = .localOnly
+            model.inputDeviceUID = micUID
+            model.outputDeviceUID = ""
+            created = model
+        }
+        let model = try #require(created)
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.onAudioSessionStartForTesting = { captureStarts.withLock { $0 += 1 } }
+        model.resolveRouteForTesting = { _, _, _ in
+            if micPresent.current {
+                return .init(
+                    input: usbMic, remote: nil, local: nil,
+                    snapshot: .init(input: liveMicEndpoint, remote: nil, local: nil)
+                )
+            }
+            return .init(
+                input: nil, remote: nil, local: nil,
+                snapshot: .init(input: nil, remote: nil, local: nil)
+            )
+        }
+
+        model.start()
+        for _ in 0..<200 where captureStarts.current < 1 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let firstSessionID = model.liveSessionID
+
+        // Trigger the old watcher's callback onto MainActor, then immediately
+        // stop and start a brand-new session before the queued Task executes.
+        micPresent.withLock { $0 = false }
+        model.triggerRouteEvaluationForTesting()
+        model.stop()
+        micPresent.withLock { $0 = true }
+        model.start()
+        for _ in 0..<200 where captureStarts.current < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(model.isRunning)
+        #expect(model.liveSessionID != firstSessionID)
+        #expect(captureStarts.current == 2)
+        model.stop()
+    }
+
+    /// Stopping while an earlier startup preparation is in flight and
+    /// immediately starting again must prevent the stale preparation from
+    /// overwriting or aborting the newer session. Each `start()` snapshots its
+    /// own credential loader, keeping ordering 100% deterministic.
+    @Test @MainActor func staleStartupPreparationCannotOverwriteNewerSession() async throws {
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.provider = .openai
+            model.scope = .localOnly
+            model.inputDeviceUID = ""
+            model.outputDeviceUID = ""
+            created = model
+        }
+        let model = try #require(created)
+        let staleFinished = LockedBox(false)
+        let captureStarts = LockedBox(0)
+        model.resolveRouteForTesting = { _, _, _ in
+            .init(
+                input: nil, remote: nil, local: nil,
+                snapshot: .init(input: nil, remote: nil, local: nil)
+            )
+        }
+        model.onAudioSessionStartForTesting = { captureStarts.withLock { $0 += 1 } }
+
+        // Start #1 captures an invalid credential loader.
+        model.loadCredentialsForTesting = { _ in
+            staleFinished.withLock { $0 = true }
+            return .openai(.init(apiKey: ""))
+        }
+        model.start()
+        model.stop()
+
+        // Start #2 captures a valid credential loader independent of #1's scheduling.
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.start()
+        for _ in 0..<200 where captureStarts.current == 0 || !staleFinished.current {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await Task.yield()
+        #expect(model.isRunning)
+        #expect(model.isWatchingRoutesForTesting)
+        #expect(captureStarts.current == 1)
+        model.stop()
+    }
+
     @Test func glossaryParsesOnePairPerLine() {
         let parsed = Glossary.parse("""
         人工智能 = Artificial Intelligence
