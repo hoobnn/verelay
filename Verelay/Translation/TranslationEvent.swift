@@ -44,6 +44,8 @@ nonisolated enum TranslationEvent: Sendable {
     /// Synthesised audio, 24 kHz mono Int16, only when `wantsAudio`.
     case audio(Data)
     case audioComplete
+    /// The transport dropped without closing each outstanding response.
+    case audioStreamEnded
     case speechStarted
     case speechStopped
     case sessionReady

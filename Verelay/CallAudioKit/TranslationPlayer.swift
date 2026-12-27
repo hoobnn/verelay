@@ -210,10 +210,12 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
 
     /// Bound the player queue as well as the network queue. On overload stop
     /// voice output through this response's end; subtitles continue intact.
-    func enqueue(_ pcm: Data) {
+    /// Returns whether the PCM frames were accepted into the render ring.
+    @discardableResult
+    func enqueue(_ pcm: Data) -> Bool {
         withControl {
             guard prepared, !suppressResponse, let ring = translationRing,
-                  !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
+                  !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return false }
             responseActive = true
             let frames = pcm.count / 2
             let ahead = Double(ring.availableFrames) / Self.translationRate
@@ -221,7 +223,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 suppressResponse = true
                 onWarning?("audio.backlog")
                 BridgeLog.audio.error("translation backlog exceeded 15 s; suppressing current response")
-                return
+                return false
             }
             if scratch.count < frames { scratch = [Float](repeating: 0, count: frames) }
             scratch.withUnsafeMutableBufferPointer { floats in
@@ -244,6 +246,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 lastSpeechStop = nil
             }
             reportQueues()
+            return true
         }
     }
 
