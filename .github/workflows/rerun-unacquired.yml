@@ -1,0 +1,48 @@
+name: Rerun unacquired jobs
+
+# GitHub 的 macOS 机器紧张时，排队 15 分钟仍分不到机器的任务会被直接取消，之后没人补跑。
+# 这里认出这种取消（按注解原文）并重跑该任务，最多共 4 次。测试失败、手动取消和被新推送取代的都不管。
+# workflow_run 用的是默认分支上的本文件，不检出代码，所以来自 fork 的 PR 也能安全处理。
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    if: >-
+      github.event.workflow_run.run_attempt < 4 &&
+      contains(fromJSON('["cancelled", "failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # 同一分支已有更新的运行就不补：重跑旧的会把新的挤掉
+          newest=$(gh api -X GET "$api/workflows/$WORKFLOW_ID/runs" -f branch="$BRANCH" -F per_page=30 |
+            jq --arg repo "$HEAD_REPO" '[.workflow_runs[] | select(.head_repository.full_name == $repo) | .id] | max')
+          if [ "$newest" != "$RUN_ID" ]; then
+            echo "分支 $BRANCH 已有更新的运行 $newest，跳过"
+            exit 0
+          fi
+          for job in $(gh api "$api/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "failure") | .id'); do
+            unacquired=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" \
+              --jq 'any(.[].message; contains("was not acquired by Runner"))')
+            if [ "$unacquired" = true ]; then
+              gh api -X POST "$api/jobs/$job/rerun"
+              echo "::notice::任务 $job 没分到机器，已重跑"
+              exit 0
+            fi
+          done
+          echo "没有因分不到机器而取消的任务"
