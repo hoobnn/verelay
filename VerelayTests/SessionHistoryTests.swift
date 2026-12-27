@@ -27,8 +27,8 @@ struct SessionHistoryTests {
     /// Feeds one complete translated utterance through the pre-3.8 path.
     private func say(_ model: SubtitleModel, _ transcript: String, _ translation: String,
                      from direction: SubtitleModel.Direction = .remote) {
-        model.ingestForTesting(.transcriptComplete(transcript), from: direction)
-        model.ingestForTesting(.translationComplete(translation), from: direction)
+        model.ingestForTesting(.transcriptComplete(transcript), from: direction, scope: model.runningScope)
+        model.ingestForTesting(.translationComplete(translation), from: direction, scope: model.runningScope)
     }
 
     @Test func savedSessionsRoundTripThroughDisk() throws {
@@ -71,6 +71,57 @@ struct SessionHistoryTests {
             #expect(model.history.records.count == 2)
             #expect(model.history.records.map(\.turns.count).sorted() == [1, 2])
         }
+    }
+
+    @Test func cancellingBeforeRouteValidationPreservesPreviousSession() {
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.scope = .remoteOnly
+            model.beginForTesting(scope: .remoteOnly, preserveTranscript: false)
+            say(model, "Hello", "你好")
+            model.stop()
+            guard let previous = model.boardRecord else { Issue.record("missing prior session"); return }
+            model.scope = .localOnly
+            model.loadCredentialsForTesting = { _ in .qwen(.init(apiKey: "", workspaceID: "")) }
+            model.start()
+            #expect(model.runningScope == .localOnly)
+            #expect(model.boardRecord == previous)
+            model.stop()
+            #expect(!model.isRunning)
+            #expect(model.runningScope == .remoteOnly)
+            #expect(model.boardRecord == previous)
+            #expect(model.history.records == [previous])
+        }
+    }
+
+    @Test func newSessionDoesNotExtendThePreviousCallThroughTheIdleGap() async throws {
+        var created: SubtitleModel?
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.beginForTesting(scope: .remoteOnly, preserveTranscript: false)
+            say(model, "Hello", "你好")
+            model.stop()
+            model.provider = .openai
+            model.scope = .localOnly
+            model.inputDeviceUID = ""
+            model.outputDeviceUID = ""
+            created = model
+        }
+        let model = try #require(created)
+        let previous = try #require(model.boardRecord)
+        let started = LockedBox(false)
+        model.loadCredentialsForTesting = { _ in
+            .openai(.init(apiKey: "key", baseURL: "ws://127.0.0.1:1"))
+        }
+        model.resolveRouteForTesting = { _, _, _ in
+            .init(input: nil, remote: nil, local: nil, snapshot: .init(input: nil, remote: nil, local: nil))
+        }
+        model.onAudioSessionStartForTesting = { started.withLock { $0 = true } }
+        model.start()
+        defer { model.stop() }
+        try #require(await waitUntil { started.current })
+        #expect(model.liveSessionID != previous.id)
+        #expect(model.history.records == [previous])
     }
 
     @Test func nothingIsSavedWhenHistoryIsOff() {

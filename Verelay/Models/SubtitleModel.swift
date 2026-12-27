@@ -579,9 +579,17 @@ final class SubtitleModel {
     private var clients: [Direction: any LiveTranslationSession] = [:]
     @ObservationIgnored private var eventBatchers: [Direction: TranslationEventBatcher] = [:]
     @ObservationIgnored private var startupTask: Task<Void, Never>?
+    /// A fresh start owns no board until its route passes validation.
+    @ObservationIgnored private var scopeBeforeStartup: CaptureScope?
     #if DEBUG
     @ObservationIgnored var loadCredentialsForTesting: (@Sendable (TranslationProvider) -> CredentialStore.ForProvider)?
     @ObservationIgnored var onAudioSessionStartForTesting: (@Sendable () -> Void)?
+    @ObservationIgnored var resolveRouteForTesting: (
+        @Sendable (_ inputUID: String, _ localOutputUID: String, _ remoteOutputUID: String)
+            -> AudioRouteSnapshot.Resolution
+    )?
+    var isWatchingRoutesForTesting: Bool { routeWatcher != nil }
+    func triggerRouteEvaluationForTesting() { routeWatcher?.evaluateForTesting() }
     #endif
     @ObservationIgnored private var routeWatcher: AudioRouteWatcher?
     @ObservationIgnored private var sessionGeneration = 0
@@ -592,23 +600,40 @@ final class SubtitleModel {
         localPlaybackPath.interrupt()
     }
 
-    private func watchRoutes() {
-        guard routeWatcher == nil else { return }
-        let input = scope.captures(.local) ? inputDeviceUID : nil
-        let remote = scope.captures(.remote) ? remoteOutputDeviceUID : nil
-        let local = scope.captures(.local) && !outputDeviceUID.isEmpty ? outputDeviceUID : nil
-        let watcher = AudioRouteWatcher {
-            AudioRouteSnapshot.read(inputUID: input, remoteUID: remote, localUID: local)
+    /// Ensures the route watcher is listening and resolves the current
+    /// endpoints on its serial queue, pinning the exact snapshot validated by
+    /// `startPrepared` as the baseline for both initial starts and rebuilds.
+    private func syncRouteWatcher(
+        scope: CaptureScope,
+        inputUID: String,
+        outputUID: String,
+        remoteOutputUID: String
+    ) async -> AudioRouteSnapshot.Resolution? {
+        let capturesLocal = scope.captures(.local)
+        let capturesRemote = scope.captures(.remote)
+        #if DEBUG
+        let resolveOverride = resolveRouteForTesting
+        #else
+        let resolveOverride: (@Sendable (String, String, String) -> AudioRouteSnapshot.Resolution)? = nil
+        #endif
+        let watcher = routeWatcher ?? AudioRouteWatcher()
+        routeWatcher = watcher
+        let generation = sessionGeneration
+        return await watcher.sync {
+            resolveOverride?(inputUID, outputUID, remoteOutputUID)
+                ?? AudioRouteSnapshot.resolve(
+                    inputUID: capturesLocal ? inputUID : nil,
+                    remoteUID: capturesRemote ? remoteOutputUID : nil,
+                    localUID: capturesLocal && !outputUID.isEmpty ? outputUID : nil
+                )
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
                 BridgeLog.audio.notice("selected audio endpoint changed; rebuilding routes")
                 self.stop(preserveRouteWatcher: true)
                 self.start(preserveTranscript: true)
             }
         }
-        routeWatcher = watcher
-        watcher.start()
     }
 
     private func stopWatchingRoutes() {
@@ -633,32 +658,27 @@ final class SubtitleModel {
         // themselves; refuse rather than running a session that cannot work.
         // Transcription is exempt — see `hasUsableLanguagePair`.
         guard hasUsableLanguagePair else {
-            status = .failed(StartFailure.sameLanguages.message)
+            failStartup(StartFailure.sameLanguages.message, reason: "same languages")
             return
         }
         guard providerSupportsLanguages else {
-            status = .failed(StartFailure.unsupportedLanguage.message)
+            failStartup(StartFailure.unsupportedLanguage.message, reason: "unsupported language")
             return
         }
 
+        scopeBeforeStartup = preserveTranscript ? nil : runningScope
         isRunning = true
         sessionGeneration &+= 1
+        let generationAtStart = sessionGeneration
         audioNotice = nil
         status = .connecting
-        watchRoutes()
-        // Pinned for the session's lifetime. The picker is disabled while
-        // running, but the entries already on the board were produced under
-        // the mode that was current when they arrived, and the view reads this
-        // rather than the live preference to decide how to lay them out.
-        runningMode = mode
+        // Updated immediately so views checking microphone ownership during
+        // `.connecting` (e.g. `DiagnosticsView`) reflect the starting scope;
+        // restored if validation fails or the user cancels before it finishes.
         runningScope = scope
 
-        // Keychain and Core Audio device discovery can both synchronously
-        // cross process boundaries. Keep that work away from the main actor so
-        // pressing Start never stalls window input or the first animation.
-        let inputUID = inputDeviceUID
-        let outputUID = outputDeviceUID
-        let remoteOutputUID = remoteOutputDeviceUID
+        // Keychain inspection can synchronously cross process boundaries. Keep
+        // it off the main actor so pressing Start never stalls window input.
         let provider = provider
         #if DEBUG
         let loadCredentials = loadCredentialsForTesting
@@ -672,66 +692,100 @@ final class SubtitleModel {
                 #endif
                 // Evaluate completeness off the main actor because Vertex ADC
                 // inspection reads the local credentials file.
-                let credentialErrorKey = credentials.validationErrorKey
-                return (
-                    credentials,
-                    credentialErrorKey,
-                    inputUID.isEmpty ? AudioInputDevice.systemDefault : AudioInputDevice.named(uid: inputUID),
-                    AudioOutputDevice.named(uid: outputUID),
-                    remoteOutputUID.isEmpty ? AudioOutputDevice.systemDefault : AudioOutputDevice.named(uid: remoteOutputUID)
-                )
+                return (credentials: credentials, credentialErrorKey: credentials.validationErrorKey)
             }.value
-            guard !Task.isCancelled, let self, self.isRunning else { return }
-            if let errorKey = prepared.1 {
-                BridgeLog.socket.error("[session-start] rejected \(provider.rawValue) credentials: \(errorKey)")
-                self.isRunning = false
-                self.stopWatchingRoutes()
-                self.startupTask = nil
-                self.endRecording()
-                self.status = .failed(t(errorKey))
+            guard !Task.isCancelled, let self, self.isRunning,
+                  self.sessionGeneration == generationAtStart else { return }
+            if let errorKey = prepared.credentialErrorKey {
+                self.failStartup(
+                    t(errorKey),
+                    reason: "rejected \(provider.rawValue) credentials: \(errorKey)"
+                )
                 return
             }
             await self.startPrepared(
-                credentials: prepared.0,
-                inputDevice: prepared.2,
-                localOutputDevice: prepared.3,
-                remoteOutputDevice: prepared.4,
+                credentials: prepared.credentials,
+                generationAtStart: generationAtStart,
                 preserveTranscript: preserveTranscript
             )
         }
     }
 
+    private func failStartup(_ message: String, reason: String) {
+        BridgeLog.socket.error("[session-start] aborted: \(reason)")
+        isRunning = false
+        if let scopeBeforeStartup { runningScope = scopeBeforeStartup }
+        scopeBeforeStartup = nil
+        stopWatchingRoutes()
+        startupTask = nil
+        endRecording()
+        status = .failed(message)
+    }
+
     private func startPrepared(
         credentials: CredentialStore.ForProvider,
-        inputDevice: AudioInputDevice?,
-        localOutputDevice: AudioOutputDevice?,
-        remoteOutputDevice: AudioOutputDevice?,
-        preserveTranscript: Bool = false
+        generationAtStart: Int,
+        preserveTranscript: Bool
     ) async {
-        guard isRunning else { return }
-        if !preserveTranscript {
-            clearEntries()
-            pinBoard()
-            if recorder == nil { beginRecording() }
-        }
-        if scope.captures(.local) {
-            guard !AudioRoutePolicy.missingExplicitInput(uid: inputDeviceUID, resolved: inputDevice) else {
-                status = .failed(t("audio.inputMissing"))
+        guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
+        let capturedScope = runningScope
+        let inputUID = inputDeviceUID
+        let outputUID = outputDeviceUID
+        let remoteOutputUID = remoteOutputDeviceUID
+
+        // Install/sync the route watcher first and validate the exact endpoints
+        // it captured, before clearing the previous board, updating `runningMode`,
+        // or opening a recording.
+        guard let devices = await syncRouteWatcher(
+            scope: capturedScope,
+            inputUID: inputUID,
+            outputUID: outputUID,
+            remoteOutputUID: remoteOutputUID
+        ) else { return }
+        guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
+
+        let inputDevice = devices.input
+        let localOutputDevice = devices.local
+        let remoteOutputDevice = devices.remote
+        if capturedScope.captures(.local) {
+            guard !AudioRoutePolicy.missingExplicitInput(uid: inputUID, resolved: inputDevice) else {
+                failStartup(
+                    t("audio.inputMissing"),
+                    reason: "missing input device \(inputUID)"
+                )
                 return
             }
             guard !AudioRoutePolicy.feedsOwnOutput(input: inputDevice, outputs: [
-                outputDeviceUID.isEmpty ? nil : localOutputDevice,
-                scope.captures(.remote) ? remoteOutputDevice : nil,
+                outputUID.isEmpty ? nil : localOutputDevice,
+                capturedScope.captures(.remote) ? remoteOutputDevice : nil,
             ]) else {
-                status = .failed(t("audio.feedbackRoute"))
+                failStartup(
+                    t("audio.feedbackRoute"),
+                    reason: "feedback audio route"
+                )
                 return
             }
         }
-        if scope.captures(.remote), !remoteOutputDeviceUID.isEmpty, remoteOutputDevice == nil {
-            status = .failed(t("audio.outputMissing"))
+        if capturedScope.captures(.remote), !remoteOutputUID.isEmpty, remoteOutputDevice == nil {
+            failStartup(
+                t("audio.remoteOutputMissing"),
+                reason: "missing remote output device \(remoteOutputUID)"
+            )
             return
         }
-        if scope.captures(.local), !outputDeviceUID.isEmpty, localOutputDevice == nil {
+
+        // Pinned for the session's lifetime. The picker is disabled while
+        // running, but the entries already on the board were produced under
+        // the mode that was current when they arrived, and the view reads this
+        // rather than the live preference to decide how to lay them out.
+        runningMode = mode
+        if !preserveTranscript {
+            clearEntries()
+            scopeBeforeStartup = nil
+            pinBoard()
+            if recorder == nil { beginRecording() }
+        }
+        if capturedScope.captures(.local), !outputUID.isEmpty, localOutputDevice == nil {
             audioNotice = t("audio.outputMissing")
         }
 
@@ -744,9 +798,8 @@ final class SubtitleModel {
         // Transcribing, nothing is rendered into anything — the target is
         // dropped and the same socket returns only the transcript, still with
         // its source language pinned so ASR knows what it is hearing.
-        let generationAtStart = sessionGeneration
         let remoteRouteReady: Bool
-        if scope.captures(.remote) {
+        if capturedScope.captures(.remote) {
             remoteRouteReady = await startPlayer(
                 direction: .remote, device: remoteOutputDevice,
                 originalVolume: remoteOriginalVolume,
@@ -755,7 +808,7 @@ final class SubtitleModel {
         } else { remoteRouteReady = false }
         guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
         let localRouteReady: Bool
-        if scope.captures(.local), !outputDeviceUID.isEmpty, localOutputDevice != nil {
+        if capturedScope.captures(.local), !outputUID.isEmpty, localOutputDevice != nil {
             localRouteReady = await startPlayer(
                 direction: .local, device: localOutputDevice,
                 originalVolume: localOriginalVolume, translationVolume: localTranslationVolume
@@ -777,7 +830,7 @@ final class SubtitleModel {
 
         let hangoverSeconds = provider.silenceHangoverSeconds
 
-        if scope.captures(.remote) {
+        if capturedScope.captures(.remote) {
             let wantsAudio = translates && remoteRouteReady
                 && (!provider.supportsTextOnlyMode || gains.remoteTranslation > 0)
             let downlink = makeClient(
@@ -798,7 +851,7 @@ final class SubtitleModel {
         // never while transcribing — there is no translation to speak — never
         // when our own side is not captured in the first place, and not while
         // its volume is zero on providers that support text-only mode.
-        if scope.captures(.local) {
+        if capturedScope.captures(.local) {
             let wantsAudio = translates && localRouteReady
                 && (!provider.supportsTextOnlyMode || gains.localTranslation > 0)
             let uplink = makeClient(
@@ -828,8 +881,8 @@ final class SubtitleModel {
         guard isRunning, sessionGeneration == generationAtStart else { return }
 
         let session = CallAudioSession(sourceBundleID: sourceBundleID)
-        session.capturesUplink = scope.captures(.local)
-        session.capturesDownlink = scope.captures(.remote)
+        session.capturesUplink = capturedScope.captures(.local)
+        session.capturesDownlink = capturedScope.captures(.remote)
         session.uplinkDevice = inputDevice
         // Route ownership is independent of gain: zero must really mute.
         // If playback could not open, leave the source application's route intact.
@@ -922,6 +975,20 @@ final class SubtitleModel {
         if !preserveRouteWatcher { stopWatchingRoutes() }
         sessionGeneration &+= 1
         guard isRunning else { return }
+        startupTask?.cancel()
+        startupTask = nil
+        speechRequestTask?.cancel()
+        speechRequestTask = nil
+        textOnlyLanes.removeAll()
+        if let scopeBeforeStartup {
+            // The old board is already sealed. Cancelling a new start must
+            // not change its end time, history, or capture scope.
+            runningScope = scopeBeforeStartup
+            self.scopeBeforeStartup = nil
+            isRunning = false
+            status = .idle
+            return
+        }
         for direction in Direction.allCases {
             board.finishServerEntries(direction, status: "interrupted")
             if preserveRouteWatcher { board.seal(direction) }
@@ -929,8 +996,6 @@ final class SubtitleModel {
         isRunning = false
         canHoldOriginal = false
         holdHotKey.unregister()
-        startupTask?.cancel()
-        startupTask = nil
         session?.stop()
         session = nil
         agent.end()
@@ -985,9 +1050,8 @@ final class SubtitleModel {
 
     /// The setup a board was filled under, pinned when a fresh session starts.
     ///
-    /// Separate from `runningMode` and `runningScope` because those are set at
-    /// the top of `start()`, before the previous board is cleared — and that
-    /// board has to be saved under the setup it was actually produced with.
+    /// A new start can update the live mode and scope before clearing the
+    /// previous board. Save each board with the setup that produced it.
     private struct BoardSetup {
         let mode: SessionMode
         let scope: CaptureScope
@@ -1015,7 +1079,7 @@ final class SubtitleModel {
     private static let autosaveDelay: Duration = .seconds(5)
 
     private func pinBoard() {
-        boardSetup = BoardSetup(mode: mode, scope: scope,
+        boardSetup = BoardSetup(mode: runningMode, scope: runningScope,
                                 myLanguage: myLanguage, theirLanguage: theirLanguage)
     }
 
@@ -1032,7 +1096,7 @@ final class SubtitleModel {
     private func record(setup: BoardSetup) -> SessionRecord? {
         let turns = board.turns
         guard let first = turns.first, let last = turns.last else { return nil }
-        let endedAt = isRunning ? Date.now : (boardEndedAt ?? last.startedAt)
+        let endedAt = isRunning && scopeBeforeStartup == nil ? Date.now : (boardEndedAt ?? last.startedAt)
         return SessionRecord(
             id: liveSessionID,
             startedAt: first.startedAt,
