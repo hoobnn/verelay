@@ -498,11 +498,97 @@ struct DiagnosticsModelTests {
         #expect(diagnostics.fileLines.contains { $0.isError })
     }
 
+    @Test func normalCompletionSealsFileEventsWithoutLosingTheFinalLine() async throws {
+        let wav = try writeTemporaryWAV(seconds: 0.1)
+        defer { try? FileManager.default.removeItem(at: wav) }
+        let session = StubFileSession(autoReady: true, autoFinish: true)
+        let diagnostics = DiagnosticsModel()
+        diagnostics.loadCredentialsForTesting = { _ in .qwen(.init(apiKey: "k", workspaceID: "test")) }
+        diagnostics.makeSessionForTesting = { _ in session }
+        session.setOnSendAudio { [weak session] in session?.emit(.translationComplete("final")) }
+        diagnostics.streamFile(at: wav, using: makeSubtitleModel())
+        try #require(await waitUntilMain { !diagnostics.isStreamingFile })
+        #expect(diagnostics.fileLines.contains { $0.text == "final" })
+        #expect(diagnostics.fileLines.last?.text == t("diagnostics.file.finished"))
+        let saved = diagnostics.fileLines
+        session.emit(.translationComplete("late"))
+        session.emit(.failed("late failure"))
+        await Task.yield()
+        #expect(diagnostics.fileLines == saved)
+    }
+
+    @Test func closedQwenSessionIgnoresLateReadyFrame() async {
+        let client = QwenTranslationClient(config: .init(
+            apiKey: "test", workspaceID: "llm-valid", targetLanguage: "zh"
+        ))
+        client.installOpenSessionForTesting()
+        client.close()
+        client.receiveFrameForTesting(#"{"type":"session.updated","session":{}}"#)
+        #expect(await client.waitUntilReady(timeout: 0.1) == false)
+    }
+
+    @Test func oneReadyTimeoutDoesNotCancelOtherCallers() async throws {
+        let client = QwenTranslationClient(config: .init(
+            apiKey: "test", workspaceID: "llm-valid", targetLanguage: "zh"
+        ))
+        defer { client.close() }
+        let patient = Task { await client.waitUntilReady(timeout: 3) }
+        await Task.yield()
+        let impatient = await client.waitUntilReady(timeout: 0.03)
+        #expect(!impatient)
+        client.receiveFrameForTesting(#"{"type":"session.updated","session":{}}"#)
+        #expect(await patient.value)
+    }
+
+    @Test func concurrentFinishWaitsForOneAcknowledgement() async throws {
+        let client = QwenTranslationClient(config: .init(
+            apiKey: "test", workspaceID: "llm-valid", targetLanguage: "zh"
+        ))
+        defer { client.close() }
+        client.installOpenSessionForTesting()
+        let sent = Mutex(0)
+        client.outboundSendForTesting = { text, complete in
+            if text.contains("session.finish") { sent.withLock { $0 += 1 } }
+            complete(nil)
+        }
+        let done = Mutex(0)
+        let tasks = (0..<2).map { _ in
+            Task {
+                await client.finish()
+                done.withLock { $0 += 1 }
+            }
+        }
+        try #require(await waitUntil { sent.withLock { $0 > 0 } })
+        #expect(done.withLock { $0 } == 0)
+        client.receiveFrameForTesting(#"{"type":"session.finished"}"#)
+        try #require(await waitUntil(timeout: .seconds(1)) { done.withLock { $0 == 2 } })
+        for task in tasks { await task.value }
+        #expect(sent.withLock { $0 } == 1)
+    }
+
+    @Test func immediateFinishAcknowledgementCannotBeLost() async throws {
+        let client = QwenTranslationClient(config: .init(
+            apiKey: "test", workspaceID: "llm-valid", targetLanguage: "zh"
+        ))
+        client.installOpenSessionForTesting()
+        client.beforeOutboundEnqueueForTesting = { [weak client] in
+            client?.receiveFrameForTesting(#"{"type":"session.finished"}"#)
+        }
+        let done = Mutex(false)
+        let finish = Task {
+            await client.finish()
+            done.withLock { $0 = true }
+        }
+        defer { client.close() }
+        try #require(await waitUntil(timeout: .seconds(1)) { done.withLock { $0 } })
+        await finish.value
+        #expect(client.isFailed)
+    }
+
     /// Real default provider (`QwenTranslationClient`):
     /// 1. `close()` wakes a waiting `waitUntilReady(timeout:)`.
     /// 2. `close()` wakes a waiting `finish()`.
-    /// 3. `close()` racing *before* `storeFinishContinuation` still wakes `finish()`
-    ///    immediately instead of waiting 5 seconds.
+    /// 3. Closing during the send wakes `finish()` without waiting for its timeout.
     /// 4. Concurrent inbound frame delivery during `cancelFileStream()` does not
     ///    race on `onEvent` or leak stale lines into the panel.
     @Test func qwenCloseWakesReadyAndFinishAndIsolatesConcurrentCancel() async throws {
@@ -542,8 +628,7 @@ struct DiagnosticsModelTests {
         #expect(wokeFinish)
         await finishTask.value
 
-        // Close right inside `send(["type": "session.finish"])` before
-        // `storeFinishContinuation` runs on the very next lines.
+        // Close during send, before the outbound queue even sees the frame.
         let racingFinishClient = QwenTranslationClient(config: .init(
             apiKey: "test", workspaceID: "llm-valid", targetLanguage: "zh", sourceLanguage: "en"
         ))

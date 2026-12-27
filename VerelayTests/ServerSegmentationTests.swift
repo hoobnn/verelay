@@ -193,6 +193,33 @@ struct ServerSegmentationTests {
         #expect(f.model.entries[0].responseStatus == "incomplete")
     }
 
+    /// The diagnostic file reader consumes final events directly. Both
+    /// response.text.done (or audio_transcript.done) and the response.done
+    /// envelope can carry the very same final text under different event IDs.
+    @Test(arguments: ["text", "audio_transcript"])
+    func finalTranslationIsDeliveredOncePerOutputItem(modality: String) throws {
+        let client = QwenTranslationClient(config: .init(apiKey: "fixture", workspaceID: "fixture", targetLanguage: "zh"))
+        let finals = Mutex<[String]>([])
+        client.onEvent = { event in
+            if case .translationComplete(let text) = event.payload { finals.withLock { $0.append(text) } }
+        }
+        func send(_ frame: [String: Any]) throws {
+            client.receiveFrameForTesting(String(decoding: try JSONSerialization.data(withJSONObject: frame), as: UTF8.self))
+        }
+        for id in ["first", "second", "fallback", "revised"] {
+            if id != "fallback" {
+                try send(["type": "response.\(modality).done", "item_id": id, "response_id": "r-\(id)",
+                          modality == "text" ? "text" : "transcript": id == "revised" ? "初稿" : "同意"])
+            }
+            try send(["type": "response.done", "response": [
+                "id": "r-\(id)", "status": "completed", "output": [
+                    ["id": id, "content": [["text": id == "revised" ? "定稿" : "同意"]]]
+                ]
+            ]])
+        }
+        #expect(finals.withLock { $0 } == ["同意", "同意", "同意", "初稿", "定稿"])
+    }
+
     @Test func duplicateEventIDsDoNotDuplicateDeltas() throws {
         let f = ServerFixture()
         let frame: [String: Any] = ["event_id": "event-one", "type": "conversation.item.input_audio_transcription.delta", "item_id": "a", "delta": "hello"]

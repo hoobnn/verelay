@@ -324,8 +324,19 @@ final class DiagnosticsModel {
         let loadCredentials: (@Sendable (TranslationProvider) async -> CredentialStore.ForProvider)? = nil
         let makeSession: (@Sendable (CredentialStore.ForProvider) -> any LiveTranslationSession)? = nil
         #endif
+        // Use one ordered delivery path. Closing the writer rejects late
+        // callbacks, but the last translation already queued by finish()
+        // must be visible before the panel announces that it is idle.
+        let (events, writer) = AsyncStream<TranslationEvent>.makeStream()
+        Task { [weak self] in
+            for await event in events {
+                guard let self, self.fileGeneration == generation else { return }
+                self.appendFileEvent(event)
+            }
+            self?.completeFileStream(generation: generation)
+        }
         fileTask = Task { [weak self] in
-            defer { self?.completeFileStream(generation: generation) }
+            defer { writer.finish() }
 
             // The keychain may stop to ask the user, and Vertex reads a file.
             let loaded: (CredentialStore.ForProvider, String?)
@@ -352,6 +363,7 @@ final class DiagnosticsModel {
                 source: source,
                 target: target,
                 phrases: phrases,
+                events: writer,
                 makeSession: makeSession
             ) else { return }
 
@@ -415,6 +427,7 @@ final class DiagnosticsModel {
         source: String,
         target: String,
         phrases: [String: String],
+        events: AsyncStream<TranslationEvent>.Continuation,
         makeSession: (@Sendable (CredentialStore.ForProvider) -> any LiveTranslationSession)? = nil
     ) -> (any LiveTranslationSession)? {
         guard fileGeneration == generation else { return nil }
@@ -427,14 +440,8 @@ final class DiagnosticsModel {
             phrases: phrases,
             diagnosticLabel: "diagnostics-file"
         )
-        // Installed once before connect; old callbacks are ignored by
-        // `fileGeneration` rather than mutating `onEvent` concurrently.
-        client.onEvent = { [weak self] event in
-            Task { @MainActor [weak self] in
-                guard let self, self.fileGeneration == generation else { return }
-                self.appendFileEvent(event)
-            }
-        }
+        // Install once. Never replace a callback while the socket is delivering.
+        client.onEvent = { event in events.yield(event) }
         fileClient = client
         client.connect()
         return client
@@ -487,7 +494,7 @@ final class DiagnosticsModel {
         }
     }
 
-    private nonisolated static func stream(
+    @concurrent private nonisolated static func stream(
         url: URL,
         into client: any LiveTranslationSession,
         releaseAccess: (@Sendable () -> Void)?
@@ -513,7 +520,10 @@ final class DiagnosticsModel {
             let toRead = AVAudioFrameCount(min(Int64(framesPerChunk), remaining))
             try file.read(into: buffer, frameCount: toRead)
             guard buffer.frameLength > 0 else { break }
-            client.sendAudio(try resampler.convert(buffer))
+            let pcm = try resampler.convert(buffer)
+            try Task.checkCancellation()
+            if client.isFailed { break }
+            client.sendAudio(pcm)
             // 100 ms per chunk, matching the service's expected input rate.
             try await Task.sleep(for: .milliseconds(100))
         }

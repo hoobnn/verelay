@@ -7,6 +7,7 @@ struct DiagnosticsView: View {
     @Bindable var model: SubtitleModel
     @State private var diagnostics = DiagnosticsModel()
     @State private var isPickingFile = false
+    @State private var acceptsFileResult = false
 
     var body: some View {
         ScrollView {
@@ -29,6 +30,9 @@ struct DiagnosticsView: View {
             diagnostics.refreshProcessReport(sourceBundleID: model.sourceBundleID)
         }
         .onDisappear {
+            // The picker can deliver its result after the panel disappears.
+            acceptsFileResult = false
+            isPickingFile = false
             diagnostics.stopMetering()
             diagnostics.cancelFileStream()
         }
@@ -41,6 +45,8 @@ struct DiagnosticsView: View {
             isPresented: $isPickingFile,
             allowedContentTypes: [.wav, .audio]
         ) { result in
+            guard acceptsFileResult else { return }
+            acceptsFileResult = false
             guard case .success(let url) = result else { return }
             diagnostics.streamFile(at: url, using: model)
         }
@@ -101,6 +107,7 @@ struct DiagnosticsView: View {
              subtitle: t("diagnostics.file.note")) {
             HStack(spacing: 10) {
                 Button {
+                    acceptsFileResult = true
                     isPickingFile = true
                 } label: {
                     Label(t("diagnostics.file.choose"), systemImage: "folder")
