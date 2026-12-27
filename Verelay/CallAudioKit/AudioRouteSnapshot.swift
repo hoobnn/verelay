@@ -93,8 +93,8 @@ nonisolated struct AudioRouteSnapshot: Equatable, Sendable {
 /// for example on a device that was absent when they were attached.
 nonisolated final class AudioRouteWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.route-watch", qos: .utility)
-    private let read: @Sendable () -> AudioRouteSnapshot
-    private let onChange: @Sendable () -> Void
+    private var resolve: (@Sendable () -> AudioRouteSnapshot.Resolution)?
+    private var onChange: (@Sendable () -> Void)?
     private var previous: AudioRouteSnapshot?
     private var block: AudioObjectPropertyListenerBlock?
     private var watchedDevices: [AudioDeviceID] = []
@@ -114,21 +114,16 @@ nonisolated final class AudioRouteWatcher: @unchecked Sendable {
         kAudioDevicePropertyStreamConfiguration,
     ]
 
-    init(read: @escaping @Sendable () -> AudioRouteSnapshot,
-         onChange: @escaping @Sendable () -> Void) {
-        self.read = read
-        self.onChange = onChange
-    }
-
     deinit { detach() }
 
     /// Starts HAL listeners if not yet running and resolves the live endpoints
     /// on the watcher's serial queue, establishing the exact snapshot that
     /// future route changes compare against. Calling this again during an
     /// internal rebuild re-syncs the baseline without reinstalling listeners.
-    func sync<T: Sendable>(
-        _ resolve: @escaping @Sendable () -> (T, AudioRouteSnapshot)
-    ) async -> T? {
+    func sync(
+        _ resolve: @escaping @Sendable () -> AudioRouteSnapshot.Resolution,
+        onChange: @escaping @Sendable () -> Void
+    ) async -> AudioRouteSnapshot.Resolution? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 guard !stopped else { continuation.resume(returning: nil); return }
@@ -149,15 +144,21 @@ nonisolated final class AudioRouteWatcher: @unchecked Sendable {
                 }
                 pending?.cancel()
                 pending = nil
-                let (resolved, snapshot) = resolve()
-                previous = snapshot
-                watch(snapshot)
+                // A rebuild can change the endpoints. Refresh the reader
+                // and the session that owns its callbacks together.
+                self.resolve = resolve
+                self.onChange = onChange
+                let resolved = resolve().validated()
+                previous = resolved.snapshot
+                watch(resolved.snapshot)
                 continuation.resume(returning: resolved)
             }
         }
     }
 
-    func stop() { queue.sync { detach() } }
+    // HAL can block. The owner invalidates callbacks before yielding the
+    // main actor, so teardown need not wait for a pending device read.
+    func stop() { queue.async { [self] in detach() } }
 
     #if DEBUG
     func evaluateForTesting() { queue.async { [self] in evaluate() } }
@@ -171,12 +172,12 @@ nonisolated final class AudioRouteWatcher: @unchecked Sendable {
     }
 
     private func evaluate() {
-        guard running else { return }
-        let snapshot = read()
+        guard running, let resolve else { return }
+        let snapshot = resolve().validated().snapshot
         watch(snapshot)
         guard snapshot != previous else { return }
         previous = snapshot
-        onChange()
+        onChange?()
     }
 
     private func watch(_ snapshot: AudioRouteSnapshot) {
@@ -222,6 +223,8 @@ nonisolated final class AudioRouteWatcher: @unchecked Sendable {
         }
         block = nil
         previous = nil
+        resolve = nil
+        onChange = nil
     }
 }
 

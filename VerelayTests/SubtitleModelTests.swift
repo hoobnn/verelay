@@ -128,13 +128,13 @@ struct SubtitleEntryTests {
         model.ingestForTesting(.translationDelta(" "), from: .local)
 
         func boardInvalidated(by change: () -> Void) -> Bool {
-            var invalidated = false
+            let invalidated = LockedBox(false)
             withObservationTracking {
                 _ = model.visibleEntries
                 _ = model.entryCount
-            } onChange: { invalidated = true }
+            } onChange: { invalidated.withLock { $0 = true } }
             change()
-            return invalidated
+            return invalidated.current
         }
 
         #expect(boardInvalidated { model.ingestForTesting(.translationDelta("Hi"), from: .local) })
@@ -2015,6 +2015,29 @@ struct SessionConfigTests {
         #expect(!model.isRunning)
         #expect(!model.isWatchingRoutesForTesting)
         #expect(captureStarts.current == 3)
+    }
+
+    @Test func rebuiltRouteWatcherUsesTheNewReaderAndCallback() async throws {
+        let watcher = AudioRouteWatcher()
+        defer { watcher.stop() }
+        let reads = LockedBox(0)
+        let freshChanges = LockedBox(0)
+        let empty = AudioRouteSnapshot.Resolution(
+            input: nil, remote: nil, local: nil,
+            snapshot: .init(input: nil, remote: nil, local: nil)
+        )
+        _ = await watcher.sync { empty } onChange: { Issue.record("old session notified") }
+        _ = await watcher.sync {
+            reads.withLock { $0 += 1 }
+            var current = empty
+            if reads.current > 1 {
+                current.snapshot = .init(input: .init(id: 203, sampleRate: 48_000, alive: 1, channels: 1),
+                                         remote: nil, local: nil)
+            }
+            return current
+        } onChange: { freshChanges.withLock { $0 += 1 } }
+        watcher.evaluateForTesting()
+        try #require(await waitUntil { freshChanges.current == 1 })
     }
 
     /// A queued route-change callback from an already-stopped watcher must be
