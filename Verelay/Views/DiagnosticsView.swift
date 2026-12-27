@@ -7,6 +7,7 @@ struct DiagnosticsView: View {
     @Bindable var model: SubtitleModel
     @State private var diagnostics = DiagnosticsModel()
     @State private var isPickingFile = false
+    @State private var acceptsFileResult = false
 
     var body: some View {
         ScrollView {
@@ -28,7 +29,13 @@ struct DiagnosticsView: View {
         .onAppear {
             diagnostics.refreshProcessReport(sourceBundleID: model.sourceBundleID)
         }
-        .onDisappear { diagnostics.stopMetering() }
+        .onDisappear {
+            // The picker can deliver its result after the panel disappears.
+            acceptsFileResult = false
+            isPickingFile = false
+            diagnostics.stopMetering()
+            diagnostics.cancelFileStream()
+        }
         // A session started or stopped while the panel is open: hand the
         // microphone over, or take it back.
         .onChange(of: model.isRunning && model.runningScope.captures(.local)) { _, owns in
@@ -38,12 +45,10 @@ struct DiagnosticsView: View {
             isPresented: $isPickingFile,
             allowedContentTypes: [.wav, .audio]
         ) { result in
+            guard acceptsFileResult else { return }
+            acceptsFileResult = false
             guard case .success(let url) = result else { return }
-            // A file chosen through the panel comes with a scoped grant that
-            // has to be opened explicitly, even with the sandbox off.
-            let scoped = url.startAccessingSecurityScopedResource()
             diagnostics.streamFile(at: url, using: model)
-            if scoped { url.stopAccessingSecurityScopedResource() }
         }
     }
 
@@ -102,6 +107,7 @@ struct DiagnosticsView: View {
              subtitle: t("diagnostics.file.note")) {
             HStack(spacing: 10) {
                 Button {
+                    acceptsFileResult = true
                     isPickingFile = true
                 } label: {
                     Label(t("diagnostics.file.choose"), systemImage: "folder")
