@@ -588,6 +588,7 @@ final class SubtitleModel {
     var audioNotice: String?
 
     func interruptTranslation() {
+        agent.skipCurrentSpeech()
         remotePlaybackPath.interrupt()
         localPlaybackPath.interrupt()
     }
@@ -1429,7 +1430,8 @@ extension SubtitleModel {
             },
             interrupt: { throughTurn in
                 playback.interruptAgent(through: throughTurn, token: playbackToken)
-            }
+            },
+            handBack: { playback.handBack(token: playbackToken) }
         )
         agent.onTurn = { [weak self] turn in
             guard let self else { return }
@@ -1457,10 +1459,14 @@ extension SubtitleModel {
             agent.noteRemoteSpeechStarted()
         case (.remote, .transcriptComplete(let text)):
             agent.noteRemote(text)
-        case (.local, .speechStarted), (.local, .transcript), (.local, .transcriptDelta):
+        case (.local, .speechStarted):
             agent.noteLocalSpeech()
+        case (.local, .transcript), (.local, .transcriptDelta):
+            if !localPlaybackPath.wasOpenAtHandBack(event) { agent.noteLocalSpeech() }
         case (.local, .translationComplete(let text)):
-            agent.noteLocalSpeech()
+            // Keep late text in the conversation without taking the floor
+            // back from the agent for a sentence the user already finished.
+            if !localPlaybackPath.wasOpenAtHandBack(event) { agent.noteLocalSpeech() }
             // A sentence translated in parts is re-sent whole as each part
             // lands; the card it belongs to keeps it one thing we said.
             var utterance: String?

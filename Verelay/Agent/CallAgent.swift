@@ -51,6 +51,7 @@ final class CallAgent {
         var enqueue: @Sendable (_ pcm: Data, _ turn: Int, _ onSettled: @escaping @Sendable (Bool) -> Void) -> AudioDelivery
         var endTurn: @Sendable (_ turn: Int) -> Void
         var interrupt: @Sendable (_ throughTurn: Int) -> Void
+        var handBack: @Sendable () -> Void
     }
 
     enum Phase: Equatable {
@@ -361,8 +362,24 @@ final class CallAgent {
         phase = .handedOver
     }
 
+    /// Skip includes speech that is already on the board but has not yet
+    /// reached the player. Leave unrelated pending questions and handoffs alone.
+    func skipCurrentSpeech() {
+        guard phase == .speaking else { return }
+        let isRealtime = config?.backend == .doubaoRealtime
+        if isRealtime {
+            invalidateRealtimeOutput()
+            realtime?.cancelResponse()
+        }
+        interruptPendingOutput()
+        if isRealtime { finishRealtimeTurn(interrupted: true) }
+        phase = .listening
+        if !isRealtime, !unanswered.isEmpty { scheduleReply(after: replyDelay) }
+    }
+
     func handBack() {
         guard config != nil, phase == .handedOver || isFailed else { return }
+        playbackSink?.handBack()
         if let config, config.backend == .doubaoRealtime {
             if manualCaptureActive { flushUnanswered(); captureManualRecords() }
             manualCaptureActive = false

@@ -358,7 +358,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         guard let reason, !retired else { return }
         // Close open translation audio state so queued AI replies can follow
         // after drain even if the socket stays dormant until next speech.
-        onEvent?(.audioComplete)
+        onEvent?(.audioStreamEnded)
         scheduleReconnect(reason: reason)
     }
 

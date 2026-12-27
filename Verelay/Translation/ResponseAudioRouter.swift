@@ -9,9 +9,9 @@ import Foundation
 /// speech arriving while user translation is still playing waits in
 /// `pendingAgent` rather than mixing owners in `TranslationPlayer`. Each
 /// deferred agent turn settles once — `true` when accepted by the player or
-/// `false` if retired/discarded/rejected before any frame plays — and
-/// settlement callbacks always fire outside `queue.sync` to prevent recursive
-/// locking or lock-order inversion with `CallAgent`.
+/// `false` if retired/discarded/rejected before any frame plays. Successful
+/// delivery is recorded on the queue before another owner can interrupt.
+/// Drop callbacks run after the synchronous queue operation returns.
 nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     private enum LaneOwner { case none, translation, agent }
     private struct PendingAgentTurn {
@@ -43,6 +43,8 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     private var sourceStops: [String: ContinuousClock.Instant] = [:]
     private var outputSources: [String: String] = [:]
     private var reported = Set<String>()
+    /// Responses already open when the human gave the agent the floor.
+    private var openAtHandBack = Set<String>()
     private var pendingBytes = 0
     private static let budget = 15 * 24_000 * 2
 
@@ -90,7 +92,9 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                 // `active`/`pending` membership — `.responseOpened` already
                 // registers `key` before any audio arrives.
                 let isFirstAudio = reported.insert(key).inserted
-                var drops = claimForUserTranslation(isNewSentence: isFirstAudio)
+                var drops = claimForUserTranslation(
+                    isNewSentence: isFirstAudio && !openAtHandBack.contains(key)
+                )
                 if isFirstAudio, let output = identity.itemID,
                    let source = outputSources[identity.streamID + "/" + output],
                    let stopped = sourceStops[source] {
@@ -109,9 +113,11 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                     drops += advanceIfDrained()
                     return drops
                 }
-                if active == nil { active = key; player?.responseEnded() }
-                if active == key { player?.enqueue(data) }
-                else {
+                if active == nil { active = key }
+                if active == key {
+                    if isFirstAudio { player?.responseEnded() }
+                    player?.enqueue(data)
+                } else {
                     if pending[key] == nil { order.append(key) }
                     pending[key, default: []].append(data)
                     pendingBytes += data.count
@@ -124,8 +130,12 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
             case .responseFinished(let status):
                 if status != "completed" {
                     if active == key {
-                        player?.flush()
-                        player?.responseEnded()
+                        // An opened response can be cancelled before it ever
+                        // contributed PCM. Another source still owns the ring.
+                        if owner == .translation, reported.contains(key) {
+                            player?.flush()
+                            player?.responseEnded()
+                        }
                         active = nil
                     }
                     discard(key)
@@ -155,21 +165,39 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
         Self.fireDrops(drops)
     }
 
-    /// Ends any open translation audio (un-identified sentence or in-flight
-    /// identified responses from a disconnected/finished stream) without
-    /// flushing already-queued user PCM, allowing queued AI speech to follow
-    /// once the player drains.
-    func translationStreamEnded() {
+    /// An untagged sentence end closes only untagged audio. A stream end
+    /// also closes outstanding identified responses so queued AI speech
+    /// can follow after the player's existing PCM drains.
+    func endTranslationAudio(entireStream: Bool) {
         let drops: [DropCallback] = queue.sync {
+            guard entireStream || unidentifiedOpen else { return [] }
             unidentifiedOpen = false
             suppressUnidentified = false
-            if let active { ended.insert(active) }
-            for key in order { ended.insert(key) }
-            guard owner == .translation else { return [] }
-            player?.responseEnded()
+            if entireStream {
+                if let active { ended.insert(active) }
+                for key in order { ended.insert(key) }
+            }
+            if owner == .translation { player?.responseEnded() }
             return advanceIfDrained()
         }
         Self.fireDrops(drops)
+    }
+
+    /// Reserve the user's place even when the provider has opened a response
+    /// but its first audio is still in flight. A later sentence still preempts.
+    func handBack() {
+        queue.sync {
+            openAtHandBack = Set(order)
+            if let active { openAtHandBack.insert(active) }
+            if !openAtHandBack.isEmpty, owner == .none { owner = .translation }
+        }
+    }
+
+    /// Text is batched separately and can arrive after the player has
+    /// drained. Keep the handback snapshot until the next handback.
+    func wasOpenAtHandBack(_ identity: TranslationEvent.Identity) -> Bool {
+        guard let id = identity.responseID ?? identity.itemID else { return false }
+        return queue.sync { openAtHandBack.contains(identity.streamID + "/" + id) }
     }
 
     /// Enqueues AI agent speech for `turn`, returning `.played` if accepted now,
@@ -352,7 +380,8 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
 
     private func advanceTranslationResponses() {
         if let active {
-            guard ended.contains(active), player?.isPlaying != true else { return }
+            guard ended.contains(active),
+                  !reported.contains(active) || player?.isPlaying != true else { return }
             discard(active)
             self.active = nil
         }
@@ -362,9 +391,11 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
             pendingBytes -= chunks.reduce(0) { $0 + $1.count }
             guard !retired.contains(key) else { continue }
             active = key
-            player?.responseEnded()
-            for chunk in chunks { player?.enqueue(chunk) }
-            if ended.contains(key), player?.isPlaying != true {
+            if !chunks.isEmpty {
+                player?.responseEnded()
+                for chunk in chunks { player?.enqueue(chunk) }
+            }
+            if ended.contains(key), chunks.isEmpty || player?.isPlaying != true {
                 discard(key)
                 active = nil
             }

@@ -127,6 +127,15 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         router(for: token)?.agentSpeechEnded(turn: turn)
     }
 
+    func handBack(token: Int) {
+        router(for: token)?.handBack()
+    }
+
+    func wasOpenAtHandBack(_ event: TranslationEvent) -> Bool {
+        guard case .identified(let identity, _) = event else { return false }
+        return router(for: nil)?.wasOpenAtHandBack(identity) == true
+    }
+
     func interruptAgent(through turn: Int? = nil, token: Int? = nil) {
         router(for: token)?.interruptAgent(through: turn)
     }
@@ -161,8 +170,10 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
             return
         }
         switch event {
-        case .audioComplete, .sessionReady, .failed, .finished:
-            router?.translationStreamEnded()
+        case .audioComplete:
+            router?.endTranslationAudio(entireStream: false)
+        case .audioStreamEnded, .sessionReady, .failed, .finished:
+            router?.endTranslationAudio(entireStream: true)
         case .streamStarted:
             router?.interruptTranslation()
         case .speechStopped:

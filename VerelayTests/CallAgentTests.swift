@@ -336,7 +336,8 @@ struct CallAgentTests {
                     return result
                 },
                 endTurn: originalSink.endTurn,
-                interrupt: originalSink.interrupt
+                interrupt: originalSink.interrupt,
+                handBack: originalSink.handBack
             )
 
             let agentFull = pcmChunk(seconds: 15.0, byte: 0xAA)
@@ -1398,7 +1399,7 @@ struct CallAgentTests {
         for turn in 1...120 {
             order.withLock { $0.removeAll() }
             router.enqueueUnidentified(userChunk)
-            router.translationStreamEnded()
+            router.endTranslationAudio(entireStream: true)
             let d1 = router.enqueueAgentAudio(aiChunk1, turn: turn) { _ in }
             #expect(d1 == .queued)
 
@@ -1481,6 +1482,182 @@ struct CallAgentTests {
 
         #expect(queued2.withLock { $0 } == [freshPCM])
         #expect(abs(player2.queuedTranslationSeconds - 0.2) < 0.001)
+    }
+
+    @Test func skipBeforeFirstChatChunkWithdrawsUnheardSpeech() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, player: player)
+        defer { model.stop(); harness.cleanUp() }
+        agent.noteRemote("Friday?")
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0)
+        await harness.until { harness.speeches.count == 1 }
+        try #require(agent.phase == .speaking && model.entries.contains { $0.translation == "Friday works." })
+        model.interruptTranslation()
+        harness.speeches[0].onAudio(pcmChunk(seconds: 0.20, byte: 0x33))
+        harness.finishSpeech(0)
+        await harness.until { agent.phase == .listening }
+        #expect(player.queuedTranslationSeconds == 0)
+        #expect(!agent.historyForTesting.contains { $0.content == "Friday works." })
+        #expect(!model.entries.contains { $0.translation == "Friday works." })
+
+        agent.noteRemote("And Saturday?")
+        await harness.until { harness.chats.count == 2 }
+        harness.finishChat(1, .success(#"{"say":"Saturday too.","gloss":"","hang_up":false}"#))
+        await harness.until { harness.speeches.count == 2 }
+        harness.speeches[1].onAudio(pcmChunk(seconds: 0.1, byte: 0x55))
+        harness.finishSpeech(1)
+        await harness.until { agent.phase == .listening }
+        #expect(player.queuedTranslationSeconds == 0.1)
+        #expect(agent.historyForTesting.last?.content == "Saturday too.")
+    }
+
+    @Test func skipBeforeFirstRealtimeChunkWithdrawsUnheardSpeech() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        realtime.emit(.responseText, text: "Already on screen.", final: true, response: "a")
+        try #require(await waitUntilMain { agent.phase == .speaking && model.entries.contains { $0.translation == "Already on screen." } })
+        model.interruptTranslation()
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.20, byte: 0x33), response: "a")
+        realtime.emit(.responseDone, response: "a")
+        try #require(await waitUntilMain { agent.phase == .listening })
+        #expect(player.queuedTranslationSeconds == 0)
+        #expect(!agent.historyForTesting.contains { $0.content == "Already on screen." })
+        #expect(!model.entries.contains { $0.translation == "Already on screen." })
+
+        realtime.emit(.sourceSpeechStarted)
+        realtime.emit(.responseText, text: "Next reply.", final: true, response: "b")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.1, byte: 0x55), response: "b")
+        realtime.emit(.responseDone, response: "b")
+        try #require(await waitUntilMain { agent.historyForTesting.last?.content == "Next reply." })
+        #expect(player.queuedTranslationSeconds == 0.1)
+    }
+
+    /// Qwen supports concurrent responses and keeps untagged frames on its
+    /// fallback path. An untagged audio.done must not close another response.
+    @Test func unidentifiedAudioEndLeavesOtherResponsesOpen() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [UInt8]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm.first!) } }
+        let path = TranslationPlaybackPath()
+        path.install(player)
+        defer { path.stop() }
+        let batcher = TranslationEventBatcher(
+            label: "com.ikuyu.verelay.test-qwen",
+            deliver: { _ in },
+            deliverAudio: { path.enqueue($0) },
+            audioEvent: { path.audioEvent($0) }
+        )
+        let qwen = QwenTranslationClient(config: .init(
+            apiKey: "fixture", workspaceID: "fixture", targetLanguage: "en", wantsAudio: true
+        ))
+        qwen.onEvent = { batcher.submit($0) }
+        func send(_ frame: [String: Any]) throws {
+            let json = try JSONSerialization.data(withJSONObject: frame)
+            qwen.receiveFrameForTesting(String(decoding: json, as: UTF8.self))
+        }
+        let first = pcmChunk(seconds: 0.05, byte: 0x11)
+        let second = pcmChunk(seconds: 0.10, byte: 0x22)
+        try send(["type": "response.created", "response": ["id": "A"]])
+        try send(["type": "response.audio.delta", "response_id": "A", "delta": first.base64EncodedString()])
+        try send(["type": "response.created", "response": ["id": "B"]])
+        try send(["type": "response.audio.done"])
+        try send(["type": "response.done", "response": ["id": "A", "status": "completed"]])
+        try send(["type": "response.audio.delta", "response_id": "B", "delta": second.base64EncodedString()])
+        try send(["type": "response.audio.done", "response_id": "B"])
+        for _ in 0..<20 where queued.withLock({ $0.count }) < 2 {
+            _ = try player.renderOffline(frames: 1024)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(queued.withLock { $0 } == [0x11, 0x22])
+    }
+
+    /// A translation with no audio of its own must not flush the agent's output.
+    @Test func cancellingSilentQwenResponsePreservesAgentAudio() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let qwen = QwenTranslationClient(config: .init(
+            apiKey: "fixture", workspaceID: "fixture", targetLanguage: "en", wantsAudio: true
+        ))
+        qwen.onEvent = { batcher.submit($0) }
+        realtime.emit(.ready)
+        realtime.emit(.responseText, text: "Continue.", final: true, response: "rt")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.75, byte: 0x33), response: "rt")
+        try #require(await waitUntilMain { player.queuedTranslationSeconds == 0.75 })
+        qwen.receiveFrameForTesting(#"{"type":"response.created","response":{"id":"silent"}}"#)
+        try #require(player.queuedTranslationSeconds == 0.75)
+        qwen.receiveFrameForTesting(#"{"type":"response.done","response":{"id":"silent","status":"cancelled","output":[]}}"#)
+        #expect(player.queuedTranslationSeconds == 0.75)
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.25, byte: 0x44), response: "rt")
+        realtime.emit(.responseDone, response: "rt")
+        try #require(await waitUntilMain { agent.phase == .listening })
+        #expect(player.queuedTranslationSeconds == 1)
+    }
+
+    /// The user's response is open before handback. Its final text can be
+    /// delivered on the main actor before or after the first audio chunk.
+    @Test(arguments: [false, true])
+    func handBackBeforeFirstUserPCMPlaysTranslationBeforeAgent(lateText: Bool) async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let queued = OSAllocatedUnfairLock(initialState: [UInt8]())
+        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm.first!) } }
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        let batcher = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "s", responseID: "user")
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !agent.isRealtimeConnecting })
+        batcher.submit(.speechStarted)
+        try #require(await waitUntilMain { agent.phase == .handedOver })
+        batcher.submit(.identified(id, .responseOpened))
+        if !lateText {
+            batcher.submit(.identified(id, .translationComplete("Hello.")))
+            try #require(await waitUntilMain { agent.historyForTesting.contains { $0.content == "Hello." } })
+        }
+        agent.handBack()
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !agent.isRealtimeConnecting })
+        realtime.emit(.responseText, text: "Friday works.", final: true, response: "rt")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.20, byte: 0x22), response: "rt")
+        realtime.emit(.responseDone, response: "rt")
+        try #require(await waitUntilMain {
+            agent.phase == .listening && model.entries.contains { $0.translation == "Friday works." }
+        })
+        #expect(player.queuedTranslationSeconds == 0)
+        batcher.submit(.identified(id, .audio(pcmChunk(seconds: 0.05, byte: 0x11))))
+        batcher.submit(.identified(id, .audioComplete))
+        if lateText {
+            batcher.submit(.identified(id, .translationComplete("Hello.")))
+            try #require(await waitUntilMain { agent.historyForTesting.contains { $0.content == "Hello." } })
+            #expect(agent.phase == .listening)
+        }
+        for _ in 0..<15 where queued.withLock({ $0 }) != [0x11, 0x22] {
+            _ = try player.renderOffline(frames: 1024)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(queued.withLock { $0 } == [0x11, 0x22])
+        try #require(await waitUntilMain { agent.historyForTesting.last?.content == "Friday works." })
+        let next = TranslationEvent.Identity(streamID: "s", responseID: "next")
+        batcher.submit(.identified(next, .translationComplete("One more thing.")))
+        try #require(await waitUntilMain { agent.phase == .handedOver })
     }
 }
 

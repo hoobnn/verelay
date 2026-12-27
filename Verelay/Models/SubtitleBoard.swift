@@ -144,7 +144,7 @@ final class SubtitleBoard {
             finishServerEntries(direction, status: "interrupted")
             seal(direction)
         case .itemLinked, .responseFinished, .responseOpened, .sessionReady, .audio,
-             .audioComplete, .speechStarted, .speechStopped, .failed:
+             .audioComplete, .audioStreamEnded, .speechStarted, .speechStopped, .failed:
             break
         }
     }

@@ -167,7 +167,7 @@ nonisolated final class DoubaoTranslationClient: LiveTranslationSession, Transla
         emit(segmenter.closeSource())
         // A dropped stream will not deliver `ttsSentenceEnd`; close audio
         // state while letting already-queued user PCM drain cleanly.
-        emit(.audioComplete)
+        emit(.audioStreamEnded)
     }
 
     func socketFailed(_ message: String) {

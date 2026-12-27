@@ -358,7 +358,8 @@ struct RealtimeAgentIntegrationTests {
         #expect(agent.isRealtimeConnecting)
         #expect(first.state.withLock { $0.aborted } == 1)
         #expect(second.state.withLock { $0.connected } == 1)
-        #expect(configurations.withLock { $0.last?.instructions ?? "" }.contains("four PM is confirmed"))
+        let instructions = configurations.withLock { $0.last?.instructions ?? "" }
+        #expect(instructions.contains("four PM is confirmed"))
         agent.appendRemoteAudio(Data([1, 2]))
         #expect(second.state.withLock { $0.audio }.isEmpty)
         #expect(second.state.withLock { $0.contexts }.isEmpty)
