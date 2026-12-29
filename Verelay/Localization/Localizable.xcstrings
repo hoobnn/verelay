@@ -4411,13 +4411,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The far end already pauses its upload while it is completely silent, such as before a call connects. With this on, the microphone also pauses after 3 seconds below −50 dBFS and resumes on the next sound, including the preceding 0.5 seconds. This reduces billed usage, but very quiet speech may be missed."
+            "value" : "The far end already pauses its upload while it is completely silent, such as before a call connects. With this on, the microphone mutes background audio below −33 dBFS RMS after 1 second, pauses upload after at least 3 seconds of silent tail, and resumes on the next speech with the preceding 0.5 seconds. This reduces billed usage and background voice misrecognition, but very quiet speech may be missed."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "对方一侧在完全静音（例如还没接通）时会自动暂停上传。开启此项后，麦克风低于 −50 dBFS 持续 3 秒也会暂停，一出声就恢复，并补发之前 0.5 秒。可以减少计费用量，但很轻的说话声可能被漏掉。"
+            "value" : "对方一侧在完全静音（例如还没接通）时会自动暂停上传。开启此项后，麦克风低于 −33 dBFS RMS 持续 1 秒即以静音替代背景声、保留至少 3 秒静音尾音后暂停上传，一开口即恢复并补发之前 0.5 秒。可减少计费用量与背景人声误译，但很轻的说话声可能被漏掉。"
           }
         }
       }
@@ -7233,13 +7233,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The far end already pauses its upload while completely silent, after an 8-second tail so the service finishes speaking. It keeps billing during silence, so turning this on is recommended: the microphone then pauses after 8 seconds below −50 dBFS and resumes on the next sound, including the preceding 0.5 seconds."
+            "value" : "The far end already pauses its upload while completely silent, after an 8-second tail so the service finishes speaking. It keeps billing during silence, so turning this on is recommended: the microphone mutes background audio below −33 dBFS RMS after 1 second, pauses upload after at least 8 seconds of silent tail, and resumes on the next speech with the preceding 0.5 seconds (very quiet speech may be missed)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "对方一侧在完全静音时会自动暂停上传（保留 8 秒尾音以便译声说完）。此服务在静音期间也会持续计费，建议开启此项：麦克风低于 −50 dBFS 持续 8 秒后会暂停上传，一出声就恢复并补发之前 0.5 秒。"
+            "value" : "对方一侧在完全静音时会自动暂停上传（保留 8 秒尾音以便译声说完）。此服务在静音期间也会持续计费，建议开启此项：麦克风低于 −33 dBFS RMS 持续 1 秒即以静音替代背景声，保留至少 8 秒静音尾音后暂停上传，一开口即恢复并补发之前 0.5 秒（很轻的说话声可能被漏掉）。"
           }
         }
       }

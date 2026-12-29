@@ -516,6 +516,97 @@ struct CaptureConversionTests {
         #expect(resumed.last?.contains { $0 != 0 } == true)
     }
 
+    /// Real capture-to-socket path: 48 kHz audio through `AudioPath` → `Resampler` →
+    /// 40 ms chunks → `SilenceGate.microphone(hangoverSeconds: 8)`. Fails if coworker
+    /// speech 4.4 s after user speech leaks raw PCM during Gemini's 8 s hangover, if
+    /// upload never pauses after the full zero drain, or if `.remote` mutes -35 dBFS speech.
+    @Test func audioPathMicrophoneGateMutesCoworkerInHangoverWithoutAffectingRemote() async throws {
+        func sine48k(amplitude: Float, seconds: Double) -> [AVAudioPCMBuffer] {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+            let blocks = Int((seconds * 48_000) / 4_800) // 100 ms blocks
+            return (0..<blocks).map { b in
+                let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800)!
+                buf.frameLength = 4_800
+                let ch = buf.floatChannelData![0]
+                for i in 0..<4_800 {
+                    ch[i] = amplitude * sin(Float(b * 4_800 + i) * 2 * .pi * 440 / 48_000)
+                }
+                return buf
+            }
+        }
+
+        func feed(_ buffers: [AVAudioPCMBuffer], into path: SubtitleModel.AudioPath,
+                  draining client: QwenTranslationClient) -> [Data] {
+            var collected: [Data] = []
+            for (index, buf) in buffers.enumerated() {
+                path.enqueue(buf)
+                // Pace below the 16-slot ring and 50-chunk client buffer so no frames are dropped.
+                if index % 8 == 7 || index == buffers.count - 1 {
+                    path.drainForTesting()
+                    collected += client.drainBufferForTesting()
+                }
+            }
+            return collected
+        }
+
+        let localClient = QwenTranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "en"))
+        localClient.simulateDropForTesting()
+        let localPath = SubtitleModel.AudioPath(direction: .local)
+        localPath.install(client: localClient, gatesMicrophone: true, hangoverSeconds: 8)
+
+        // 0.4 s user speech (~-18 dBFS RMS), 4.4 s office noise (~-52 dBFS), 3.0 s coworker (~-35 dBFS RMS), 4.0 s floor.
+        let speechOut = feed(sine48k(amplitude: 0.18, seconds: 0.4), into: localPath, draining: localClient)
+        #expect(speechOut.count >= 9)
+        #expect(speechOut.contains { SilenceGate.peak(of: $0) > 1_000 })
+
+        let preCoworkerOut = feed(sine48k(amplitude: 0.0035, seconds: 4.4), into: localPath, draining: localClient)
+        let coworkerOut = feed(sine48k(amplitude: 0.025, seconds: 3.0), into: localPath, draining: localClient)
+        let postCoworkerOut = feed(sine48k(amplitude: 0.0035, seconds: 4.0), into: localPath, draining: localClient)
+        let afterPaused = feed(sine48k(amplitude: 0.0035, seconds: 1.0), into: localPath, draining: localClient)
+
+        // Full 3.0 s coworker span (75 chunks) and its 12 trailing preroll-evicted chunks must all be digital zeros.
+        #expect(coworkerOut.count == 75)
+        #expect(coworkerOut.allSatisfy { SilenceGate.peak(of: $0) == 0 })
+        #expect(postCoworkerOut.prefix(12).allSatisfy { SilenceGate.peak(of: $0) == 0 })
+
+        // Total zero-filled drain across the full 8 s hangover must be exact 200 chunks, then pause completely.
+        let totalZeros = (preCoworkerOut + coworkerOut + postCoworkerOut)
+            .filter { SilenceGate.peak(of: $0) == 0 }.count
+        #expect(totalZeros == 200)
+        #expect(afterPaused.isEmpty)
+
+        // Far-end `.remote` must pass the exact same -35 dBFS signal untouched.
+        let remoteClient = QwenTranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "zh"))
+        remoteClient.simulateDropForTesting()
+        let remotePath = SubtitleModel.AudioPath(direction: .remote)
+        remotePath.install(client: remoteClient, gatesMicrophone: false, hangoverSeconds: 8)
+        let remoteOut = feed(sine48k(amplitude: 0.025, seconds: 0.4), into: remotePath, draining: remoteClient)
+        #expect(remoteOut.count >= 9)
+        #expect(remoteOut.allSatisfy { SilenceGate.peak(of: $0) > 100 })
+    }
+
+    /// Fails if `AudioPath.flushTail()` zero-pads a short partial tail frame before
+    /// measuring RMS, diluting valid weak speech below the −33 dBFS microphone gate.
+    @Test func audioPathFlushTailPreservesShortWeakSpeechThroughMicrophoneGate() async throws {
+        let client = QwenTranslationClient(config: .init(apiKey: "test", workspaceID: "test", targetLanguage: "en"))
+        client.simulateDropForTesting()
+        let path = SubtitleModel.AudioPath(direction: .local)
+        path.install(client: client, gatesMicrophone: true, hangoverSeconds: 3)
+
+        // 20 ms at 16 kHz (320 samples) with amplitude ~930/32768 (0.0284):
+        // unpadded RMS ≈ 930 (> 734), zero-padded to 40 ms RMS ≈ 658 (< 734).
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320)!
+        buf.frameLength = 320
+        for i in 0..<320 { buf.floatChannelData![0][i] = 0.0284 }
+        path.enqueue(buf)
+        await path.flushTail()
+
+        let chunks = client.drainBufferForTesting()
+        #expect(chunks.count == 1)
+        #expect(SilenceGate.peak(of: chunks[0]) > 800)
+    }
+
     /// Recording does not depend on a socket: the converted audio of a side
     /// lands in that side's file, and only that side's, and plays back at
     /// the length it was captured.
