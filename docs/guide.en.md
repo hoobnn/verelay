@@ -60,7 +60,7 @@ V3 enrollment requires an API key with voice and Voice Cloning access. Postpaid 
 
 ### Take over and hand back
 
-Speak or press Take over to step in; your words continue to be translated. Clicking "Hand back to AI" briefly connects a fresh speech session with recent complete conversation pairs and manual takeover notes, then resumes listening. Goal and material edits made during a call apply on the next handback. The AI and translated human speech may use different voices.
+Speak or press Take over to step in. Your speech continues to be translated. Taking over closes the AI voice session and keeps you in control across device changes. Unmute the translated output for the other side, then choose “Hand back to AI” to reconnect with recent exchanges from this call, manual takeover notes, and the latest goal and reference material. New calls start with an empty conversation.
 
 ### Chat + TTS mode
 
@@ -81,9 +81,9 @@ Install a loopback audio device such as [BlackHole](https://existential.audio/bl
 
 With an output device chosen for "What others hear", hold ⌃⌥O (from any app) or the microphone button in the session bar to let the other side hear your own voice, without the delay of translation and speech synthesis. This works even if the original volume is 0. Change or turn off the shortcut in Settings › Audio.
 
-- What you say while holding is neither translated nor subtitled; it is still recorded if recordings are on.
+- Speech during a hold stays out of the translation and subtitles. It is still recorded if recordings are on. If you hold both the shortcut and the button, release both to resume translation. Echo cancellation silences about 30 ms at each transition so the filter tail cannot cross into the other path.
 - Translated speech still playing from before pauses, and continues when you let go.
-- During an AI agent call, holding counts as taking over; click "Hand back to AI" to resume.
+- During an AI agent call, holding counts as taking over. Release all controls before clicking "Hand back to AI" to resume.
 
 ### Echo removal
 
@@ -95,15 +95,17 @@ If Verelay says your microphone is too loud, lower the input volume in System Se
 
 - Capture any app; multi-process apps such as browsers are captured as a whole. The default source is `avconferenced`, the system process that plays Continuity call audio (see [Continuity call audio findings](technical/call-audio.md), in Chinese).
 - Capture scope can be set to both sides, far end only (app audio), or me only (microphone).
+- If one source fails to open during two-way capture, subtitles continue on the other side and the AI agent stops. If all selected sources fail to open, the session stops and the previous transcript remains available.
 - Aggregate devices and multi-channel audio interfaces work as the microphone with all channels captured; loopback members still trigger the feedback-loop guard.
 
 ## History, recordings, and diagnostics
 
 - **Glossary**: configure under Settings › Translation (one `term = translation` per line) to keep names and product terms consistent.
-- **Session history**: saved locally in `~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`. Reread, search, and delete sessions on the History tab, or turn it off in Settings › General.
-- **Session recordings**: turn on "Also save audio recordings" in Settings › General to save each side's original and played translated speech as separate `.m4a` files (mono AAC, 16 kHz originals, 24 kHz translations) on one shared timeline. Click the waveform button on the History tab to reveal them in Finder. Off by default; deleting a session deletes its recordings too.
+- **Session history** is saved locally in `~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`. Reread, search, and delete sessions on the History tab, or turn off saving in Settings › General. Turning it off stops new saves immediately and leaves existing history intact. Turning it back on applies to the next session. If a write fails, check free space and folder access, then click Retry in the window.
+- **Session recordings** are off by default. Enable “Also save audio recordings” in Settings › General before starting a session. Turning off recording or history stops recording immediately. Turning it back on takes effect with the next session. Each side’s original speech and rendered translations are separate `.m4a` files on one timeline (mono AAC, 16 kHz originals, 24 kHz translations). Skipped speech that never played is excluded. Click the waveform button in History to reveal the files in Finder. Deleting the session removes its recordings.
+- **Stop** releases audio devices immediately and normally waits up to two seconds for final text. With Gemini, a session that received audio can send up to seven seconds of trailing silence and wait up to eight seconds in total. A timeout notice means the last sentence may be incomplete.
 - **Export**: export the current board or any saved session to Markdown, plain text, or Word (`.docx`) via File › Export as Document… (⇧⌘E).
-- **Diagnostics**: inspect source process status and input/output levels, replay samples offline to test the pipeline, and clean up aggregate devices left behind after a crash.
+- **Diagnostics** shows source processes and audio levels. If the selected microphone disconnects, the input meter waits for that device while the app meter continues. Translating a sample file uses your selected cloud service.
 
 ## Updates, migration, and releases
 
