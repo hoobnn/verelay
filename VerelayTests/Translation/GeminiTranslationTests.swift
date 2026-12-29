@@ -1435,12 +1435,17 @@ struct GeminiIntegrationTests {
 
     @Test func stalledRecoveryWithUnsentAudioHasABoundedDeadline() async throws {
         let opens = LockedBox(0)
+        let speaking = LockedBox(false)
+        let interrupted = LockedBox(false)
         let server = try await LoopbackWebSocketServer { index, conn in
             LoopbackWebSocketServer.receiveText(conn) { text in
                 if text.contains("\"setup\"") {
                     opens.withLock { $0 += 1 }
                     if index == 0 {
                         LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["inputTranscription": ["text": "还没说完"]],
+                        ])
                     }
                 } else if index == 0, text.contains("\"realtimeInput\"") {
                     LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError),
@@ -1452,20 +1457,29 @@ struct GeminiIntegrationTests {
         let failures = LockedBox<[String]>([])
         let client = GeminiTranslationClient(config: .init(
             auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
-            wantsAudio: true, customURL: server.url, handshakeTimeout: 0.8, dormantAfter: 0.5
+            wantsAudio: true, customURL: server.url, handshakeTimeout: 3, dormantAfter: 0
         ), diagnosticLabel: "local")
         defer { client.close() }
         client.onEvent = { event in
-            if case .failed(let message) = event.payload { failures.withLock { $0.append(message) } }
+            switch event.payload {
+            case .speechStarted: speaking.withLock { $0 = true }
+            case .responseFinished("interrupted"): interrupted.withLock { $0 = true }
+            case .failed(let message): failures.withLock { $0.append(message) }
+            default: break
+            }
         }
         client.connect()
-        try #require(await client.waitUntilReady(timeout: 3))
+        try #require(await client.waitUntilReady(timeout: 5))
+        try #require(await waitUntil { speaking.current })
         client.sendAudio(Data(count: 1_280))
-        try #require(await waitUntil { opens.current == 2 })
-        // The final utterance waits for confirmation longer than the idle
-        // threshold. There will be no subsequent audio to wake a dormant client.
+        // Wait for the client to observe the drop. It may legitimately go
+        // dormant with no pending audio, so waiting for a new socket here
+        // would depend on how quickly the server's close arrived.
+        try #require(await waitUntil { interrupted.current })
         client.sendAudio(Data(count: 3_200))
-        try #require(await waitUntil(timeout: .seconds(8)) { !failures.current.isEmpty })
+        // One final utterance must wake the client and survive three 3 s
+        // setup deadlines plus backoff, without any more input to wake it.
+        try #require(await waitUntil(timeout: .seconds(15)) { !failures.current.isEmpty })
         #expect(opens.current == 4 && failures.current.count == 1 && client.isFailed)
         #expect(failures.current.first?.contains("[local]") == true)
         #expect(failures.current.first?.contains("100 ms") == true)

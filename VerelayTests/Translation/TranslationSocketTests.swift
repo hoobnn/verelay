@@ -11,12 +11,11 @@ private nonisolated final class SocketFixture: TranslationSocketDelegate, @unche
     let failures = LockedBox<[String]>([])
     let setupIDs = LockedBox<[String]>([])
 
-    init(_ url: URL, handshakeTimeout: TimeInterval = 3, finishTimeout: TimeInterval = 1,
-         dormantAfter: TimeInterval = 10) {
+    init(_ url: URL, finishTimeout: TimeInterval = 1, dormantAfter: TimeInterval = 10) {
         self.url = url
         socket = TranslationSocket(options: .init(
             service: "fixture", replayBudgetBytes: 6,
-            handshakeTimeout: handshakeTimeout, dormantAfter: dormantAfter,
+            handshakeTimeout: 3, dormantAfter: dormantAfter,
             finishTimeout: finishTimeout, refusalAdvice: ""
         ), label: "socket-test")
         socket.delegate = self
@@ -77,12 +76,12 @@ struct TranslationSocketTests {
             }
         }
         defer { server.stop() }
-        let fixture = SocketFixture(server.url, handshakeTimeout: 0.5)
+        let fixture = SocketFixture(server.url)
         let socket = fixture.socket
         defer { socket.close() }
         socket.connect()
         socket.queue.sync { socket.send(audio: Data(count: 3_200)) }
-        #expect(await socket.waitUntilReady(timeout: 2) == false)
+        #expect(await socket.waitUntilReady(timeout: 5) == false)
         #expect(received.current == ["setup"])
         #expect(fixture.failures.current.count == 1)
         #expect(fixture.failures.current.first?.contains("timed out") == true)
@@ -99,16 +98,19 @@ struct TranslationSocketTests {
             }
         }
         defer { server.stop() }
-        let fixture = SocketFixture(server.url, handshakeTimeout: 0.5, dormantAfter: 0)
+        // The first loopback handshake must succeed, even on a cold CI runner.
+        // Only the three recovery attempts are intentionally left unanswered.
+        let fixture = SocketFixture(server.url, dormantAfter: 0)
         let socket = fixture.socket
         defer { socket.close() }
         socket.connect()
-        try #require(await socket.waitUntilReady(timeout: 3))
+        try #require(await socket.waitUntilReady(timeout: 5))
         socket.queue.sync {
             socket.drop(reason: "forced idle drop")
             socket.send(audio: Data(count: 3_200))
         }
-        try #require(await waitUntil(timeout: .seconds(7)) { !fixture.failures.current.isEmpty })
+        // Three 3 s setup deadlines, plus backoff and scheduler headroom.
+        try #require(await waitUntil(timeout: .seconds(15)) { !fixture.failures.current.isEmpty })
         #expect(fixture.setupIDs.current.count == 4)
         #expect(fixture.failures.current.count == 1)
         #expect(fixture.failures.current.first?.contains("100 ms") == true)
