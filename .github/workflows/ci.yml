@@ -39,6 +39,9 @@ jobs:
       - name: Check update feed compatibility
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
+      - name: Check replay conversion without ffmpeg
+        run: python3 -m unittest discover -s scripts/replay -p 'test_*.py'
+
       # Xcode 编译缓存按内容寻址，源码没变的文件直接取结果。只有 main 写入，PR 只读。
       - uses: actions/cache/restore@v6
         with:
@@ -54,6 +57,7 @@ jobs:
             -scheme Verelay \
             -destination 'platform=macOS' \
             -only-testing:VerelayTests \
+            SWIFT_STRICT_CONCURRENCY=complete \
             COMPILATION_CACHE_ENABLE_CACHING=YES \
             COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" \
             COMPILATION_CACHE_LIMIT_SIZE=1000000000 \

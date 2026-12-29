@@ -1,7 +1,7 @@
 import importlib.util
-from pathlib import Path
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("merge_appcasts", Path(__file__).with_name("merge-appcasts.py"))
 appcasts = importlib.util.module_from_spec(spec)
