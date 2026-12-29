@@ -2,7 +2,7 @@ import Foundation
 
 /// Replays a file through the app's production Doubao client. No audio device
 /// or player is created: returned PCM is written to a file only.
-private final class ReplayTrace: @unchecked Sendable {
+private nonisolated final class ReplayTrace: @unchecked Sendable {
     private let lock = NSLock()
     private let trace: FileHandle
     private let audio: FileHandle

@@ -7,7 +7,7 @@ fi
 repo_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 replay_tmp="$(mktemp -d "${TMPDIR:-/tmp}/verelay-ai-realtime.XXXXXX")"
 trap 'rm -rf "$replay_tmp"' EXIT
-ffmpeg -nostdin -v error -i "$1" -f s16le -ar 16000 -ac 1 "$replay_tmp/one.pcm"
-ffmpeg -nostdin -v error -i "$2" -f s16le -ar 16000 -ac 1 "$replay_tmp/two.pcm"
+"$repo_dir/scripts/replay/convert-pcm.sh" "$1" "$replay_tmp/one.pcm"
+"$repo_dir/scripts/replay/convert-pcm.sh" "$2" "$replay_tmp/two.pcm"
 "$repo_dir/scripts/replay/build.sh" ai-realtime "$replay_tmp/replay"
 "$replay_tmp/replay" "$replay_tmp/one.pcm" "$replay_tmp/two.pcm" "$3"

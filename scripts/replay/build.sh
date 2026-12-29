@@ -11,7 +11,8 @@ while IFS= read -r file; do sources+=("$file"); done < <(
   cd "$repo_dir/Verelay"
   find "$PWD/Agent" "$PWD/CallAudioKit" "$PWD/Localization" "$PWD/Translation" -name '*.swift'
 )
-swiftc -swift-version 5 -default-isolation MainActor -enable-upcoming-feature MemberImportVisibility \
+swiftc -swift-version 5 -default-isolation MainActor -strict-concurrency=complete \
+  -enable-upcoming-feature MemberImportVisibility \
   -module-cache-path "$cache_dir" -D DEBUG -parse-as-library \
   -I "$apm_dir/Headers" "$apm_dir/libWebRTCAPM.a" \
   "$repo_dir/scripts/replay/$1.swift" \
