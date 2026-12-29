@@ -403,10 +403,10 @@ final class DiagnosticsModel {
                 let credentials = await loadCredentials(provider)
                 loaded = (credentials, credentials.validationErrorKey)
             } else {
-                loaded = await Task.detached(priority: .userInitiated) {
+                loaded = await CredentialStore.inBackground {
                     let credentials = CredentialStore.load(for: provider)
                     return (credentials, credentials.validationErrorKey)
-                }.value
+                }
             }
             guard !Task.isCancelled, self?.fileGeneration == generation else { return }
             if let errorKey = loaded.1 {

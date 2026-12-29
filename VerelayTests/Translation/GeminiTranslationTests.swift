@@ -1814,25 +1814,23 @@ struct GeminiIntegrationTests {
 
     /// Fails if corrupted/unreadable Keychain storage silently falls back to
     /// usable Vertex ADC, or if env override mutates persisted settings.
-    @Test func keychainDecodeFailureRefusesSilentADCFallbackAndEnvOverrideIsNonDestructive() {
-        let decodedCorrupt = CredentialStore.decodeGeminiKeychainItem(
-            status: errSecSuccess,
-            data: Data("not-valid-json".utf8)
-        )
+    @Test func keychainDecodeFailureRefusesSilentADCFallbackAndEnvOverrideIsNonDestructive() async {
+        func read(_ status: OSStatus, data: Data? = nil) async -> CredentialStore.GeminiCredentials {
+            let backend = CredentialStore.KeychainBackend(
+                read: { _ in (status, data) },
+                write: { _, _ in errSecAuthFailed }, delete: { _ in errSecAuthFailed }
+            )
+            return await CredentialStore.withTemporaryKeychain(backend) { CredentialStore.loadStoredGemini() }
+        }
+        let decodedCorrupt = await read(errSecSuccess, data: Data("not-valid-json".utf8))
         #expect(decodedCorrupt.keychainReadFailed)
         #expect(!decodedCorrupt.isComplete)
 
-        let decodedDenied = CredentialStore.decodeGeminiKeychainItem(
-            status: errSecAuthFailed,
-            data: nil
-        )
+        let decodedDenied = await read(errSecAuthFailed)
         #expect(decodedDenied.keychainReadFailed)
         #expect(!decodedDenied.isComplete)
 
-        let decodedAbsent = CredentialStore.decodeGeminiKeychainItem(
-            status: errSecItemNotFound,
-            data: nil
-        )
+        let decodedAbsent = await read(errSecItemNotFound)
         #expect(!decodedAbsent.keychainReadFailed)
         #expect(decodedAbsent.authMode == .vertexADC)
 

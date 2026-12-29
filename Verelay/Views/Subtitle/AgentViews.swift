@@ -457,9 +457,9 @@ struct AgentSettings: View {
         isBusy = true
         Task {
             defer { isBusy = false }
-            let stored = await Task.detached(priority: .userInitiated) {
+            let stored = await CredentialStore.inBackground {
                 (needsChat ? CredentialStore.loadAgent() : CredentialStore.AgentCredentials(), CredentialStore.loadDoubao())
-            }.value
+            }
             chat = stored.0
             speech = stored.1
             saveResult = nil
@@ -475,13 +475,11 @@ struct AgentSettings: View {
         isBusy = true
         Task {
             defer { isBusy = false }
-            saveResult = await Task.detached(priority: .userInitiated) { [chat, cloneSpeakerID] in
-                // The Doubao item is shared with the credentials tab; only
-                // the trained voice is edited here.
-                var stored = CredentialStore.loadDoubao()
-                stored.cloneSpeakerID = cloneSpeakerID
-                return CredentialStore.saveAgent(chat) && CredentialStore.saveDoubao(stored)
-            }.value
+            saveResult = await CredentialStore.inBackground { [chat, cloneSpeakerID] in
+                CredentialStore.saveAgent(chat) && CredentialStore.updateDoubao {
+                    $0.cloneSpeakerID = cloneSpeakerID
+                }
+            }
         }
     }
 

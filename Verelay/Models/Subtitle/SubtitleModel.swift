@@ -813,7 +813,7 @@ final class SubtitleModel {
         let loadCredentials = loadCredentialsForTesting
         #endif
         startupTask = Task { [weak self] in
-            let prepared = await Task.detached(priority: .userInitiated) {
+            let prepared = await CredentialStore.inBackground {
                 #if DEBUG
                 let credentials = loadCredentials?(provider) ?? CredentialStore.load(for: provider)
                 #else
@@ -822,7 +822,7 @@ final class SubtitleModel {
                 // Evaluate completeness off the main actor because Vertex ADC
                 // inspection reads the local credentials file.
                 return (credentials: credentials, credentialErrorKey: credentials.validationErrorKey)
-            }.value
+            }
             guard !Task.isCancelled, let self, self.isRunning,
                   self.sessionGeneration == generationAtStart else { return }
             if let errorKey = prepared.credentialErrorKey {
@@ -1841,7 +1841,7 @@ extension SubtitleModel {
             (backend == .chatAndTTS ? CredentialStore.loadAgent() : CredentialStore.AgentCredentials(),
              CredentialStore.loadDoubao())
         }
-        let (chat, speech) = await Task.detached(priority: .userInitiated, operation: load).value
+        let (chat, speech) = await CredentialStore.inBackground(load)
         guard isRunning, !isFinishing, sessionGeneration == generation, !Task.isCancelled else { return }
         guard gains.localTranslation > 0 else { audioNotice = t("agent.outputMuted"); return }
         if agentBackend == .chatAndTTS, !chat.isComplete {

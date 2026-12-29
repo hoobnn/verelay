@@ -88,14 +88,14 @@ final class ProviderSettingsModel {
 
     /// Reloads stored credentials, keeping whatever is being edited.
     func load() async {
-        let stored = await Task.detached(priority: .userInitiated) {
+        let stored = await CredentialStore.inBackground {
             var drafts = Drafts()
             drafts.qwen = CredentialStore.load()
-            drafts.doubao = CredentialStore.loadDoubao()
+            drafts.doubao = CredentialStore.loadStoredDoubao()
             drafts.gemini = CredentialStore.loadStoredGemini()
             drafts.openai = CredentialStore.loadStoredOpenAI()
             return drafts
-        }.value
+        }
         adopt(stored)
         await refreshConfigured()
         isLoaded = true
@@ -116,16 +116,19 @@ final class ProviderSettingsModel {
     func save(_ provider: TranslationProvider) async {
         guard canSave(provider) else { return }
         let credentials = drafts.credentials(for: provider)
-        let ok = await Task.detached(priority: .userInitiated) {
+        let ok = await CredentialStore.inBackground {
             switch credentials {
             case .qwen(let value): return CredentialStore.save(value)
             case .gemini(let value): return CredentialStore.saveGemini(value)
             case .openai(let value): return CredentialStore.saveOpenAI(value)
-            case .doubao(var value):
-                value.cloneSpeakerID = CredentialStore.loadDoubao().cloneSpeakerID
-                return CredentialStore.saveDoubao(value)
+            case .doubao(let value):
+                return CredentialStore.updateDoubao { item in
+                    item.appID = value.appID
+                    item.accessToken = value.accessToken
+                    item.speakerID = value.speakerID
+                }
             }
-        }.value
+        }
         if ok { saved.set(credentials) }
         notices[provider] = ok ? .saved : .keychainFailed
         await refreshConfigured()
@@ -136,14 +139,14 @@ final class ProviderSettingsModel {
     }
 
     func clear(_ provider: TranslationProvider) async {
-        let ok = await Task.detached(priority: .userInitiated) {
+        let ok = await CredentialStore.inBackground {
             switch provider {
             case .qwen: CredentialStore.clear()
             case .doubao: CredentialStore.clearDoubao()
             case .gemini: CredentialStore.clearGemini()
             case .openai: CredentialStore.clearOpenAI()
             }
-        }.value
+        }
         if ok {
             let empty = Drafts().credentials(for: provider)
             saved.set(empty)

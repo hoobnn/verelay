@@ -30,9 +30,7 @@ nonisolated struct CredentialStore {
     static func load() -> Credentials {
         if let fromEnvironment = environmentCredentials() { return fromEnvironment }
 
-        guard let data = read(service: service),
-              let decoded = try? JSONDecoder().decode(Stored.self, from: data)
-        else {
+        guard let decoded = read(Stored.self, service: service).value else {
             return Credentials(apiKey: "", workspaceID: "")
         }
         return Credentials(apiKey: decoded.apiKey, workspaceID: decoded.workspaceID)
@@ -81,8 +79,7 @@ nonisolated struct CredentialStore {
     /// The keychain's copy only, for Settings, which must not save an
     /// environment override back.
     static func loadStoredOpenAI() -> OpenAICredentials {
-        read(service: openAIService)
-            .flatMap { try? JSONDecoder().decode(OpenAICredentials.self, from: $0) } ?? OpenAICredentials()
+        read(OpenAICredentials.self, service: openAIService).value ?? OpenAICredentials()
     }
 
     static func loadOpenAI() -> OpenAICredentials {
@@ -170,23 +167,12 @@ nonisolated struct CredentialStore {
     /// temporary environment variables, so Settings cannot accidentally save
     /// an override back to the Keychain.
     static func loadStoredGemini() -> GeminiCredentials {
-        let (status, data) = readStatus(service: geminiService)
-        return decodeGeminiKeychainItem(status: status, data: data)
+        let item = read(GeminiCredentials.self, service: geminiService)
+        return item.value ?? GeminiCredentials(authMode: .vertexADC, keychainReadFailed: item.status != errSecItemNotFound)
     }
 
     static func loadGemini() -> GeminiCredentials {
         applyingGeminiEnvironment(to: loadStoredGemini())
-    }
-
-    static func decodeGeminiKeychainItem(status: OSStatus, data: Data?) -> GeminiCredentials {
-        if status == errSecItemNotFound {
-            return GeminiCredentials(authMode: .vertexADC)
-        }
-        guard status == errSecSuccess, let data,
-              let decoded = try? JSONDecoder().decode(GeminiCredentials.self, from: data) else {
-            return GeminiCredentials(authMode: .vertexADC, keychainReadFailed: true)
-        }
-        return decoded
     }
 
     static func applyingGeminiEnvironment(
@@ -274,16 +260,37 @@ nonisolated struct CredentialStore {
                                      speakerID: env["DOUBAO_SPEAKER_ID"] ?? "",
                                      cloneSpeakerID: env["DOUBAO_CLONE_SPEAKER_ID"] ?? "")
         }
-        guard let data = read(service: doubaoService),
-              let decoded = try? JSONDecoder().decode(DoubaoCredentials.self, from: data)
-        else { return DoubaoCredentials(appID: "", accessToken: "") }
-        return decoded
+        return loadStoredDoubao()
+    }
+
+    static func loadStoredDoubao() -> DoubaoCredentials {
+        read(DoubaoCredentials.self, service: doubaoService).value ?? DoubaoCredentials(appID: "", accessToken: "")
     }
 
     @discardableResult
     static func saveDoubao(_ credentials: DoubaoCredentials) -> Bool {
         guard let data = try? JSONEncoder().encode(credentials) else { return false }
         return write(data, service: doubaoService)
+    }
+
+    /// Settings and voice training edit different fields of the same item.
+    /// Merge them under one lock, without persisting environment overrides.
+    static func updateDoubao(_ edit: (inout DoubaoCredentials) -> Void) -> Bool {
+        let slot = slot(for: doubaoService)
+        return slot.lock.withLock {
+            let item = readLocked(DoubaoCredentials.self, service: doubaoService, slot: slot)
+            guard item.status == errSecItemNotFound || item.status == errSecSuccess || item.status == errSecDecode
+            else { return false }
+            let original = item.value ?? DoubaoCredentials(appID: "", accessToken: "")
+            var value = original
+            edit(&value)
+            // A full save can repair an undecodable item. A voice-only
+            // edit must never replace the unreadable account with blanks.
+            if item.status == errSecDecode && !value.isComplete { return false }
+            if value == original { return true }
+            guard let data = try? JSONEncoder().encode(value) else { return false }
+            return writeLocked(data, service: doubaoService, slot: slot)
+        }
     }
 
     @discardableResult
@@ -336,10 +343,7 @@ nonisolated struct CredentialStore {
                 apiKey: key, model: env["AGENT_MODEL"] ?? ""
             )
         }
-        guard let data = read(service: agentService),
-              let decoded = try? JSONDecoder().decode(AgentCredentials.self, from: data)
-        else { return AgentCredentials() }
-        return decoded
+        return read(AgentCredentials.self, service: agentService).value ?? AgentCredentials()
     }
 
     @discardableResult
@@ -351,19 +355,46 @@ nonisolated struct CredentialStore {
 
     // MARK: - keychain
 
+    /// Keychain prompts may block, so keep them off the main actor and
+    /// Swift's cooperative executor. Propagate the scoped test backend.
+    static func inBackground<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        #if DEBUG
+        let context = testState
+        #endif
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                #if DEBUG
+                let result = $testState.withValue(context, operation: work)
+                #else
+                let result = work()
+                #endif
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
     private final class ServiceSlot: @unchecked Sendable {
         let lock = NSLock()
         var data: Data?
+        // Reads already queuing behind a prompt share its failure. A later
+        // independent request sees the new generation and can retry.
+        let failures = OSAllocatedUnfairLock(initialState: 0)
+        var lastFailure: OSStatus?
     }
 
     /// Per-service process-lifetime cache and lock: serialises cache and
     /// Keychain operations for the same service so concurrent reads coalesce
     /// onto a single authorization prompt and writes cannot reorder against
     /// the cache, without blocking unrelated services.
-    private static let slots = OSAllocatedUnfairLock(initialState: [String: ServiceSlot]())
+    private static let liveSlots = OSAllocatedUnfairLock(initialState: [String: ServiceSlot]())
 
     private static func slot(for service: String) -> ServiceSlot {
-        slots.withLock { table in
+        #if DEBUG
+        let slots = testState?.slots ?? liveSlots
+        #else
+        let slots = liveSlots
+        #endif
+        return slots.withLock { table in
             if let existing = table[service] { return existing }
             let created = ServiceSlot()
             table[service] = created
@@ -373,48 +404,57 @@ nonisolated struct CredentialStore {
 
     private static var environment: [String: String] {
         #if DEBUG
-        if let override = testState.withLock({ $0.environment }) { return override }
+        if let override = testState?.environment { return override }
         #endif
         return ProcessInfo.processInfo.environment
     }
 
-    private static func read(service: String) -> Data? {
-        let (status, data) = readStatus(service: service)
-        return status == errSecSuccess ? data : nil
+    private static func read<Value: Decodable>(
+        _ type: Value.Type, service: String
+    ) -> (status: OSStatus, value: Value?) {
+        let slot = slot(for: service)
+        let generation = slot.failures.withLock { $0 }
+        return slot.lock.withLock {
+            if let failure = slot.lastFailure, slot.failures.withLock({ $0 }) != generation {
+                return (failure, nil)
+            }
+            return readLocked(type, service: service, slot: slot)
+        }
     }
 
-    private static func readStatus(service: String) -> (status: OSStatus, data: Data?) {
-        let slot = slot(for: service)
-        slot.lock.lock()
-        defer { slot.lock.unlock() }
-
-        if let cached = slot.data {
-            return (errSecSuccess, cached)
+    private static func readLocked<Value: Decodable>(
+        _ type: Value.Type, service: String, slot: ServiceSlot
+    ) -> (status: OSStatus, value: Value?) {
+        let (status, data) = slot.data.map { (errSecSuccess, $0) } ?? performRead(service: service)
+        guard status == errSecSuccess, let data,
+              let value = try? JSONDecoder().decode(type, from: data) else {
+            let failure = status == errSecSuccess ? errSecDecode : status
+            slot.data = nil
+            slot.lastFailure = failure
+            slot.failures.withLock { $0 &+= 1 }
+            if failure != errSecItemNotFound {
+                BridgeLog.socket.error("[keychain] read failed: \(service) (status=\(failure))")
+            }
+            return (failure, nil)
         }
-
-        let result = performRead(service: service)
-        if result.status == errSecSuccess, let data = result.data {
-            slot.data = data
-            BridgeLog.socket.info("[keychain] loaded and cached: \(service)")
-        } else if result.status == errSecItemNotFound {
-            BridgeLog.socket.info("[keychain] item not found: \(service)")
-        } else {
-            BridgeLog.socket.error("[keychain] read failed: \(service) (status=\(result.status))")
-        }
-        return result
+        slot.data = data
+        slot.lastFailure = nil
+        return (errSecSuccess, value)
     }
 
     private static func write(_ data: Data, service: String) -> Bool {
         let slot = slot(for: service)
-        slot.lock.lock()
-        defer { slot.lock.unlock() }
+        return slot.lock.withLock { writeLocked(data, service: service, slot: slot) }
+    }
 
+    private static func writeLocked(_ data: Data, service: String, slot: ServiceSlot) -> Bool {
         let status = performWrite(data, service: service)
         guard status == errSecSuccess else {
             BridgeLog.socket.error("[keychain] write failed: \(service) (status=\(status))")
             return false
         }
         slot.data = data
+        slot.lastFailure = nil
         BridgeLog.socket.info("[keychain] saved and cached: \(service)")
         return true
     }
@@ -430,13 +470,14 @@ nonisolated struct CredentialStore {
             return false
         }
         slot.data = nil
+        slot.lastFailure = nil
         BridgeLog.socket.info("[keychain] cleared: \(service)")
         return true
     }
 
     private static func performRead(service: String) -> (status: OSStatus, data: Data?) {
         #if DEBUG
-        if let backend = testState.withLock({ $0.backend }) { return backend.read(service) }
+        if let backend = testState?.backend { return backend.read(service) }
         #endif
         var query = baseQuery(service: service)
         query[kSecReturnData as String] = true
@@ -450,7 +491,7 @@ nonisolated struct CredentialStore {
 
     private static func performWrite(_ data: Data, service: String) -> OSStatus {
         #if DEBUG
-        if let backend = testState.withLock({ $0.backend }) { return backend.write(data, service) }
+        if let backend = testState?.backend { return backend.write(data, service) }
         #endif
         // Update in place when an item already exists; SecItemAdd would fail
         // with errSecDuplicateItem.
@@ -458,7 +499,6 @@ nonisolated struct CredentialStore {
         let status = SecItemUpdate(
             baseQuery(service: service) as CFDictionary, update as CFDictionary
         )
-        if status == errSecSuccess { return status }
         guard status == errSecItemNotFound else { return status }
 
         var insert = baseQuery(service: service)
@@ -469,7 +509,7 @@ nonisolated struct CredentialStore {
 
     private static func performDelete(service: String) -> OSStatus {
         #if DEBUG
-        if let backend = testState.withLock({ $0.backend }) { return backend.delete(service) }
+        if let backend = testState?.backend { return backend.delete(service) }
         #endif
         return SecItemDelete(baseQuery(service: service) as CFDictionary)
     }
@@ -481,33 +521,21 @@ nonisolated struct CredentialStore {
         var delete: @Sendable (String) -> OSStatus
     }
 
-    private struct TestState {
-        var backend: KeychainBackend?
-        var environment: [String: String]?
+    private struct TestState: Sendable {
+        let backend: KeychainBackend
+        let environment: [String: String]
+        let slots = OSAllocatedUnfairLock(initialState: [String: ServiceSlot]())
     }
 
-    private static let testState = OSAllocatedUnfairLock(initialState: TestState())
+    @TaskLocal private static var testState: TestState?
 
-    static func withTemporaryKeychain<T>(
+    nonisolated(nonsending) static func withTemporaryKeychain<T>(
         _ backend: KeychainBackend,
         environment: [String: String] = [:],
-        _ body: () async throws -> T
+        _ body: nonisolated(nonsending) () async throws -> T
     ) async rethrows -> T {
-        let previousState = testState.withLock { current in
-            let old = current
-            current = TestState(backend: backend, environment: environment)
-            return old
-        }
-        let previousSlots = slots.withLock { current in
-            let old = current
-            current = [:]
-            return old
-        }
-        defer {
-            slots.withLock { $0 = previousSlots }
-            testState.withLock { $0 = previousState }
-        }
-        return try await body()
+        let context = TestState(backend: backend, environment: environment)
+        return try await $testState.withValue(context, operation: body)
     }
     #endif
 
