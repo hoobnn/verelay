@@ -776,6 +776,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             resolveReady(true)
 
         case .serverContent(let content):
+            if content.strippedControlMarker {
+                BridgeLog.socket.notice("[\(self.diagnosticLabel)] gemini stripped [catch-up> control token")
+            }
             apply(content)
 
         case .goAway(let timeLeft):

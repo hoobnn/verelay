@@ -6502,13 +6502,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Off by default to avoid loops. Turn on if outgoing original volume is 0% and you sometimes speak the target language directly."
+            "value" : "Applies to both sides (off by default). When on, speech already in the target language is echoed on the translation track, which may include background noise or double-voice if original volume is above 0%."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认关闭以防回环；若把「对方听到」的原声音量调为 0% 且开会时偶尔直接讲对方语言，可开启此项。"
+            "value" : "对双方均生效，默认关闭。开启后，译声轨也会转述已经使用目标语言说出的内容（可能带入背景声；若原声音量未调为 0%，可能听到重复语音）。"
           }
         }
       }
