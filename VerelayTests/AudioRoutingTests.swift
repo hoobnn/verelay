@@ -460,7 +460,7 @@ struct CaptureConversionTests {
                     buffer.floatChannelData![channel][frame] = 0.3 * sin(Float(block * 512 + frame) * 2 * .pi * 440 / 48_000)
                 }
             }
-            path.enqueueForTesting(buffer)
+            path.enqueue(buffer)
             // Keep the ring from filling: the IO thread publishes at this pace.
             if block % 8 == 7 { path.drainForTesting() }
         }
@@ -497,13 +497,13 @@ struct CaptureConversionTests {
         }
         path.drainForTesting()
         // 100 ms each: 12 whole chunks of 40 ms, and a remainder.
-        for _ in 0..<5 { path.enqueueForTesting(tone(rate: 48_000, channels: 1)) }
+        for _ in 0..<5 { path.enqueue(tone(rate: 48_000, channels: 1)) }
         let withheld = chunks(atLeast: 12)
         #expect(withheld.count == 12)
         #expect(withheld.allSatisfy { $0.allSatisfy { $0 == 0 } })
         path.withholdSpeech(false)
         path.drainForTesting()
-        path.enqueueForTesting(tone(rate: 48_000, channels: 1))
+        path.enqueue(tone(rate: 48_000, channels: 1))
         #expect(chunks(atLeast: 14).last?.contains { $0 != 0 } == true)
     }
 
@@ -526,7 +526,7 @@ struct CaptureConversionTests {
                     buffer.floatChannelData![channel][frame] = 0.3 * sin(Float(block * 512 + frame) * 2 * .pi * 440 / 48_000)
                 }
             }
-            path.enqueueForTesting(buffer)
+            path.enqueue(buffer)
             if block % 8 == 7 { path.drainForTesting() }
         }
         path.drainForTesting()

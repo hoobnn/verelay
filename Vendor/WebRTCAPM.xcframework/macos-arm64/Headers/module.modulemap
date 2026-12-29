@@ -1,0 +1,5 @@
+module WebRTCAPM {
+    header "WebRTCAPM.h"
+    link "c++"
+    export *
+}

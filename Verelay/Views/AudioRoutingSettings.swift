@@ -108,10 +108,15 @@ struct AudioRoutingSettings: View {
                     .font(.App.caption)
                     .foregroundStyle(Theme.pending)
             }
+
+            if model.scope == .both {
+                Toggle(t("audio.cancelEcho"), isOn: $model.cancelsEcho)
+                    .disabled(model.isRunning)
+            }
         } header: {
             Text(t("settings.audio.input.section"))
         } footer: {
-            Text(t("settings.audio.input.footer"))
+            Text(t(model.scope == .both ? "audio.cancelEcho.help" : "settings.audio.input.footer"))
                 .font(.App.caption)
                 .foregroundStyle(.secondary)
         }

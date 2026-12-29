@@ -1616,6 +1616,57 @@
         }
       }
     },
+    "audio.cancelEcho" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove echo from the microphone"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "消除麦克风中的回声"
+          }
+        }
+      }
+    },
+    "audio.cancelEcho.help" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used to capture your speech. Echo removal takes the other side's voice and its translation back out of your microphone, so they are not translated again and sent back."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于采集你的声音。回声消除会去掉麦克风录到的对方原声与译声，避免它们被再次翻译后传回给对方。"
+          }
+        }
+      }
+    },
+    "audio.inputClipping" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your microphone is too loud and distorting, which can affect recognition and echo removal. Lower the input volume in System Settings › Sound › Input."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "麦克风音量过大，声音已失真，可能影响识别和回声消除。请在「系统设置 › 声音 › 输入」中调低输入音量。"
+          }
+        }
+      }
+    },
     "audio.duckOriginal" : {
       "extractionState" : "stale",
       "localizations" : {

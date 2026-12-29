@@ -101,6 +101,14 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
         if previous !== player { previous?.stop() }
     }
 
+    /// What the installed player is given to play; nil without one.
+    var playbackReference: PlaybackReference? {
+        lock.lock()
+        let player = self.player
+        lock.unlock()
+        return player?.playbackReference
+    }
+
     private func router(for token: Int?) -> ResponseAudioRouter? {
         lock.lock()
         defer { lock.unlock() }
