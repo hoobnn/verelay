@@ -50,15 +50,13 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
         state.withLock { $0.onSendAudio = handler }
     }
 
-    /// Hold only the first send on the file worker. This lets the main actor
-    /// cancel at a known point even while instrumenting the full test suite.
-    func pauseFirstSend() -> DispatchSemaphore {
-        let gate = DispatchSemaphore(value: 0)
+    /// The file worker calls sendAudio off the main actor. Run cancellation
+    /// during that call without waiting for another cooperative pool thread.
+    func onFirstSend(_ action: @escaping @MainActor @Sendable () -> Void) {
         setOnSendAudio { [weak self] in
             guard self?.sentChunkCount == 1 else { return }
-            if gate.wait(timeout: .now() + 8) != .success { Issue.record("First send was never released") }
+            DispatchQueue.main.sync { action() }
         }
-        return gate
     }
 
     func connect() {
@@ -145,8 +143,9 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
         callback?(event)
     }
 
-    private func resolveReady(_ ready: Bool) {
+    func resolveReady(_ ready: Bool) {
         let waiters = state.withLock { state -> [CheckedContinuation<Bool, Never>] in
+            if ready { state.ready = true }
             let waiting = state.readyWaiters
             state.readyWaiters.removeAll()
             return waiting
@@ -215,7 +214,7 @@ struct DiagnosticsModelTests {
         }
 
         let session1 = StubFileSession(autoReady: false, autoFinish: false)
-        let session2 = StubFileSession(autoReady: true, autoFinish: true)
+        let session2 = StubFileSession(autoReady: false, autoFinish: true)
         let createdCount = Mutex(0)
 
         let model = makeSubtitleModel()
@@ -241,13 +240,16 @@ struct DiagnosticsModelTests {
         diagnostics.streamFile(at: file2, using: model)
         #expect(diagnostics.isStreamingFile)
 
+        // Keep the second stream active until we have injected the stale
+        // callbacks, even when its entire WAV is shorter than a scheduling delay.
+        try #require(await waitUntil { session2.isConnected })
         // Late events from cancelled run #1 must be dropped by generation.
         session1.emit(.transcriptComplete("stale from file 1"))
         session1.emit(.failed("stale error from file 1"))
         try await Task.sleep(for: .milliseconds(30))
         #expect(diagnostics.isStreamingFile)
 
-        try #require(await waitUntil(timeout: .seconds(3)) { session2.isConnected })
+        session2.resolveReady(true)
         session2.emit(.translationComplete("fresh from file 2"))
 
         try #require(await waitUntilMain(timeout: .seconds(3)) { !diagnostics.isStreamingFile })
@@ -272,7 +274,7 @@ struct DiagnosticsModelTests {
         }
 
         let session1 = StubFileSession(autoReady: true, autoFinish: false)
-        let session2 = StubFileSession(autoReady: true, autoFinish: true)
+        let session2 = StubFileSession(autoReady: false, autoFinish: true)
         let createdCount = Mutex(0)
 
         let model = makeSubtitleModel()
@@ -295,11 +297,13 @@ struct DiagnosticsModelTests {
         #expect(session1.isClosed)
 
         diagnostics.streamFile(at: file2, using: model)
+        try #require(await waitUntil { session2.isConnected })
         session1.emit(.finished)
         try await Task.sleep(for: .milliseconds(30))
         #expect(diagnostics.isStreamingFile)
         #expect(!diagnostics.fileLines.contains { $0.text == t("diagnostics.file.finished") })
 
+        session2.resolveReady(true)
         try #require(await waitUntilMain(timeout: .seconds(3)) { !diagnostics.isStreamingFile })
         #expect(session2.sentChunkCount >= 1)
         #expect(session2.finishCallCount == 1)
@@ -313,8 +317,6 @@ struct DiagnosticsModelTests {
         defer { try? FileManager.default.removeItem(at: wav) }
 
         let session = StubFileSession(autoReady: true, autoFinish: false)
-        let firstSend = session.pauseFirstSend()
-        defer { firstSend.signal() }
         let model = makeSubtitleModel()
         let diagnostics = DiagnosticsModel()
         diagnostics.loadCredentialsForTesting = { _ in
@@ -322,18 +324,21 @@ struct DiagnosticsModelTests {
         }
         diagnostics.makeSessionForTesting = { _ in session }
 
+        var atCancel: (chunks: Int, closed: Bool, streaming: Bool)?
+        session.onFirstSend { [weak diagnostics, weak session] in
+            guard let diagnostics, let session else { return }
+            diagnostics.cancelFileStream()
+            atCancel = (session.sentChunkCount, session.isClosed, diagnostics.isStreamingFile)
+        }
         diagnostics.streamFile(at: wav, using: model)
-        try #require(await waitUntil(timeout: .seconds(2)) { session.sentChunkCount >= 1 })
-
-        diagnostics.cancelFileStream()
-        let chunksAtCancel = session.sentChunkCount
-        firstSend.signal()
-        #expect(chunksAtCancel == 1)
-        #expect(session.isClosed)
-        #expect(!diagnostics.isStreamingFile)
+        try #require(await waitUntilMain(timeout: .seconds(2)) { atCancel != nil })
+        let snapshot = try #require(atCancel)
+        #expect(snapshot.chunks == 1)
+        #expect(snapshot.closed)
+        #expect(!snapshot.streaming)
 
         try await Task.sleep(for: .milliseconds(250))
-        #expect(session.sentChunkCount <= chunksAtCancel + 1)
+        #expect(session.sentChunkCount <= snapshot.chunks + 1)
         #expect(session.sentChunkCount < 10)
         #expect(session.finishCallCount == 0)
         #expect(!diagnostics.fileLines.contains { $0.isError })
@@ -407,8 +412,6 @@ struct DiagnosticsModelTests {
         defer { try? FileManager.default.removeItem(at: wav) }
 
         let session = StubFileSession(autoReady: true, autoFinish: false)
-        let firstSend = session.pauseFirstSend()
-        defer { firstSend.signal() }
         let scopeState = Mutex<(active: Bool, releases: Int)>((false, 0))
         let model = makeSubtitleModel()
 
@@ -427,11 +430,10 @@ struct DiagnosticsModelTests {
             }
         }
 
+        session.onFirstSend { diagnostics = nil }
+        defer { session.setOnSendAudio(nil) }
         diagnostics?.streamFile(at: wav, using: model)
-        try #require(await waitUntil(timeout: .seconds(2)) { session.sentChunkCount >= 1 })
-
-        diagnostics = nil
-        firstSend.signal()
+        try #require(await waitUntilMain(timeout: .seconds(2)) { diagnostics == nil })
         #expect(session.sentChunkCount == 1)
 
         try #require(await waitUntil(timeout: .seconds(2)) { session.isClosed })

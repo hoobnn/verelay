@@ -49,7 +49,7 @@ struct EchoCancellationTests {
         (render: 48_000.0, capture: 48_000.0, drift: 0.0025),
         (render: 48_000.0, capture: 48_000.0, drift: -0.0025),
     ])
-    func removesPlaybackAndKeepsTheUser(render: Double, capture: Double, drift: Double) throws {
+    func removesPlaybackAndKeepsTheUser(render: Double, capture: Double, drift: Double) async throws {
         let far = Voice(seed: 1, gain: 0.5), near = Voice(seed: 7, gain: 0.3)
         let reference = PlaybackReference(sampleRate: render, channelCount: 2)
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: capture, channels: 1))
@@ -66,6 +66,9 @@ struct EchoCancellationTests {
         var playing = [Float](repeating: 0, count: block)
         var captured: [Float] = [], cleaned: [Float] = [], voice: [Float] = []
         for start in stride(from: 0, to: Int(end * capture), by: block) {
+            // The simulated clocks advance by frame count. Let other tests
+            // service real timers even with a single cooperative worker.
+            await Task.yield()
             let time = Double(start) / capture
             while Double(played) / playRate < time + Double(block) / capture + 0.02 {
                 for index in 0..<block { playing[index] = far(Double(played + index) / playRate) }
@@ -89,7 +92,7 @@ struct EchoCancellationTests {
             }
         }
         #expect(!canceller.failed)
-        #expect(captured.count - cleaned.count < Int((capture / 100).rounded()))
+        try #require(captured.count - cleaned.count < Int((capture / 100).rounded()))
 
         func level(_ samples: [Float], _ from: Double, _ to: Double) -> Double {
             let range = samples[Int(from * capture)..<Int(to * capture)]

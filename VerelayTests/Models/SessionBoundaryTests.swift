@@ -165,6 +165,7 @@ extension SessionBoundaryTests {
     @Test func aBlockedAudioObserverCannotHideAcceptedTextFromStop() async throws {
         let entered = LockedBox(false)
         let unblock = DispatchSemaphore(value: 0)
+        let released = LockedBox(false)
         let audio = LockedBox(0)
         let delivered = LockedBox([String]())
         let batch = TranslationEventBatcher(label: "test.pending-final") { events in
@@ -173,18 +174,24 @@ extension SessionBoundaryTests {
             }
         } deliverAudio: { _ in audio.withLock { $0 += 1 } } audioEvent: { _ in
             entered.withLock { $0 = true }
-            _ = unblock.wait(timeout: .now() + 3)
+            if unblock.wait(timeout: .now() + 3) == .success {
+                released.withLock { $0 = true }
+            }
         }
-        let producer = Task.detached {
+        // The observer deliberately blocks. Keep it off the cooperative
+        // pool so the test can still run stop() on a single worker.
+        let producer = DispatchQueue(label: "test.blocked-observer")
+        producer.async {
             batch.submit(.identified(.init(streamID: "stream", itemID: "a"), .translationComplete("last")))
         }
-        for _ in 0..<200 where !entered.current { try await Task.sleep(for: .milliseconds(10)) }
-        let started = entered.current
+        let started = await waitUntil(timeout: .seconds(2)) { entered.current }
         batch.flush(closing: true)
+        #expect(delivered.current == ["last"])
         unblock.signal()
-        await producer.value
+        await withCheckedContinuation { done in producer.async { done.resume() } }
         batch.submit(.audio(Data(repeating: 1, count: 200)))
         #expect(started)
+        #expect(released.current)
         #expect(delivered.current == ["last"])
         #expect(audio.current == 0)
     }
