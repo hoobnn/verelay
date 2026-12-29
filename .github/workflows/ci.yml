@@ -50,18 +50,30 @@ jobs:
           restore-keys: xcode-cas-${{ runner.arch }}-
 
       - name: 🧪 Unit tests
+        id: unit
         run: |
           set -euo pipefail
           xcodebuild test \
             -project Verelay.xcodeproj \
             -scheme Verelay \
             -destination 'platform=macOS' \
+            -resultBundlePath "$RUNNER_TEMP/VerelayTests.xcresult" \
             -only-testing:VerelayTests \
             SWIFT_STRICT_CONCURRENCY=complete \
             COMPILATION_CACHE_ENABLE_CACHING=YES \
             COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" \
             COMPILATION_CACHE_LIMIT_SIZE=1000000000 \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+
+      # 并行运行时 xcodebuild 只列出失败的用例名，从临时结果里补上具体断言。
+      - name: Show failed assertions
+        if: failure() && steps.unit.outcome == 'failure'
+        run: |
+          result="$RUNNER_TEMP/VerelayTests.xcresult"
+          if [[ -d "$result" ]]; then
+            xcrun xcresulttool get test-results summary --path "$result" |
+              jq -r '.testFailures[]? | [.testIdentifierString, .failureText] | @tsv'
+          fi
 
       - uses: actions/cache/save@v6
         if: github.ref == 'refs/heads/main'
