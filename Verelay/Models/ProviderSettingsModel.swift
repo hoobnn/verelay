@@ -86,7 +86,7 @@ final class ProviderSettingsModel {
         notices[.qwen] = nil
     }
 
-    /// Re-reads the keychain, keeping whatever is being edited.
+    /// Reloads stored credentials, keeping whatever is being edited.
     func load() async {
         let stored = await Task.detached(priority: .userInitiated) {
             var drafts = Drafts()

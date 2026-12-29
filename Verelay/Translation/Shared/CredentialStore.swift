@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 /// Stores the Model Studio and Doubao credentials in the login keychain.
@@ -85,9 +86,9 @@ nonisolated struct CredentialStore {
     }
 
     static func loadOpenAI() -> OpenAICredentials {
-        let environment = ProcessInfo.processInfo.environment
-        guard let key = environment["OPENAI_API_KEY"], !key.isEmpty else { return loadStoredOpenAI() }
-        return OpenAICredentials(apiKey: key, baseURL: environment["OPENAI_BASE_URL"] ?? "")
+        let env = environment
+        guard let key = env["OPENAI_API_KEY"], !key.isEmpty else { return loadStoredOpenAI() }
+        return OpenAICredentials(apiKey: key, baseURL: env["OPENAI_BASE_URL"] ?? "")
     }
 
     @discardableResult
@@ -160,7 +161,7 @@ nonisolated struct CredentialStore {
     private static let geminiService = "com.ikuyu.livetranslate-bridge.gemini"
 
     static var geminiAPIKeyFromEnvironment: Bool {
-        let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]?
+        let key = environment["GEMINI_API_KEY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return !key.isEmpty
     }
@@ -190,7 +191,7 @@ nonisolated struct CredentialStore {
 
     static func applyingGeminiEnvironment(
         to base: GeminiCredentials,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = CredentialStore.environment
     ) -> GeminiCredentials {
         guard let key = environment["GEMINI_API_KEY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -265,13 +266,13 @@ nonisolated struct CredentialStore {
     private static let doubaoService = "com.ikuyu.livetranslate-bridge.doubao"
 
     static func loadDoubao() -> DoubaoCredentials {
-        let environment = ProcessInfo.processInfo.environment
-        if let token = environment["DOUBAO_ACCESS_TOKEN"] ?? environment["DOUBAO_API_KEY"],
+        let env = environment
+        if let token = env["DOUBAO_ACCESS_TOKEN"] ?? env["DOUBAO_API_KEY"],
            !token.isEmpty {
-            return DoubaoCredentials(appID: environment["DOUBAO_APP_ID"] ?? "",
+            return DoubaoCredentials(appID: env["DOUBAO_APP_ID"] ?? "",
                                      accessToken: token,
-                                     speakerID: environment["DOUBAO_SPEAKER_ID"] ?? "",
-                                     cloneSpeakerID: environment["DOUBAO_CLONE_SPEAKER_ID"] ?? "")
+                                     speakerID: env["DOUBAO_SPEAKER_ID"] ?? "",
+                                     cloneSpeakerID: env["DOUBAO_CLONE_SPEAKER_ID"] ?? "")
         }
         guard let data = read(service: doubaoService),
               let decoded = try? JSONDecoder().decode(DoubaoCredentials.self, from: data)
@@ -328,11 +329,11 @@ nonisolated struct CredentialStore {
     private static let agentService = "com.ikuyu.livetranslate-bridge.agent"
 
     static func loadAgent() -> AgentCredentials {
-        let environment = ProcessInfo.processInfo.environment
-        if let key = environment["AGENT_API_KEY"], !key.isEmpty {
+        let env = environment
+        if let key = env["AGENT_API_KEY"], !key.isEmpty {
             return AgentCredentials(
-                baseURL: environment["AGENT_BASE_URL"] ?? AgentCredentials.defaultBaseURL,
-                apiKey: key, model: environment["AGENT_MODEL"] ?? ""
+                baseURL: env["AGENT_BASE_URL"] ?? AgentCredentials.defaultBaseURL,
+                apiKey: key, model: env["AGENT_MODEL"] ?? ""
             )
         }
         guard let data = read(service: agentService),
@@ -350,12 +351,93 @@ nonisolated struct CredentialStore {
 
     // MARK: - keychain
 
+    private final class ServiceSlot: @unchecked Sendable {
+        let lock = NSLock()
+        var data: Data?
+    }
+
+    /// Per-service process-lifetime cache and lock: serialises cache and
+    /// Keychain operations for the same service so concurrent reads coalesce
+    /// onto a single authorization prompt and writes cannot reorder against
+    /// the cache, without blocking unrelated services.
+    private static let slots = OSAllocatedUnfairLock(initialState: [String: ServiceSlot]())
+
+    private static func slot(for service: String) -> ServiceSlot {
+        slots.withLock { table in
+            if let existing = table[service] { return existing }
+            let created = ServiceSlot()
+            table[service] = created
+            return created
+        }
+    }
+
+    private static var environment: [String: String] {
+        #if DEBUG
+        if let override = testState.withLock({ $0.environment }) { return override }
+        #endif
+        return ProcessInfo.processInfo.environment
+    }
+
     private static func read(service: String) -> Data? {
         let (status, data) = readStatus(service: service)
         return status == errSecSuccess ? data : nil
     }
 
     private static func readStatus(service: String) -> (status: OSStatus, data: Data?) {
+        let slot = slot(for: service)
+        slot.lock.lock()
+        defer { slot.lock.unlock() }
+
+        if let cached = slot.data {
+            return (errSecSuccess, cached)
+        }
+
+        let result = performRead(service: service)
+        if result.status == errSecSuccess, let data = result.data {
+            slot.data = data
+            BridgeLog.socket.info("[keychain] loaded and cached: \(service)")
+        } else if result.status == errSecItemNotFound {
+            BridgeLog.socket.info("[keychain] item not found: \(service)")
+        } else {
+            BridgeLog.socket.error("[keychain] read failed: \(service) (status=\(result.status))")
+        }
+        return result
+    }
+
+    private static func write(_ data: Data, service: String) -> Bool {
+        let slot = slot(for: service)
+        slot.lock.lock()
+        defer { slot.lock.unlock() }
+
+        let status = performWrite(data, service: service)
+        guard status == errSecSuccess else {
+            BridgeLog.socket.error("[keychain] write failed: \(service) (status=\(status))")
+            return false
+        }
+        slot.data = data
+        BridgeLog.socket.info("[keychain] saved and cached: \(service)")
+        return true
+    }
+
+    private static func delete(service: String) -> Bool {
+        let slot = slot(for: service)
+        slot.lock.lock()
+        defer { slot.lock.unlock() }
+
+        let status = performDelete(service: service)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            BridgeLog.socket.error("[keychain] delete failed: \(service) (status=\(status))")
+            return false
+        }
+        slot.data = nil
+        BridgeLog.socket.info("[keychain] cleared: \(service)")
+        return true
+    }
+
+    private static func performRead(service: String) -> (status: OSStatus, data: Data?) {
+        #if DEBUG
+        if let backend = testState.withLock({ $0.backend }) { return backend.read(service) }
+        #endif
         var query = baseQuery(service: service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -366,26 +448,68 @@ nonisolated struct CredentialStore {
         return (status, item as? Data)
     }
 
-    private static func write(_ data: Data, service: String) -> Bool {
+    private static func performWrite(_ data: Data, service: String) -> OSStatus {
+        #if DEBUG
+        if let backend = testState.withLock({ $0.backend }) { return backend.write(data, service) }
+        #endif
         // Update in place when an item already exists; SecItemAdd would fail
         // with errSecDuplicateItem.
         let update = [kSecValueData as String: data]
         let status = SecItemUpdate(
             baseQuery(service: service) as CFDictionary, update as CFDictionary
         )
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
+        if status == errSecSuccess { return status }
+        guard status == errSecItemNotFound else { return status }
 
         var insert = baseQuery(service: service)
         insert[kSecValueData as String] = data
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
+        return SecItemAdd(insert as CFDictionary, nil)
     }
 
-    private static func delete(service: String) -> Bool {
-        let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+    private static func performDelete(service: String) -> OSStatus {
+        #if DEBUG
+        if let backend = testState.withLock({ $0.backend }) { return backend.delete(service) }
+        #endif
+        return SecItemDelete(baseQuery(service: service) as CFDictionary)
     }
+
+    #if DEBUG
+    struct KeychainBackend: Sendable {
+        var read: @Sendable (String) -> (status: OSStatus, data: Data?)
+        var write: @Sendable (Data, String) -> OSStatus
+        var delete: @Sendable (String) -> OSStatus
+    }
+
+    private struct TestState {
+        var backend: KeychainBackend?
+        var environment: [String: String]?
+    }
+
+    private static let testState = OSAllocatedUnfairLock(initialState: TestState())
+
+    static func withTemporaryKeychain<T>(
+        _ backend: KeychainBackend,
+        environment: [String: String] = [:],
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let previousState = testState.withLock { current in
+            let old = current
+            current = TestState(backend: backend, environment: environment)
+            return old
+        }
+        let previousSlots = slots.withLock { current in
+            let old = current
+            current = [:]
+            return old
+        }
+        defer {
+            slots.withLock { $0 = previousSlots }
+            testState.withLock { $0 = previousState }
+        }
+        return try await body()
+    }
+    #endif
 
     private static func baseQuery(service: String) -> [String: Any] {
         [
@@ -396,9 +520,9 @@ nonisolated struct CredentialStore {
     }
 
     private static func environmentCredentials() -> Credentials? {
-        let environment = ProcessInfo.processInfo.environment
-        guard let apiKey = environment["DASHSCOPE_API_KEY"], !apiKey.isEmpty,
-              let workspaceID = environment["DASHSCOPE_WORKSPACE_ID"],
+        let env = environment
+        guard let apiKey = env["DASHSCOPE_API_KEY"], !apiKey.isEmpty,
+              let workspaceID = env["DASHSCOPE_WORKSPACE_ID"],
               !workspaceID.isEmpty else { return nil }
         return Credentials(apiKey: apiKey, workspaceID: workspaceID)
     }
