@@ -6,6 +6,8 @@ Detailed configuration for translation providers, AI agent, meeting audio routin
 
 Verelay supports four real-time translation providers. All API keys are stored in your macOS login keychain. You can inspect or switch providers anytime in Settings › Services, and use Test Connection to verify credentials before saving.
 
+Verelay reuses credentials it has successfully read for the rest of the current run. Saving or clearing a key in Verelay updates the cache immediately. You can retry after denying access. If you edit an item in Keychain Access or another app, quit and reopen Verelay to reload it.
+
 ### Alibaba Cloud Model Studio / Bailian (default)
 
 Uses Alibaba Cloud's Qwen real-time translation model (`qwen3.8-livetranslate-flash-realtime`).
