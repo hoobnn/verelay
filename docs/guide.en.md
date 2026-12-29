@@ -24,7 +24,7 @@ Uses Volcengine's [Doubao Simultaneous Interpretation 2.0](https://www.volcengin
 2. In Settings › Services, select Doubao, fill in your credentials, and click Use This Service. The classic console gives an App ID and Access Token; the new console gives a single API key (leave App ID empty).
 3. With "Use each speaker's voice" on in Settings › Audio, translations are spoken in each speaker's own voice; with it off, the preset voice ID entered here is used (leave empty for a default multilingual voice).
 
-Doubao translates between Chinese, English, Japanese, French, German, and Spanish, with Chinese or English on one side; Korean and Russian aren't supported. Setting translated voice volume to 0 requests text only. When debugging, `DOUBAO_APP_ID`, `DOUBAO_ACCESS_TOKEN` (or `DOUBAO_API_KEY`), and `DOUBAO_SPEAKER_ID` override the keychain.
+Doubao translates between Chinese, English, Japanese, French, German, and Spanish, with Chinese or English on one side; Korean and Russian aren't supported. The glossary is supported. Setting translated voice volume to 0 requests text only. When debugging, `DOUBAO_APP_ID`, `DOUBAO_ACCESS_TOKEN` (or `DOUBAO_API_KEY`), and `DOUBAO_SPEAKER_ID` override the keychain.
 
 ### Gemini 4 Live Translate
 
@@ -34,7 +34,7 @@ Uses Google's [Gemini 4 Live Translate](https://ai.google.dev/gemini-api/docs/mo
 2. **Gemini Developer API · API Key**: switch Authentication to "Gemini Developer API · API Key" and enter your key from Google AI Studio. Note that Gemini Developer API free-tier requests may be used by Google to improve products; use Vertex AI ADC or a paid tier for meetings.
 3. With "Use each speaker's voice" on, Gemini replicates the speaker's voice natively without pre-enrollment; with it off, it speaks with the configured preset voice name (default `Fola`). Turning on "Echo speech already in target language" repeats speech already in the target language instead of staying silent.
 
-Gemini covers all 8 languages and every pair. Unlike Model Studio and Doubao, Gemini always generates audio server-side and bills continuous audio tokens during silence — even in transcription mode (returned audio is discarded locally) or at zero translation volume. Turning on "Pause microphone upload during long silences" in Settings › Translation is recommended. For debugging, `GEMINI_API_KEY` temporarily overrides authentication at runtime (preserving saved voice and echo settings without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
+Gemini covers every pair of the 8 languages and supports the glossary. It always generates audio and bills for it as long as audio is being uploaded, even in transcription mode or at zero translation volume. Turning on "Pause microphone upload during long silences" in Settings › Translation is recommended. For debugging, `GEMINI_API_KEY` temporarily overrides authentication at runtime (preserving saved voice and echo settings without writing back to the keychain), and `GOOGLE_CLOUD_PROJECT` supplies the project when Settings Project ID is empty.
 
 ### OpenAI
 
@@ -54,9 +54,9 @@ When enabled, the AI answers in the other side's language using your goal and re
 
 ### Voice enrollment
 
-To use your own voice, enter a console-allocated `S_…` voice ID in the training section of Settings › AI agent, select a Chinese or English recording (14–30 seconds of clear single-speaker WAV recommended, up to 10 MB), upload it, and query its status. Once ready, click "Use for realtime calls"; it takes effect on the next session.
+To use your own voice, enter a console-allocated `S_…` voice ID in the training section of Settings › AI agent, select a Chinese or English recording (14–30 seconds of clear single-speaker audio recommended; WAV, MP3, M4A and similar formats, up to 10 MB), upload it, and query its status. Once ready, click "Use for realtime calls"; it takes effect on the next session.
 
-V3 enrollment requires an API key with voice and Voice Cloning access. Postpaid custom voice names are supported, but first formal synthesis incurs a slot charge and locks the voice; the app never activates it automatically. Query an uncertain upload before retraining. See the [voice training validation record](doubao-realtime-voice-training-validation-2026-10-23.md) (in Chinese).
+V3 enrollment requires an API key with voice and Voice Cloning access. Postpaid custom voice names are supported, but first formal synthesis incurs a slot charge and locks the voice; the app never activates it automatically. Query an uncertain upload before retraining.
 
 ### Take over and hand back
 
@@ -64,7 +64,7 @@ Speak or press Take over to step in; your words continue to be translated. Click
 
 ### Chat + TTS mode
 
-You can also switch the backend to "Chat + TTS" in Settings › AI agent, pick a platform (Volcengine Ark, Alibaba Model Studio, DeepSeek, MiniMax, OpenAI, or another OpenAI-compatible service), enter its API key, and choose a model; each platform keeps its own key. This mode provides a Chinese gloss for AI replies and supports separately trained voice clones. See the [realtime speech validation report](doubao-realtime-integration-validation-2026-10-23.md) (in Chinese).
+You can also switch the backend to "Chat + TTS" in Settings › AI agent, pick a platform (Volcengine Ark, Alibaba Model Studio, DeepSeek, MiniMax, OpenAI, or another OpenAI-compatible service), enter its API key, and choose a model; each platform keeps its own key. This mode provides a Chinese gloss for AI replies and supports separately trained voice clones. See the [AI agent technical notes](technical/ai-agent.md) (in Chinese).
 
 ## Audio routing and meetings
 
@@ -85,9 +85,15 @@ With an output device chosen for "What others hear", hold ⌃⌥O (from any app)
 - Translated speech still playing from before pauses, and continues when you let go.
 - During an AI agent call, holding counts as taking over; click "Hand back to AI" to resume.
 
+### Echo removal
+
+When both sides are captured, Verelay takes the other side's voice and its translation back out of your microphone, so they are not translated again and sent back. It is on by default; turn off "Remove echo from the microphone" in Settings › Audio if you don't need it.
+
+If Verelay says your microphone is too loud, lower the input volume in System Settings › Sound › Input. Distortion affects both recognition and echo removal.
+
 ### Audio sources and aggregate devices
 
-- Capture any app; multi-process apps such as browsers are captured as a whole. The default source is `avconferenced`, the system process that plays Continuity call audio (see [Continuity call audio findings](findings.md), in Chinese).
+- Capture any app; multi-process apps such as browsers are captured as a whole. The default source is `avconferenced`, the system process that plays Continuity call audio (see [Continuity call audio findings](technical/call-audio.md), in Chinese).
 - Capture scope can be set to both sides, far end only (app audio), or me only (microphone).
 - Aggregate devices and multi-channel audio interfaces work as the microphone with all channels captured; loopback members still trigger the feedback-loop guard.
 
@@ -111,6 +117,6 @@ LiveTranslate Bridge was renamed to Verelay. The bundle identifier, keychain ser
 
 ### CI and release pipeline
 
-Pushes to `main` and pull requests run unit tests (`.github/workflows/ci.yml`). Pushing a `v*` tag triggers `.github/workflows/release.yml`, which runs tests, builds, signs with Developer ID, notarizes, publishes a GitHub Release, and updates the Homebrew tap (the tag version must match `MARKETING_VERSION`).
+Pushes to `main` and pull requests run unit tests (`.github/workflows/ci.yml`). Pushing a `v*` tag triggers `.github/workflows/release.yml`, which runs tests, builds, signs with Developer ID, notarizes, publishes a GitHub Release, and updates the Homebrew tap (the tag version must match `MARKETING_VERSION`). Release notes come from `docs/releases/<tag>.md`.
 
-The Sparkle appcast isn't committed: CI signs each release zip with `SPARKLE_ED_PRIVATE_KEY`, attaches `.zip.sparkle.json`, and `.github/workflows/pages.yml` rebuilds `https://hoobnn.github.io/verelay/appcast.xml` from all Releases. Deleting a Release removes its entry as well.
+The Sparkle appcast isn't committed: CI signs each release zip with `SPARKLE_ED_PRIVATE_KEY`, attaches `.zip.sparkle.json`, and `.github/workflows/pages.yml` rebuilds `https://hoobnn.github.io/verelay/appcast.xml` from all Releases. After deleting a Release, run that workflow again to remove its entry.

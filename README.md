@@ -58,8 +58,8 @@ brew install --cask hoobnn/tap/verelay
 | 服务 | 模型 | 支持语言 | 特点 |
 | --- | --- | --- | --- |
 | 阿里云百炼（默认） | `qwen3.8-livetranslate-flash-realtime` | 全部 8 种 | 支持声音克隆和术语表；静音不上传，译声音量调为 0 时只返回文字 |
-| 豆包同声传译 2.0 | Seed LiveInterpret 2.0 | 6 种（不含韩语、俄语，且一方须为中文或英语） | 支持声音克隆；译声音量调为 0 时只返回文字 |
-| Gemini 4 Live Translate | `gemini-4-live-translate` | 全部 8 种 | 支持 Vertex AI ADC 或 API Key，即时克隆说话人声音；仅看字幕也会按音频计费 |
+| 豆包同声传译 2.0 | Seed LiveInterpret 2.0 | 6 种（不含韩语、俄语，且一方须为中文或英语） | 支持声音克隆和术语表；译声音量调为 0 时只返回文字 |
+| Gemini 4 Live Translate | `gemini-4-live-translate` | 全部 8 种 | 支持 Vertex AI ADC 或 API Key、即时声音克隆和术语表；仅看字幕也会按音频计费 |
 | OpenAI | `gpt-realtime-translate` | 全部 8 种 | 译声自动贴近原说话人声音，不支持术语表；仅看字幕也会按音频计费 |
 
 各服务详细配置、AI 代聊、声纹训练、录音格式与调试环境变量见 [使用指南](docs/guide.md)。
@@ -75,7 +75,7 @@ brew install --cask hoobnn/tap/verelay
 ## 常见问题与限制
 
 - **费用与隐私**：App 免费开源，翻译费用由你自己的云端账号按标准价格结算，需要联网使用。默认只在本机保存字幕，不录音（录音需在设置中手动开启，录制通话请先征得各方同意）。
-- **延迟与回声**：译声比原话晚 1–3 秒，积压时会自动加速；双向使用时会自动消除麦克风录到的对方声音（含有线耳麦的线间串音）；扬声器外放时仍建议戴耳机，效果更稳定。
+- **延迟与回声**：译声比原话晚 1–3 秒，积压时自动加速。双向使用时会消除麦克风录到的对方声音，包括有线耳麦的串音；仍建议戴耳机，效果更稳定。
 - **未上架 Mac App Store**：采集其他应用的声音和使用聚合设备无法在沙盒中运行。
 - **卸载与数据位置**：运行 `brew uninstall --cask verelay` 或直接移出「应用程序」。会话历史保存在 `~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`，API Key 保存在登录钥匙串。
 
@@ -92,9 +92,9 @@ open Verelay.xcodeproj     # 在 Xcode 中运行
 
 ## 文档
 
-- [使用指南](docs/guide.md)（翻译服务配置、AI 代聊、音频路由、环境变量）
+- [使用指南](docs/guide.md)
 - [更新日志](CHANGELOG.md)
-- 技术记录：[接力通话实测](docs/findings.md) · [采集链路重构](docs/audio-capture-2026-09-23.md) · [音频优化](docs/audio-optimization-2026-09-22.md) · [网络与上行优化](docs/network-audio-optimization-2026-09-28.md) · [qwen3.8 协议](docs/qwen38-protocol-validation-2026-09-22.md) · [服务端分段](docs/server-segmentation-2026-09-22.md)
+- [文档目录](docs/README.md)：音频链路、翻译服务、AI 代聊等技术文档，以及代码目录说明
 
 ## 许可证
 

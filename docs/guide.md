@@ -24,7 +24,7 @@ Verelay 支持四家实时翻译服务，所有 API Key 均保存在 macOS 登�
 2. 在「设置 › 翻译服务」中选中「豆包」，填写凭据并点击「使用此服务」。旧版控制台填写 App ID 和 Access Token；新版控制台只填 API Key，App ID 留空。
 3. 在「设置 › 音频」中开启「用原说话人的音色播报」后，译文会用说话人自己的声音播放；关闭时使用这里填写的预置音色 ID（留空则使用默认的多语种音色）。
 
-豆包支持中文、英语、日语、法语、德语、西班牙语互译（其中一方须为中文或英语），不支持韩语和俄语。将某一侧的模型译声音量调为 0 时只请求文字结果。调试时可用环境变量 `DOUBAO_APP_ID`、`DOUBAO_ACCESS_TOKEN`（或 `DOUBAO_API_KEY`）、`DOUBAO_SPEAKER_ID` 覆盖钥匙串凭据。
+豆包支持中文、英语、日语、法语、德语、西班牙语互译（其中一方须为中文或英语），不支持韩语和俄语；支持术语表。将某一侧的模型译声音量调为 0 时只请求文字结果。调试时可用环境变量 `DOUBAO_APP_ID`、`DOUBAO_ACCESS_TOKEN`（或 `DOUBAO_API_KEY`）、`DOUBAO_SPEAKER_ID` 覆盖钥匙串凭据。
 
 ### Gemini 4 Live Translate
 
@@ -34,13 +34,13 @@ Verelay 支持四家实时翻译服务，所有 API Key 均保存在 macOS 登�
 2. **Gemini Developer API · API Key**：将认证方式切换为「Gemini Developer API · API Key」，填写 Google AI Studio 的密钥。注意：未绑定付费账单的免费层请求可能会被 Google 用于产品改进，会议场景建议使用 Vertex AI ADC 或付费层。
 3. 开启「用原说话人的音色播报」后，Gemini 会即时复刻说话人音色（无需预先训练）；关闭时使用填写的预置音色名称（默认 `Fola`）。开启「原声已是目标语言时仍转述」后，说话人直接说目标语言时也会复述，否则保持静音。
 
-Gemini 支持全部 8 种语言任意互译。与百炼和豆包不同，Gemini 服务端始终生成音频，静音期间也会持续按音频 token 计费——即使处于纯转录模式或译声音量为 0 也不例外。使用 Gemini 时，建议在「设置 › 翻译」中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与转述设置，不会写回钥匙串）；未填写项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。
+Gemini 支持全部 8 种语言任意互译和术语表。服务端始终生成音频，只要还在上传就按音频计费，转录模式或译声音量为 0 时也一样。建议在「设置 › 翻译」中开启「麦克风长时间静音时暂停上传」。调试时可用 `GEMINI_API_KEY` 临时覆盖认证方式（保留已保存的音色与转述设置，不会写回钥匙串）；未填写项目 ID 时可用 `GOOGLE_CLOUD_PROJECT` 指定项目。
 
 ### OpenAI
 
 使用 OpenAI 的 [GPT-Realtime-Translate](https://developers.openai.com/api/docs/guides/realtime-translation)（`gpt-realtime-translate`）：在「设置 › 翻译服务」中选中「OpenAI」，填写 API Key 后点击「使用此服务」。如通过中转网关访问，再填写接口地址（网关需支持 `/realtime/translations`）。
 
-支持全部 8 种语言任意互译，译声会自动贴近原说话人的音色，不支持指定预置音色，也不支持术语表。与 Gemini 一样，服务端始终生成音频并按音频时长计费，建议在「设置 › 翻译」中开启「麦克风长时间静音时暂停上传」。调试时可用 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 覆盖钥匙串凭据。
+支持全部 8 种语言任意互译，译声会自动贴近原说话人的音色，不支持预置音色和术语表。与 Gemini 一样始终生成音频并按时长计费，建议在「设置 › 翻译」中开启「麦克风长时间静音时暂停上传」。调试时可用 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 覆盖钥匙串凭据。
 
 ## AI 代聊
 
@@ -54,9 +54,9 @@ Gemini 支持全部 8 种语言任意互译。与百炼和豆包不同，Gemini 
 
 ### 声纹训练
 
-如需用本人声音参与实时通话，可在「设置 › AI 代聊」的训练区填入控制台已分配的 `S_…` 音色 ID，选择中文或英文录音（建议 14–30 秒清晰单人 WAV，最大 10 MB），上传训练并查询状态。就绪后点击「用于实时通话」，下次会话生效。
+如需用本人声音参与实时通话，可在「设置 › AI 代聊」的训练区填入控制台已分配的 `S_…` 音色 ID，选择中文或英文录音（建议 14–30 秒的清晰单人录音，支持 WAV、MP3、M4A 等格式，最大 10 MB），上传训练并查询状态。就绪后点击「用于实时通话」，下次会话生效。
 
-训练使用 V3 接口，API Key 需同时具备音色服务和声音复刻权限。也支持后付费自定义音色名称，但首次正式合成会产生槽位费用并锁定音色，应用不会自动激活。若上传后结果不明，请先查询状态，不要直接重训。权限实测见[声纹训练验收记录](doubao-realtime-voice-training-validation-2026-10-23.md)。
+训练使用 V3 接口，API Key 需同时具备音色服务和声音复刻权限。也支持后付费自定义音色名称，但首次正式合成会产生槽位费用并锁定音色，应用不会自动激活。若上传后结果不明，请先查询状态，不要直接重训。
 
 ### 接管与交还
 
@@ -64,7 +64,7 @@ Gemini 支持全部 8 种语言任意互译。与百炼和豆包不同，Gemini 
 
 ### Chat + TTS 模式
 
-也可在「设置 › AI 代聊」中将代聊方式切换为「Chat + TTS」，选择对话模型平台（火山方舟、阿里云百炼、DeepSeek、MiniMax、OpenAI 或其他 OpenAI 兼容服务），填写 API Key 并选择模型（各平台 Key 独立保存）。该模式会为 AI 回答附带中文释义，并支持在下方配置另行训练的声音复刻音色。实测见[实时语音验收报告](doubao-realtime-integration-validation-2026-10-23.md)。
+也可在「设置 › AI 代聊」中将代聊方式切换为「Chat + TTS」，选择对话模型平台（火山方舟、阿里云百炼、DeepSeek、MiniMax、OpenAI 或其他 OpenAI 兼容服务），填写 API Key 并选择模型（各平台 Key 独立保存）。该模式会为 AI 回答附带中文释义，并支持在下方配置另行训练的声音复刻音色。实现与实测见 [AI 代聊技术文档](technical/ai-agent.md)。
 
 ## 音频路由与会议接入
 
@@ -85,9 +85,15 @@ Gemini 支持全部 8 种语言任意互译。与百炼和豆包不同，Gemini 
 - 按住前说的话如果译声还没播完，会暂停，松开后继续。
 - AI 代聊进行中按住即视为接管，需要点击「交还给 AI」才会恢复。
 
+### 回声消除
+
+采集范围为双向时，Verelay 会去掉麦克风录到的对方原声与译声，避免它们被再次翻译后传回给对方。默认开启，可在「设置 › 音频」中关闭「消除麦克风中的回声」。
+
+如果提示麦克风音量过大，请在「系统设置 › 声音 › 输入」中调低输入音量，声音失真会影响识别和回声消除。
+
 ### 声音源与聚合设备
 
-- 声音源可选任意应用，浏览器等多进程应用会整体采集。默认来源为 `avconferenced`，即 Mac 接听 iPhone 接力通话时的系统进程（实测见[接力通话音频实测](findings.md)）。
+- 声音源可选任意应用，浏览器等多进程应用会整体采集。默认来源为 `avconferenced`，即 Mac 接听 iPhone 接力通话时的系统进程（见[接力通话音频实测](technical/call-audio.md)）。
 - 采集范围支持双向、仅对方（仅应用声音）或仅自己（仅麦克风）。
 - 麦克风支持聚合设备与多声道声卡，所有声道都会被采集；聚合设备中包含回环设备时同样会触发回环检查。
 
@@ -111,6 +117,6 @@ Verelay 通过 [Sparkle](https://sparkle-project.org/) 自动检查更新，安�
 
 ### CI 与发布流程
 
-推送到 `main` 或提交 PR 时，CI（`.github/workflows/ci.yml`）运行单元测试。推送 `v*` 标签会触发 `.github/workflows/release.yml`：运行测试、构建、Developer ID 签名与公证、发布 GitHub Release 并更新 Homebrew tap（标签版本号须与工程 `MARKETING_VERSION` 一致）。
+推送到 `main` 或提交 PR 时，CI（`.github/workflows/ci.yml`）运行单元测试。推送 `v*` 标签会触发 `.github/workflows/release.yml`：运行测试、构建、Developer ID 签名与公证、发布 GitHub Release 并更新 Homebrew tap（标签版本号须与工程 `MARKETING_VERSION` 一致）。Release 说明取自 `docs/releases/<标签>.md`。
 
-Sparkle appcast 不进版本库：发布时 CI 用 `SPARKLE_ED_PRIVATE_KEY` 签名 zip 并随 Release 附上 `.zip.sparkle.json`，随后 `.github/workflows/pages.yml` 从全部 Release 重新生成 `https://hoobnn.github.io/verelay/appcast.xml`。删除某个 Release 时，对应更新条目也会一并移除。
+Sparkle appcast 不进版本库：发布时 CI 用 `SPARKLE_ED_PRIVATE_KEY` 签名 zip 并随 Release 附上 `.zip.sparkle.json`，随后 `.github/workflows/pages.yml` 从全部 Release 重新生成 `https://hoobnn.github.io/verelay/appcast.xml`。删除某个 Release 后，需重新运行该工作流才会移除对应的更新条目。

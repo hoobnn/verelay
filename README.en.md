@@ -58,8 +58,8 @@ Or download the signed and notarized DMG from [GitHub Releases](https://github.c
 | Provider | Model | Languages | Notes |
 | --- | --- | --- | --- |
 | Model Studio / Bailian (default) | `qwen3.8-livetranslate-flash-realtime` | All 8 | Voice cloning & glossary; pauses on silence, text-only when translation volume is 0 |
-| Doubao 2.0 | Seed LiveInterpret 2.0 | 6 (no Korean or Russian; one side must be Chinese or English) | Voice cloning; text-only when translation volume is 0 |
-| Gemini 4 Live Translate | `gemini-4-live-translate` | All 8 | Vertex AI ADC or API key, native voice cloning; bills audio even for subtitles only |
+| Doubao 2.0 | Seed LiveInterpret 2.0 | 6 (no Korean or Russian; one side must be Chinese or English) | Voice cloning & glossary; text-only when translation volume is 0 |
+| Gemini 4 Live Translate | `gemini-4-live-translate` | All 8 | Vertex AI ADC or API key, native voice cloning & glossary; bills audio even for subtitles only |
 | OpenAI | `gpt-realtime-translate` | All 8 | Matches the speaker's voice, no glossary; bills audio even for subtitles only |
 
 See the [User Guide](docs/guide.en.md) for provider setup, AI agent, voice enrollment, recording formats, and debug environment variables.
@@ -92,9 +92,9 @@ Pushing a `v*` tag runs tests, signs and notarizes the build, publishes a GitHub
 
 ## Docs
 
-- [User Guide](docs/guide.en.md) (providers, AI agent, audio routing, env vars)
+- [User Guide](docs/guide.en.md)
 - [Changelog](CHANGELOG.md)
-- Design notes (in Chinese): [Continuity call findings](docs/findings.md) · [Capture rework](docs/audio-capture-2026-09-23.md) · [Audio optimization](docs/audio-optimization-2026-09-22.md) · [Network & uplink](docs/network-audio-optimization-2026-09-28.md) · [qwen3.8 protocol](docs/qwen38-protocol-validation-2026-09-22.md) · [Segmentation](docs/server-segmentation-2026-09-22.md)
+- [Documentation index](docs/README.md) (in Chinese): audio pipeline, translation services, AI agent, and source layout
 
 ## License
 

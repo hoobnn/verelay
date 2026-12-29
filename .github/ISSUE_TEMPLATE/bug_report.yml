@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: App version · 应用版本
-      placeholder: "1.0.0"
+      placeholder: "1.3.0"
     validations:
       required: true
   - type: input
@@ -31,9 +31,19 @@ body:
       label: Mode and languages · 模式与语言
       placeholder: "Two-way translation, zh ↔ en"
   - type: dropdown
+    id: provider
+    attributes:
+      label: Translation service · 翻译服务
+      options:
+        - Alibaba Cloud Model Studio · 阿里云百炼
+        - Doubao · 豆包
+        - Gemini
+        - OpenAI
+  - type: dropdown
     id: region
     attributes:
-      label: Service region · 服务地域
+      label: Model Studio region · 百炼接入区域
+      description: Alibaba Cloud Model Studio only. 仅阿里云百炼需要填写。
       options:
         - Singapore · 新加坡
         - China North 2 (Beijing) · 华北 2（北京）
