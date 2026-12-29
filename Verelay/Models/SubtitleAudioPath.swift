@@ -104,10 +104,9 @@ extension SubtitleModel {
 
         func enqueue(_ buffer: CapturedAudio) { queue.enqueue(buffer) }
 
-        #if DEBUG
-        /// Feeds a buffer through the same ring the IO thread publishes to.
-        func enqueueForTesting(_ buffer: AVAudioPCMBuffer) { queue.enqueue(buffer) }
+        func enqueue(_ buffer: AVAudioPCMBuffer) { queue.enqueue(buffer) }
 
+        #if DEBUG
         /// Returns once everything enqueued so far has been processed.
         func drainForTesting() {
             let done = DispatchSemaphore(value: 0)

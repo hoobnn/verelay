@@ -90,13 +90,15 @@ nonisolated final class UplinkCapture: @unchecked Sendable {
         let handler = onBuffer
         var procID: AudioDeviceIOProcID?
         let createStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, id, nil) {
-            _, inputData, _, _, _ in
+            _, inputData, inputTime, _, _ in
             // No fixed channel count: an aggregate that gains or loses a
             // member mid-session changes shape before the route watcher has
             // rebuilt the session, and the buffers in between are still
             // speech. Each buffer is bounds-checked on its own layout.
             guard let handler, let buffer = CapturedAudio(
-                buffers: inputData, sampleRate: rate
+                buffers: inputData, sampleRate: rate,
+                hostTime: inputTime.pointee.mFlags.contains(.hostTimeValid)
+                    ? inputTime.pointee.mHostTime : 0
             ) else { return }
             handler(buffer)
         }

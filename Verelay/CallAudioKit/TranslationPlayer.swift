@@ -60,6 +60,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     private var originalRing: AudioRing?
     private var translationRing: AudioRing?
     private var originalFormat: AVAudioFormat?
+    private var played: PlaybackReference?
     private var converter: OriginalAudioConverter?
     private var scratch: [Float] = []
     private let mix = MixState()
@@ -154,9 +155,16 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 if manualRendering {
                     try engine.enableManualRenderingMode(.offline, format: outputFormat, maximumFrameCount: 4096)
                 }
+                let played = PlaybackReference(
+                    sampleRate: outputFormat.sampleRate,
+                    channelCount: min(2, Int(outputFormat.channelCount))
+                )
+                try observePlayback(into: played)
+                self.played = played
                 try engine.start()
             } catch {
                 engine.stop()
+                stopObservingPlayback()
                 engine.detach(originalNode)
                 engine.detach(translationNode)
                 engine.detach(timePitch)
@@ -192,6 +200,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
             prepared = false
             stopStatusTimer()
             engine.stop()
+            stopObservingPlayback()
             if let originalNode { engine.detach(originalNode) }
             if let translationNode { engine.detach(translationNode) }
             engine.detach(timePitch)
@@ -295,6 +304,42 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
             updatePlaybackState()
             return buffer
         }
+    }
+
+    /// What this player's device is given to play, for echo cancellation.
+    var playbackReference: PlaybackReference? { withControl { played } }
+
+    // MARK: - playback reference
+
+    /// Reads the limiter's output on the render thread: the last node, so it
+    /// carries every gain, duck, speed change and dropped frame the listener
+    /// hears. `installTap` would deliver the same audio 100 ms or more late.
+    private func observePlayback(into reference: PlaybackReference) throws {
+        let context = Unmanaged.passUnretained(reference).toOpaque()
+        let status = limiter.withAudioUnit { AudioUnitAddRenderNotify($0, Self.renderNotify, context) }
+        guard status == noErr else { throw CallAudioError.status("observe playback", status) }
+    }
+
+    /// Call with the engine stopped: the callback holds `played` unretained.
+    private func stopObservingPlayback() {
+        guard let played else { return }
+        let context = Unmanaged.passUnretained(played).toOpaque()
+        _ = limiter.withAudioUnit { AudioUnitRemoveRenderNotify($0, Self.renderNotify, context) }
+        self.played = nil
+    }
+
+    private static let renderNotify: AURenderCallback = { context, flags, time, _, frames, data in
+        guard flags.pointee.contains(.unitRenderAction_PostRender),
+              !flags.pointee.contains(.unitRenderAction_PostRenderError),
+              time.pointee.mFlags.contains(.hostTimeValid), let data else { return noErr }
+        let reference = Unmanaged<PlaybackReference>.fromOpaque(context).takeUnretainedValue()
+        let list = UnsafeMutableAudioBufferListPointer(data)
+        let silent = flags.pointee.contains(.unitRenderAction_OutputIsSilence)
+        reference.write(frames: Int(frames), hostTime: time.pointee.mHostTime) { channel in
+            guard !silent, channel < list.count, list[channel].mNumberChannels == 1 else { return nil }
+            return list[channel].mData.map { UnsafePointer($0.assumingMemoryBound(to: Float.self)) }
+        }
+        return noErr
     }
 
     // MARK: - render

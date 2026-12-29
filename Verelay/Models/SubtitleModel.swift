@@ -122,6 +122,11 @@ final class SubtitleModel {
         didSet { Defaults.ducksOriginal = ducksOriginal }
     }
 
+    /// Keeps what we hear of the far end out of our own microphone's stream.
+    var cancelsEcho = Defaults.cancelsEcho {
+        didSet { Defaults.cancelsEcho = cancelsEcho }
+    }
+
     var remoteOriginalVolume = Defaults.remoteOriginalVolume {
         didSet {
             let gain = Self.clampedVolume(remoteOriginalVolume)
@@ -650,6 +655,8 @@ final class SubtitleModel {
     /// add latency and risk dropping buffers on a realtime thread.
     private let downlinkPath = AudioPath(direction: .remote)
     private let uplinkPath = AudioPath(direction: .local)
+    /// Ahead of both of the microphone's consumers, so neither hears an echo.
+    private let microphonePath = MicrophonePath()
 
     // MARK: - lifecycle
 
@@ -883,6 +890,7 @@ final class SubtitleModel {
 
         let session = CallAudioSession(sourceBundleID: sourceBundleID)
         session.capturesUplink = capturedScope.captures(.local)
+        if capturedScope.captures(.local) { installMicrophonePath() }
         session.capturesDownlink = capturedScope.captures(.remote)
         session.uplinkDevice = inputDevice
         // Route ownership is independent of gain: zero must really mute.
@@ -1000,6 +1008,7 @@ final class SubtitleModel {
         session?.stop()
         session = nil
         agent.end()
+        microphonePath.stop()
         downlinkPath.observePCM(nil)
         downlinkPath.install(client: nil)
         uplinkPath.install(client: nil)
@@ -1179,8 +1188,25 @@ final class SubtitleModel {
 
     /// Likewise on the microphone's IO thread.
     private nonisolated func forward(micBuffer: CapturedAudio) {
-        uplinkPath.enqueue(micBuffer)
-        localPlaybackPath.enqueueOriginal(micBuffer)
+        microphonePath.enqueue(micBuffer)
+    }
+
+    /// Without playback of our own there is nothing to cancel.
+    private func installMicrophonePath() {
+        let generation = sessionGeneration
+        microphonePath.install(
+            reference: cancelsEcho ? remotePlaybackPath.playbackReference : nil,
+            onClipping: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                    self.audioNotice = t("audio.inputClipping")
+                }
+            },
+            output: { [uplinkPath, localPlaybackPath] buffer in
+                uplinkPath.enqueue(buffer)
+                localPlaybackPath.enqueueOriginal(buffer)
+            }
+        )
     }
 
     private func apply(callState state: CallState) {
@@ -1568,7 +1594,7 @@ extension SubtitleModel {
     }
 
     func feedAgentAudioForTesting(_ buffer: AVAudioPCMBuffer) {
-        downlinkPath.enqueueForTesting(buffer)
+        downlinkPath.enqueue(buffer)
         downlinkPath.drainForTesting()
     }
     #endif

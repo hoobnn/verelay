@@ -16,12 +16,14 @@ nonisolated struct CapturedAudio: @unchecked Sendable {
     /// Channels across every buffer, in buffer order.
     let channelCount: Int
     let sampleRate: Double
+    /// When the first frame was captured, on the host clock; 0 if unknown.
+    let hostTime: UInt64
 
     /// Validates every buffer against a common frame count, so a device that
     /// changes shape mid-stream is dropped rather than read out of bounds.
     /// `expectedChannels`, when given, must match the list's total.
     init?(buffers: UnsafePointer<AudioBufferList>, sampleRate: Double,
-          expectedChannels: Int? = nil) {
+          expectedChannels: Int? = nil, hostTime: UInt64 = 0) {
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
         guard sampleRate > 0, let first = list.first, first.mNumberChannels > 0,
               list.allSatisfy({ $0.mData != nil && $0.mNumberChannels > 0 }) else { return nil }
@@ -35,6 +37,7 @@ nonisolated struct CapturedAudio: @unchecked Sendable {
         self.frameCount = frames
         self.channelCount = channels
         self.sampleRate = sampleRate
+        self.hostTime = hostTime
     }
 
     /// Absolute peak over every channel. Allocation-free, safe on the IO thread.

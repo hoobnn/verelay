@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		253B9C90305FB806002AE118 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 253B9C92305FB806002AE118 /* Sparkle */; };
+		253B9C95305FB806002AE118 /* WebRTCAPM.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 253B9C94305FB806002AE118 /* WebRTCAPM.xcframework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -31,6 +32,7 @@
 		253B9C67305FB805002AE118 /* Verelay.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Verelay.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		253B9C74305FB806002AE118 /* VerelayTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = VerelayTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		253B9C7E305FB806002AE118 /* VerelayUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = VerelayUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		253B9C94305FB806002AE118 /* WebRTCAPM.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = WebRTCAPM.xcframework; path = Vendor/WebRTCAPM.xcframework; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -69,6 +71,7 @@
 			isa = PBXFrameworksBuildPhase;
 			files = (
 				253B9C90305FB806002AE118 /* Sparkle in Frameworks */,
+				253B9C95305FB806002AE118 /* WebRTCAPM.xcframework in Frameworks */,
 			);
 		};
 		253B9C71305FB806002AE118 /* Frameworks */ = {
@@ -90,6 +93,7 @@
 				253B9C69305FB805002AE118 /* Verelay */,
 				253B9C77305FB806002AE118 /* VerelayTests */,
 				253B9C81305FB806002AE118 /* VerelayUITests */,
+				253B9C94305FB806002AE118 /* WebRTCAPM.xcframework */,
 				253B9C68305FB805002AE118 /* Products */,
 			);
 			sourceTree = "<group>";

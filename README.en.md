@@ -75,7 +75,7 @@ Use a loopback device such as [BlackHole](https://existential.audio/blackhole/) 
 ## FAQ & limitations
 
 - **Pricing & privacy**: free and open source; translation is billed to your own cloud account and requires an internet connection. Only subtitle text is saved locally by default; audio recording is off unless manually enabled (check local consent laws before recording calls).
-- **Latency & echo**: translated speech trails by 1–3 seconds and speeds up if it falls behind. No echo cancellation — use headphones or a loopback output to prevent speaker bleed.
+- **Latency & echo**: translated speech trails by 1–3 seconds and speeds up if it falls behind. In two-way sessions the other side's voice is removed from your microphone, including crosstalk in wired headsets; headphones still give steadier results than speakers.
 - **Not on the Mac App Store**: process audio taps and aggregate devices are disallowed in the sandbox.
 - **Uninstall & data**: run `brew uninstall --cask verelay` or remove the app from Applications. Session history lives in `~/Library/Application Support/com.ikuyu.livetranslate-bridge/Sessions`; API keys live in your login keychain.
 

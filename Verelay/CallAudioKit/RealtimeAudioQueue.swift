@@ -27,6 +27,7 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
         )
         var epoch = 0
         var enqueuedAt: UInt64 = 0
+        var hostTime: UInt64 = 0
         var sampleRate: Double = 0
         var channelCount = 0
         var frameCount = 0
@@ -45,6 +46,9 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
     private let handler: Handler
     private let dropHandler: DropHandler
     private var stagingBuffer: AVAudioPCMBuffer?
+    /// When the buffer now being handled was captured, on the host clock;
+    /// 0 if its source did not say. Read it only from the handler.
+    private(set) var handlingHostTime: UInt64 = 0
     /// The fold's gain at the end of the last block; worker-only.
     private var foldGain: Float = 1
     /// Per channel, frames since it last reached `liveChannelPeak`; worker-only.
@@ -89,7 +93,8 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
         enqueue(
             sampleRate: buffer.sampleRate,
             channelCount: buffer.channelCount,
-            frameCount: frames
+            frameCount: frames,
+            hostTime: buffer.hostTime
         ) { destination in
             let list = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: buffer.buffers)
@@ -147,6 +152,7 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
         sampleRate: Double,
         channelCount: Int,
         frameCount: Int,
+        hostTime: UInt64 = 0,
         copy: (UnsafeMutablePointer<Float>) -> Void
     ) {
         let producerEpoch = epoch.load(ordering: .acquiring)
@@ -168,6 +174,7 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
         copy(slot.storage.assumingMemoryBound(to: Float.self))
         slot.epoch = producerEpoch
         slot.enqueuedAt = DispatchTime.now().uptimeNanoseconds
+        slot.hostTime = hostTime
         slot.sampleRate = sampleRate
         slot.channelCount = channelCount
         slot.frameCount = frameCount
@@ -190,6 +197,7 @@ nonisolated final class RealtimeAudioQueue: @unchecked Sendable {
             let slot = slots[read]
             if slot.epoch == epoch.load(ordering: .acquiring),
                DispatchTime.now().uptimeNanoseconds - slot.enqueuedAt <= maximumAge {
+                handlingHostTime = slot.hostTime
                 if let buffer = makeBuffer(from: slot) { handler(buffer) } else { dropHandler(1) }
             } else {
                 dropHandler(1)

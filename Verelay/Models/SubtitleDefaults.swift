@@ -174,6 +174,12 @@ extension SubtitleModel {
             set { store.set(newValue, forKey: "ducksOriginal") }
         }
 
+        /// On unless turned off, so stored as the exception.
+        static var cancelsEcho: Bool {
+            get { !store.bool(forKey: "disablesEchoCancellation") }
+            set { store.set(!newValue, forKey: "disablesEchoCancellation") }
+        }
+
         static var remoteOriginalVolume: Double {
             get { storedVolume(remoteOriginalVolumeKey) }
             set { store.set(newValue, forKey: remoteOriginalVolumeKey) }
