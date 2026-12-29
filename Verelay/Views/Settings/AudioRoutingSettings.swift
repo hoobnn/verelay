@@ -24,17 +24,15 @@ struct AudioRoutingSettings: View {
                 Text(t("settings.tab.voice"))
                     .font(.App.title)
                 Spacer()
+                if isReloading { ProgressView().controlSize(.small) }
                 Button(t("settings.voice.refresh"), systemImage: "arrow.clockwise") {
                     reload()
                 }
                 .controlSize(.small)
                 .disabled(isReloading)
-                if isReloading { ProgressView().controlSize(.small) }
             }
             .padding(.horizontal, Theme.spacing20)
             .padding(.vertical, Theme.spacing12)
-
-            Divider()
 
             Form {
                 if model.isRunning {

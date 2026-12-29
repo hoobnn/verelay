@@ -9,6 +9,7 @@ import SwiftUI
 struct LogPane: View {
     @Bindable var model: LogModel
     @Binding var isExpanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Whether new lines still pull the view down. Cleared the moment the
     /// reader scrolls away, restored when they come back to the bottom.
@@ -19,85 +20,75 @@ struct LogPane: View {
     private static let contentHeight: CGFloat = 176
 
     var body: some View {
-        // Collapsed, the pane is one glass button floating over the board's
-        // bottom edge — control layer. Expanded, it is something to read, so
-        // it becomes an opaque content card: glass behind scrolling
-        // monospaced text is exactly what the HIG keeps glass away from.
-        VStack(spacing: 0) {
-            header
-            if isExpanded {
-                Divider().opacity(0.4)
-                lineList
-                    .frame(height: Self.contentHeight)
+        VStack(alignment: .leading, spacing: 0) {
+            // Reveal a fixed viewport from the bottom. Resizing the scroll
+            // view on every frame would move the last line during the reveal.
+            VStack(spacing: 0) {
+                if isExpanded {
+                    lineList
+                        .padding(.vertical, Theme.spacing6)
+                        .frame(height: Self.contentHeight)
+                        .background(.quinary, in: .rect(cornerRadius: Theme.innerRadius))
+                        .padding(.bottom, Theme.spacing8)
+                        .transition(.opacity)
+                }
             }
+            .modifier(LogReveal(height: isExpanded ? Self.contentHeight + Theme.spacing8 : 0))
+            .allowsHitTesting(isExpanded)
+            .accessibilityHidden(!isExpanded)
+
+            HStack(spacing: Theme.spacing12) {
+                toggle
+                if isExpanded {
+                    tools.transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: 24)
         }
-        .frame(maxWidth: isExpanded ? .infinity : nil, alignment: .leading)
-        .modifier(ExpandedSurface(isExpanded: isExpanded))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(Theme.settle, value: isExpanded)
-        // Closing the pane ends the reading session that scrolled away from
-        // the tail; reopening it should land on the newest line rather than
-        // wherever a failure was being read an hour ago.
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isExpanded)
         .onChange(of: isExpanded) { _, expanded in
             if !expanded { isFollowingTail = true }
         }
     }
 
-    // MARK: - header
+    // MARK: - controls
 
     private var toggle: some View {
         Button {
-            withAnimation(Theme.settle) {
-                isExpanded.toggle()
-            }
+            isExpanded.toggle()
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                Label(t("log.title"), systemImage: "list.bullet.rectangle")
+            HStack(spacing: Theme.spacing6) {
+                Text(t("log.title"))
                     .font(.App.label)
-                    .labelStyle(.titleAndIcon)
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
             }
         }
+        .buttonStyle(.accessoryBar)
+        .fixedSize()
+        .help(t("log.toggle.help"))
+        .accessibilityLabel(t("log.title"))
+        .accessibilityIdentifier("log.toggle")
+        .accessibilityAddTraits(isExpanded ? [.isButton, .isSelected] : .isButton)
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Group {
-                if isExpanded {
-                    toggle.buttonStyle(.plain)
-                } else {
-                    toggle.buttonStyle(.glass)
-                }
-            }
-            .help(t("log.toggle.help"))
-            // The chevron says open or closed visually; `isExpanded` is what
-            // says it to VoiceOver, which otherwise announces the same
-            // "Log" button in both states.
-            .accessibilityLabel(t("log.title"))
-            .accessibilityAddTraits(isExpanded ? [.isButton, .isSelected] : .isButton)
-
-            if isExpanded {
-                Spacer(minLength: 8)
-
-                categoryChips
-                levelPicker
-
-                Text(t("log.lineCount", model.lines.count))
-                    .font(.App.numeric)
-                    .foregroundStyle(.tertiary)
-
-                controls
-            }
+    private var tools: some View {
+        HStack(spacing: Theme.spacing12) {
+            categoryChips
+            levelPicker
+            Spacer(minLength: Theme.spacing8)
+            Text(t("log.lineCount", model.lines.count))
+                .font(.App.numeric)
+                .foregroundStyle(.secondary)
+            controls
         }
-        .padding(.horizontal, isExpanded ? Theme.spacing16 : 0)
-        .padding(.vertical, isExpanded ? Theme.spacing8 : 0)
-        .contentShape(.rect)
     }
 
     private var categoryChips: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.spacing4) {
             ForEach(LogCategory.allCases) { category in
                 let isOn = model.categories.contains(category)
                 Button {
@@ -137,7 +128,7 @@ struct LogPane: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: Theme.spacing6) {
             Button {
                 model.isPaused.toggle()
             } label: {
@@ -187,15 +178,16 @@ struct LogPane: View {
                         LogRow(line: line).id(line.id)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, Theme.spacing12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .overlay {
                 if model.lines.isEmpty {
                     Text(t("log.empty"))
                         .font(.App.body)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, Theme.spacing16)
                 }
             }
             // Only follow the tail while running *and* while the reader is
@@ -223,17 +215,22 @@ struct LogPane: View {
     }
 }
 
-/// The expanded pane's card. A modifier so the collapsed state can draw
-/// nothing at all — the glass button is its own surface.
-private struct ExpandedSurface: ViewModifier {
-    let isExpanded: Bool
+/// Animate the space reserved for the log, so the transcript above it
+/// resizes in step with the reveal instead of jumping to its final height.
+private struct LogReveal: ViewModifier, Animatable {
+    var height: CGFloat
+
+    var animatableData: CGFloat {
+        get { height }
+        set { height = newValue }
+    }
 
     func body(content: Content) -> some View {
-        if isExpanded {
-            content.contentCard(radius: 14)
-        } else {
-            content
-        }
+        content
+            .frame(maxWidth: .infinity)
+            .frame(height: max(0, height), alignment: .bottom)
+            .clipShape(.rect(cornerRadius: Theme.innerRadius))
+            .contentShape(.rect)
     }
 }
 
@@ -243,7 +240,7 @@ private struct LogRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(LogModel.timestamp.string(from: line.date))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
             Text(line.category.rawValue)
                 .foregroundStyle(categoryColor)
                 .frame(width: 44, alignment: .leading)
@@ -269,6 +266,9 @@ private struct LogRow: View {
 }
 
 #Preview {
-    LogPane(model: LogModel(), isExpanded: .constant(true))
-        .frame(width: 720)
+    @Previewable @State var expanded = true
+    @Previewable @State var model = LogModel()
+    LogPane(model: model, isExpanded: $expanded)
+        .frame(width: 720, height: 240, alignment: .bottom)
+        .padding()
 }

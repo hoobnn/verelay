@@ -29,7 +29,10 @@ struct SettingsView: View {
         .frame(width: 740, height: 580)
         .scenePadding(.top)
         .transaction { transaction in
-            if reduceMotion { transaction.animation = nil }
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
         }
     }
 }

@@ -37,7 +37,16 @@ struct SubtitleView: View {
     /// but someone who opened it once is usually still debugging next launch.
     @AppStorage("logPaneExpanded") private var isLogExpanded = false
 
-    var body: some View {
+    private var board: some View {
+        VStack(spacing: 0) {
+            transcriptWithHeader
+            LogPane(model: log, isExpanded: $isLogExpanded)
+                .padding(.horizontal, Theme.spacing16)
+                .padding(.bottom, Theme.spacing12)
+        }
+    }
+
+    private var transcriptWithHeader: some View {
         transcriptList
             // A bar, not an inset: the board scrolls on underneath it and the
             // system's scroll edge effect keeps the controls legible over the
@@ -113,11 +122,10 @@ struct SubtitleView: View {
                 }
                 .padding(.bottom, 12)
             }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                LogPane(model: log, isExpanded: $isLogExpanded)
-                    .padding(.horizontal, Theme.spacing16)
-                    .padding(.bottom, Theme.spacing12)
-            }
+    }
+
+    var body: some View {
+        board
             .toolbar { if isActive { toolbarItems } }
             .focusedSceneValue(\.subtitleActions, isActive ? actions : nil)
             .focusedSceneValue(\.exportSession, isActive && model.entryCount > 0
@@ -363,6 +371,12 @@ struct SubtitleView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .scrollContentBackground(.hidden)
+            // Keep the latest words in view when the log changes the board's
+            // height, without moving anyone reading further up the transcript.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { old, new in
+                guard new < old, isFollowingLatest, !isUserScrolling, model.entryCount > 0 else { return }
+                proxy.scrollTo(tailID, anchor: .bottom)
+            }
             .overlay {
                 if model.entryCount == 0 {
                     EmptyState(

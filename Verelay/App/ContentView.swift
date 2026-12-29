@@ -106,7 +106,10 @@ struct ContentView: View {
         .toolbar(removing: .title)
         .frame(minWidth: 760, minHeight: 520)
         .transaction { transaction in
-            if reduceMotion { transaction.animation = nil }
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
         }
     }
 }

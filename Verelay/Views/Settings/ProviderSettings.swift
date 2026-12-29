@@ -104,7 +104,6 @@ private struct ProviderDetail: View {
             }
             .formStyle(.grouped)
 
-            Divider()
             actions
         }
         .confirmationDialog(t("ux.credentials.clear.title"), isPresented: $confirmsClear,
