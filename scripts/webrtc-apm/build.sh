@@ -1,9 +1,9 @@
 #!/bin/bash
 # 重新生成 Vendor/WebRTCAPM.xcframework（WebRTC AEC3 的 arm64 静态库）。
-# 平时构建 App 不需要运行；升级 WebRTC 或改动 scripts/webrtc-apm 后再跑。
+# 平时构建 App 不需要运行；升级 WebRTC 或改动本目录后再跑。
 # 需要 Xcode、meson、ninja。
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 repo_dir="$PWD"
 commit=846fe90a289f58b7c9303a635142aa2c7caa93e5 # v2.1
 export MACOSX_DEPLOYMENT_TARGET=27.0

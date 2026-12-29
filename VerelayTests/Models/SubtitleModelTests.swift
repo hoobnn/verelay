@@ -51,7 +51,7 @@ struct TranslationVoiceConfigTests {
 /// q3.8 streams both the transcript and the translation as true deltas
 /// (`.transcriptDelta` / `.translationDelta`); the snapshot events
 /// `.transcript` / `.translation` belong to the older models and replace
-/// rather than append (see docs/findings.md §7). Confusing the two silently
+/// rather than append (see docs/technical/translation.md). Confusing the two silently
 /// doubles every subtitle, which is why the utterance state machine is worth
 /// pinning down.
 @MainActor
