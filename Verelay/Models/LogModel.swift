@@ -34,10 +34,11 @@ final class LogModel {
     /// the audio category; the store holds the rest.
     private static let displayLimit = 1000
 
+    // The snapshot also includes entries awaiting the 200 ms callback.
+    @ObservationIgnored private var latestID: UInt64?
+
     init() {
-        lines = Self.filtered(LogStore.shared.snapshot(),
-                              categories: categories,
-                              minimumLevel: minimumLevel)
+        rebuild()
         LogStore.shared.onAppend = { [weak self] batch in
             self?.append(batch)
         }
@@ -45,7 +46,10 @@ final class LogModel {
 
     private func append(_ batch: [LogStore.Line]) {
         guard !isPaused else { return }
-        let admitted = Self.filtered(batch, categories: categories,
+        let fresh = latestID.map { id in batch.filter { $0.id > id } } ?? batch
+        guard let last = fresh.last else { return }
+        latestID = last.id
+        let admitted = Self.filtered(fresh, categories: categories,
                                      minimumLevel: minimumLevel)
         guard !admitted.isEmpty else { return }
         lines.append(contentsOf: admitted)
@@ -55,7 +59,9 @@ final class LogModel {
     }
 
     private func rebuild() {
-        lines = Self.filtered(LogStore.shared.snapshot(),
+        let snapshot = LogStore.shared.snapshot()
+        latestID = snapshot.last?.id
+        lines = Self.filtered(snapshot,
                               categories: categories,
                               minimumLevel: minimumLevel)
         if lines.count > Self.displayLimit {

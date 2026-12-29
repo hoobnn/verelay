@@ -90,11 +90,12 @@ struct SubtitleView: View {
                     .foregroundStyle(appearsActive ? .secondary : .tertiary)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 4)
-                    if let notice = model.audioNotice, model.isRunning {
+                    if let notice = model.displayedAudioNotice {
                         Label(notice, systemImage: "waveform.badge.exclamationmark")
                             .font(.App.caption)
                             .foregroundStyle(Theme.pending)
                             .padding(.horizontal, 24)
+                            .accessibilityIdentifier("session.audioNotice")
                     }
                     if case .failed(let message) = model.status, model.entryCount > 0 {
                         HStack(alignment: .top, spacing: 10) {
@@ -127,6 +128,7 @@ struct SubtitleView: View {
                     model.clearEntries()
                     isFollowingLatest = true
                 }
+                .disabled(model.isFinishing)
                 .accessibilityIdentifier("transcript.confirmClear")
                 Button(t("ux.cancel"), role: .cancel) { }
                     .accessibilityIdentifier("transcript.cancelClear")
@@ -153,7 +155,16 @@ struct SubtitleView: View {
                 // Resolve once per source change, never during streaming body updates.
                 sourceIcon = identity.1.map { NSWorkspace.shared.icon(forFile: $0.path) }
             }
-            .onDisappear { copyFeedbackTask?.cancel() }
+            .onChange(of: isActive) { _, active in
+                if !active {
+                    model.setHoldsOriginal(false, source: .button)
+                    model.setHoldsOriginal(false, source: .accessibility)
+                }
+            }
+            .onDisappear {
+                copyFeedbackTask?.cancel()
+                model.setHoldsOriginal(false, source: .accessibility)
+            }
     }
 
     // MARK: - actions
@@ -248,9 +259,13 @@ struct SubtitleView: View {
                     HoldOriginalButton(model: model)
                         .transition(.opacity)
                 }
-                TransportButton(isRunning: model.isRunning) {
-                    if model.isRunning { model.stop() } else { model.start() }
+                if model.isFinishing {
+                    ProgressView().controlSize(.small).accessibilityLabel(t("status.finishing"))
                 }
+                TransportButton(isRunning: model.isRunning) {
+                    if model.isRunning { model.finishAndStop() } else { model.start() }
+                }
+                .disabled(model.isFinishing)
             }
         }
         .animation(Theme.settle, value: model.isRunning)
@@ -292,7 +307,7 @@ struct SubtitleView: View {
             } label: {
                 Label(t("subtitles.clear"), systemImage: "eraser")
             }
-            .disabled(model.entryCount == 0)
+            .disabled(model.entryCount == 0 || model.isFinishing)
             .help(t("subtitles.clear"))
             .accessibilityIdentifier("transcript.clear")
         }
@@ -519,6 +534,7 @@ private struct HoldOriginalButton: View {
     let model: SubtitleModel
     /// Gesture state rather than `onEnded`, which a cancelled press skips.
     @GestureState private var isPressed = false
+    @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
         Button { } label: {
@@ -530,9 +546,15 @@ private struct HoldOriginalButton: View {
             DragGesture(minimumDistance: 0).updating($isPressed) { _, pressed, _ in pressed = true }
         )
         .onChange(of: isPressed) { _, pressed in model.setHoldsOriginal(pressed) }
+        .onChange(of: appearsActive) { _, active in
+            if !active { model.setHoldsOriginal(false, source: .button) }
+        }
         .help(t("audio.holdOriginal") + (model.holdShortcut.symbols.map { " (\($0))" } ?? ""))
         // Assistive technologies can press but not hold, so there it toggles.
-        .accessibilityAction { model.setHoldsOriginal(!model.holdsOriginal) }
+        .accessibilityAction {
+            model.setHoldsOriginal(!model.accessibilityHoldsOriginal, source: .accessibility)
+        }
+        .onDisappear { model.setHoldsOriginal(false, source: .button) }
         .accessibilityIdentifier("session.holdOriginal")
     }
 }

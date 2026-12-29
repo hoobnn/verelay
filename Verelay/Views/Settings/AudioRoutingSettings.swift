@@ -1,22 +1,21 @@
 import AppKit
+import CoreAudio
 import SwiftUI
 
 /// High-frequency audio choices shown beside the session controls.
 struct AudioRoutingSettings: View {
     @Bindable var model: SubtitleModel
 
-    @State private var outputs: [AudioOutputDevice] = []
-    @State private var inputs: [AudioInputDevice] = []
+    @State private var devices = AudioRoutingDevices()
     @State private var sourceMonitor = AudioSourceMonitor()
+    @State private var deviceWatcher: AudioRouteWatcher?
     @State private var isVisible = false
     @State private var isReloading = false
-    @State private var defaultOutputName: String?
+    @State private var revision: UInt64 = 0
 
     private var feedbackRisk: Bool {
-        guard model.speaksTranslation else { return false }
-        guard let chosen = inputs.first(where: { $0.uid == model.inputDeviceUID })
-        else { return true }
-        return chosen.isKnownLoopback
+        model.feedbackRisk(inputs: devices.inputs, outputs: devices.outputs,
+                           defaultInput: devices.defaultInput, defaultOutput: devices.defaultOutput)
     }
 
     var body: some View {
@@ -59,10 +58,16 @@ struct AudioRoutingSettings: View {
         }
         .onDisappear {
             isVisible = false
+            revision &+= 1
+            deviceWatcher?.stop()
+            deviceWatcher = nil
             sourceMonitor.stop()
         }
         .onChange(of: model.isRunning) { syncSourceMonitor() }
         .onChange(of: model.scope) { syncSourceMonitor() }
+        .onChange(of: [model.inputDeviceUID, model.remoteOutputDeviceUID, model.outputDeviceUID]) {
+            reload(refreshSources: false)
+        }
     }
 
     private var sourceSection: some View {
@@ -90,10 +95,10 @@ struct AudioRoutingSettings: View {
                 Text(t("settings.voice.input.default")).tag("")
                 Divider()
                 if !model.inputDeviceUID.isEmpty,
-                   !inputs.contains(where: { $0.uid == model.inputDeviceUID }) {
+                   !devices.inputs.contains(where: { $0.uid == model.inputDeviceUID }) {
                     Text(t("ux.device.unavailable")).tag(model.inputDeviceUID)
                 }
-                ForEach(inputs) { device in
+                ForEach(devices.inputs) { device in
                     Text(device.isKnownLoopback
                          ? "\(device.name)  ·  \(t("settings.voice.input.loopback"))"
                          : device.name)
@@ -127,7 +132,7 @@ struct AudioRoutingSettings: View {
             Picker(t("settings.audio.output"),
                    selection: $model.remoteOutputDeviceUID) {
                 Text(t("settings.audio.output.default",
-                       defaultOutputName ?? t("settings.voice.currentInput.unknown")))
+                       devices.defaultOutput?.name ?? t("settings.voice.currentInput.unknown")))
                     .tag("")
                 Divider()
                 missingOutput(model.remoteOutputDeviceUID)
@@ -136,9 +141,9 @@ struct AudioRoutingSettings: View {
             .disabled(model.isRunning)
 
             AudioVolumeRow(title: t("settings.audio.originalVolume"),
-                           value: $model.remoteOriginalVolume)
+                           model: model, channel: \.remoteOriginalVolume)
             AudioVolumeRow(title: t("settings.audio.translationVolume"),
-                           value: $model.remoteTranslationVolume,
+                           model: model, channel: \.remoteTranslationVolume,
                            disabled: model.mode == .transcribe)
             Toggle(t("audio.duckOriginal"), isOn: $model.ducksOriginal)
                 .disabled(model.isRunning || model.mode == .transcribe)
@@ -175,10 +180,10 @@ struct AudioRoutingSettings: View {
             .disabled(model.isRunning)
 
             AudioVolumeRow(title: t("settings.audio.originalVolume"),
-                           value: $model.localOriginalVolume,
+                           model: model, channel: \.localOriginalVolume,
                            disabled: model.outputDeviceUID.isEmpty)
             AudioVolumeRow(title: t("settings.audio.translationVolume"),
-                           value: $model.localTranslationVolume,
+                           model: model, channel: \.localTranslationVolume,
                            disabled: model.outputDeviceUID.isEmpty
                              || model.mode == .transcribe)
 
@@ -222,7 +227,7 @@ struct AudioRoutingSettings: View {
 
     @ViewBuilder
     private var outputChoices: some View {
-        ForEach(outputs) { device in
+        ForEach(devices.outputs) { device in
             Text(device.isKnownLoopback
                  ? "\(device.name)  ·  \(t("settings.voice.device.loopback"))"
                  : device.name)
@@ -232,7 +237,7 @@ struct AudioRoutingSettings: View {
 
     @ViewBuilder
     private func missingOutput(_ uid: String) -> some View {
-        if !uid.isEmpty, !outputs.contains(where: { $0.uid == uid }) {
+        if !uid.isEmpty, !devices.outputs.contains(where: { $0.uid == uid }) {
             Text(t("ux.device.unavailable")).tag(uid)
         }
     }
@@ -250,27 +255,75 @@ struct AudioRoutingSettings: View {
     }
 
     private func reload(refreshSources: Bool = true) {
-        guard !isReloading else { return }
+        guard isVisible else { return }
+        revision &+= 1
+        let token = revision
         isReloading = true
-        let monitorsLive = shouldMonitorSources
-        if monitorsLive, refreshSources { sourceMonitor.refresh() }
-        Task {
-            defer { isReloading = false }
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                (
-                    AudioOutputDevice.outputs(),
-                    AudioInputDevice.inputs(),
-                    AudioOutputDevice.systemDefault?.name,
-                    monitorsLive ? nil : AudioSourceApplication.available()
-                )
-            }.value
-            outputs = snapshot.0
-            inputs = snapshot.1
-            defaultOutputName = snapshot.2
-            if let passive = snapshot.3 {
+        if shouldMonitorSources {
+            if refreshSources { sourceMonitor.refresh() }
+        } else {
+            Task {
+                let passive = await Task.detached(priority: .utility) { AudioSourceApplication.available() }.value
+                guard isVisible, !shouldMonitorSources, token == revision else { return }
                 sourceMonitor.setPassiveApplications(passive)
             }
         }
+
+        deviceWatcher?.stop()
+        let watcher = AudioRouteWatcher()
+        deviceWatcher = watcher
+        let input = model.inputDeviceUID, remote = model.remoteOutputDeviceUID, local = model.outputDeviceUID
+        watcher.observe {
+            // Update the picker on every debounced hardware notification:
+            // even a newly connected, unselected device belongs in the list.
+            let current = AudioRoutingDevices.read()
+            DispatchQueue.main.async {
+                guard isVisible, revision == token else { return }
+                if devices != current { devices = current }
+                if isReloading { isReloading = false }
+            }
+            return current.resolve(input: input, remote: remote, local: local)
+        }
+    }
+}
+
+/// All choices and system defaults from one enumeration per direction.
+/// Entries without persistent UIDs must not share the default/off picker tag.
+nonisolated struct AudioRoutingDevices: Sendable, Equatable {
+    let inputs: [AudioInputDevice]
+    let outputs: [AudioOutputDevice]
+    let defaultInput: AudioInputDevice?
+    let defaultOutput: AudioOutputDevice?
+
+    init(inputs: [AudioInputDevice] = [], outputs: [AudioOutputDevice] = [],
+         defaultInputID: AudioDeviceID = 0, defaultOutputID: AudioDeviceID = 0) {
+        self.inputs = inputs.filter { $0.uid?.isEmpty == false }
+        self.outputs = outputs.filter { $0.uid?.isEmpty == false }
+        defaultInput = inputs.first { $0.id == defaultInputID }
+        defaultOutput = outputs.first { $0.id == defaultOutputID }
+    }
+
+    static func read() -> Self {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        // HAL can keep a disconnected device in the list briefly. Match
+        // the session's liveness test before offering it or warning about it.
+        let inputs = AudioInputDevice.inputs().filter {
+            AudioRouteSnapshot.endpoint($0.id, input: true)?.isLive == true
+        }
+        let outputs = AudioOutputDevice.outputs().filter {
+            AudioRouteSnapshot.endpoint($0.id, input: false)?.isLive == true
+        }
+        return Self(inputs: inputs, outputs: outputs,
+                    defaultInputID: AudioObject.value(system, kAudioHardwarePropertyDefaultInputDevice, default: 0),
+                    defaultOutputID: AudioObject.value(system, kAudioHardwarePropertyDefaultOutputDevice, default: 0))
+    }
+
+    func resolve(input: String, remote: String, local: String) -> AudioRouteSnapshot.Resolution {
+        let microphone = input.isEmpty ? defaultInput : inputs.first { $0.uid == input }
+        let speaker = remote.isEmpty ? defaultOutput : outputs.first { $0.uid == remote }
+        let outgoing = outputs.first { $0.uid == local }
+        return .init(input: microphone, remote: speaker, local: outgoing,
+                     snapshot: .from(input: microphone, remote: speaker, local: outgoing))
     }
 }
 
@@ -540,23 +593,19 @@ struct AudioSourcePopUp: NSViewRepresentable {
 
 private struct AudioVolumeRow: View {
     let title: String
-    @Binding var value: Double
+    @Bindable var model: SubtitleModel
+    let channel: ReferenceWritableKeyPath<SubtitleModel, Double>
     var disabled = false
-    @State private var previousVolume = 1.0
 
     var body: some View {
+        let value = model[keyPath: channel]
         HStack(spacing: 12) {
             Text(title)
                 .frame(width: 120, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Button {
-                    if value > 0 {
-                        previousVolume = value
-                        value = 0
-                    } else {
-                        value = previousVolume
-                    }
+                    model.toggleMute(channel)
                 } label: {
                     Image(systemName: value == 0 ? "speaker.slash.fill" : "speaker.wave.2")
                         .frame(width: 24, height: 24)
@@ -564,7 +613,7 @@ private struct AudioVolumeRow: View {
                 .buttonStyle(.borderless)
                 .help(t(value == 0 ? "ux.unmute" : "ux.mute"))
                 .accessibilityLabel(title + " · " + t(value == 0 ? "ux.unmute" : "ux.mute"))
-                AlignedSlider(value: $value, range: 0...2, step: 0.05, label: title)
+                AlignedSlider(value: $model[dynamicMember: channel], range: 0...2, step: 0.05, label: title)
                     .accessibilityLabel(title)
                     .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
                     .frame(minWidth: 130, maxWidth: .infinity)

@@ -60,6 +60,22 @@ struct ContentView: View {
                 DiagnosticsView(model: model)
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if ExportPanel.progress.count > 0 {
+                ProgressView(t("export.inProgress"))
+                    .controlSize(.small)
+                    .padding()
+            }
+            if model.history.needsRetry {
+                HStack {
+                    Label(t("history.pendingChanges"), systemImage: "exclamationmark.triangle")
+                    Spacer()
+                    Button(t("history.retry")) { model.history.retry() }
+                }
+                .padding()
+                .background(.bar)
+            }
+        }
         .toolbar {
             // The destination picker sits where macOS puts a view switcher:
             // in the toolbar, under the window's title, rather than taking a

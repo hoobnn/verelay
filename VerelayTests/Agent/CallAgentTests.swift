@@ -39,6 +39,27 @@ struct CallAgentTests {
         #expect(CallAgent.parseTurn("  Sure, one moment. ").say == "Sure, one moment.")
     }
 
+    @Test(arguments: [
+        #"{"say":"Friday","gloss":"周"#, #"{"gloss":"周五","hang_up":false}"#,
+        #"[{"say":"Unexpected array"}]"#, "<think>still deciding", "Intro <think>secret</think>",
+        "```json\n[{\"say\":\"Unexpected array\"}]\n```",
+    ])
+    func incompleteOrUnusableTurnsAreNeverSpoken(_ content: String) {
+        #expect(CallAgent.parseTurn(content).say.isEmpty)
+    }
+
+    @Test func truncatedGenerationCannotBeUsedEvenWhenTheRemainingTextLooksComplete() throws {
+        let data = Data(#"{"choices":[{"finish_reason":"length","message":{"content":"Sure."}}]}"#.utf8)
+        #expect(throws: ChatCompletionClient.ServiceError.self) {
+            try ChatCompletionClient.parseReply(data)
+        }
+        let partial = Data(#"{"choices":[{"finish_reason":null,"message":{"content":"Maybe."}}]}"#.utf8)
+        #expect(throws: ChatCompletionClient.ServiceError.self) {
+            try ChatCompletionClient.parseReply(partial)
+        }
+        #expect(CallAgent.parseTurn("<think>skip</think><think>also skip</think> Yes.").say == "Yes.")
+    }
+
     @Test func promptCarriesGoalMaterialsAndLanguages() {
         let prompt = CallAgent.systemPrompt(config())
         #expect(prompt.contains("确认送货时间"))
@@ -199,7 +220,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -235,7 +256,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -285,7 +306,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let model = await setupAgentModel(backend: .chatAndTTS, player: player)
         defer { model.stop() }
@@ -317,7 +338,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let realtime = RealtimeAgentFixture()
             let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -380,7 +401,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -431,7 +452,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -477,7 +498,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -508,8 +529,9 @@ struct CallAgentTests {
                 try await Task.sleep(for: .milliseconds(5))
             }
             #expect(queued.withLock { $0.contains(aiChunk) })
-            // A subsequent remote interrupt must keep the turn because
-            // `onDeferredPlayed` marked it heard when promotion succeeded.
+            // Promotion alone is provisional. An interrupt after playback
+            // starts must keep the partially heard turn.
+            _ = try player.renderOffline(frames: 1024)
             model.observeForAgentForTesting(.speechStarted, from: .remote)
             #expect(model.agent.historyForTesting.contains { $0.content == "Friday works." })
         }
@@ -541,7 +563,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -596,7 +618,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let model = await setupAgentModel(backend: .chatAndTTS, player: player)
         defer { model.stop() }
@@ -663,7 +685,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -715,6 +737,7 @@ struct CallAgentTests {
 
         harness.finishSpeech(0)
         await harness.until { model.agent.phase == .listening }
+        _ = try player.renderOffline(frames: 1024)
         model.observeForAgentForTesting(.speechStarted, from: .remote)
 
         let recorded = queued.withLock { $0 }
@@ -731,7 +754,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -775,7 +798,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -822,7 +845,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -868,7 +891,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -912,7 +935,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -956,6 +979,7 @@ struct CallAgentTests {
             if player.isPlaying { _ = try player.renderOffline(frames: 1024) }
             try await Task.sleep(for: .milliseconds(5))
         }
+        _ = try player.renderOffline(frames: 1024)
         try #require(await waitUntilMain {
             model.agent.historyForTesting.contains { $0.content == "Second reply." }
         })
@@ -972,7 +996,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -1010,7 +1034,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -1076,7 +1100,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -1114,7 +1138,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -1170,7 +1194,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -1196,6 +1220,8 @@ struct CallAgentTests {
 
             model.setHoldsOriginal(true)
             #expect(model.holdsOriginal)
+            #expect(!model.agent.canHandBack)
+            model.agent.handBack()
             model.setHoldsOriginal(false)
             #expect({ if case .failed = model.agent.phase { true } else { false } }())
 
@@ -1213,7 +1239,7 @@ struct CallAgentTests {
             let player = TranslationPlayer(manualRendering: true)
             try player.start(device: nil)
             let queued = OSAllocatedUnfairLock(initialState: [Data]())
-            player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+            player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
             let harness = CallAgentServiceHarness()
             let agent = harness.agent()
@@ -1239,7 +1265,11 @@ struct CallAgentTests {
 
             model.setHoldsOriginal(true)
             #expect(model.holdsOriginal)
+            #expect(!model.agent.canHandBack)
+            model.agent.handBack()
+            #expect(model.agent.phase == .handedOver)
             model.setHoldsOriginal(false)
+            #expect(model.agent.canHandBack)
 
             for _ in 0..<20 where player.isPlaying {
                 _ = try player.renderOffline(frames: 1024)
@@ -1259,7 +1289,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -1313,6 +1343,214 @@ struct CallAgentTests {
         #expect(abs(player.queuedTranslationSeconds - 0.2) < 0.001)
     }
 
+    @Test func interruptingQueuedChatResponsesWithdrawsOnlyUnrenderedTurns() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+
+        for i in 0..<2 {
+            agent.noteRemote("Question \(i)?")
+            await harness.until { harness.chats.count == i + 1 }
+            harness.finishChat(i, .success("Answer \(i)."))
+            await harness.until { harness.speeches.count == i + 1 }
+            harness.speeches[i].onAudio(pcmChunk(seconds: 0.3, byte: 0x11))
+            harness.finishSpeech(i)
+            await harness.until { agent.phase == .listening }
+        }
+        try #require(model.entries.filter(\.isAgent).count == 2)
+        try #require(player.queuedTranslationSeconds > 0.5)
+        _ = try player.renderOffline(frames: 1024)
+        agent.takeOver()
+        #expect(player.queuedTranslationSeconds == 0)
+        #expect(model.entries.filter(\.isAgent).map(\.translation) == ["Answer 0."])
+        #expect(agent.historyForTesting.map(\.content) == ["Question 0?", "Answer 0.", "Question 1?"])
+    }
+
+    @Test func silentFirstDuplicateLeavesTheAudibleReplyAtTheSecondQuestion() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, player: player)
+        defer { model.stop(); harness.cleanUp() }
+        let id = model.liveSessionID
+        for i in 0..<2 {
+            model.ingestForTesting(.transcriptComplete("Question \(i)?"))
+            model.ingestForTesting(.translationComplete("问题 \(i)？"))
+            await harness.until { harness.chats.count == i + 1 }
+            harness.finishChat(i, .success("Yes."))
+            await harness.until { harness.speeches.count == i + 1 }
+            harness.speeches[i].onAudio(pcmChunk(seconds: 0.1, byte: i == 0 ? 0 : 0x11))
+            harness.finishSpeech(i)
+            await harness.until { agent.phase == .listening }
+        }
+        let pending = agent.unheardTurns
+        try #require(pending.count == 2)
+        #expect(pending[0].id != pending[1].id)
+        for _ in 0..<30 { _ = try player.renderOffline(frames: 480) }
+        let expected = ["问题 0？", "问题 1？", "Yes."]
+        // Snapshot before yielding to pending MainActor receipt callbacks.
+        #expect(model.boardRecord?.turns.map(\.translation) == expected)
+        agent.takeOver()
+        #expect(model.entries.filter(\.isAgent).map(\.id) == [pending[1].id])
+        #expect(agent.historyForTesting.map(\.content) == ["Question 0?", "Question 1?", "Yes."])
+        model.clearEntries()
+        #expect(model.history.record(id: id)?.turns.map(\.translation) == expected)
+    }
+
+    @Test func archivedWindowPreservesPendingReplyIdentityUntilSettlement() {
+        let board = SubtitleBoard(mode: .translate)
+        let old = CallAgent.Turn(say: "Yes.", gloss: "", hangsUp: false)
+        board.appendAgentTurn(old)
+        board.apply(.translationComplete("Next"), from: .remote)
+        let current = CallAgent.Turn(say: "Yes.", gloss: "", hangsUp: false)
+        board.appendAgentTurn(current)
+        for i in 0..<1_200 { board.apply(.translationComplete("Line \(i)"), from: .remote) }
+
+        var revision = old
+        revision.say = "Yesterday."
+        board.updateAgentTurn(old, to: revision)
+        #expect(board.turns.prefix(3).map(\.translation) == ["Yesterday.", "Next", "Yes."])
+        let heard = board.turns(excluding: [old.id])
+        #expect(heard.prefix(2).map(\.translation) == ["Next", "Yes."])
+        board.confirmAgentTurn(current)
+        board.withdrawAgentTurn(revision)
+        #expect(board.turns == heard)
+        #expect(board.entryCount == heard.count)
+
+        for i in 0..<600 { board.apply(.translationComplete("More \(i)"), from: .remote) }
+        #expect(!board.entries.contains(where: { $0.isAgent }))
+        #expect(board.turns.filter(\.isAgent).map(\.translation) == ["Yes."])
+        board.clear()
+        let fresh = CallAgent.Turn(say: "Yes.", gloss: "", hangsUp: false)
+        board.appendAgentTurn(fresh)
+        board.updateAgentTurn(old, to: revision)
+        board.withdrawAgentTurn(old)
+        #expect(board.turns.map(\.translation) == ["Yes."])
+    }
+
+    @Test func clearingWithDuplicateChatRepliesSavesOnlyTheRenderedOccurrence() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        agent.replyDelay = .zero
+        let model = await setupAgentModel(agent: agent, backend: .chatAndTTS, player: player)
+        defer { model.stop(); harness.cleanUp() }
+        let id = model.liveSessionID
+        for i in 0..<3 {
+            model.ingestForTesting(.transcriptComplete("Question \(i)?"))
+            model.ingestForTesting(.translationComplete("问题 \(i)？"))
+            await harness.until { harness.chats.count == i + 1 }
+            harness.finishChat(i, .success("Yes."))
+            await harness.until { harness.speeches.count == i + 1 }
+            #expect(agent.unheardTurns.map(\.say) == Array(repeating: "Yes.", count: i + 1))
+            harness.speeches[i].onAudio(pcmChunk(seconds: 0.3, byte: 0x11))
+            harness.finishSpeech(i)
+            await harness.until { agent.phase == .listening }
+        }
+        try #require(agent.unheardTurns.count == 3)
+        _ = try player.renderOffline(frames: 1024)
+        #expect(agent.unheardTurns.map(\.say) == ["Yes.", "Yes."])
+        model.clearEntries()
+        agent.takeOver()
+        let saved = try #require(model.history.record(id: id))
+        #expect(saved.turns.map(\.translation) == ["问题 0？", "Yes.", "问题 1？", "问题 2？"])
+        #expect(agent.unheardTurns.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func clearingRealtimeBoardSavesOnlyRenderedReplies(rendered: Bool) async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        let id = model.liveSessionID
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !agent.isRealtimeConnecting })
+        model.ingestForTesting(.transcriptComplete("Friday?"))
+        model.ingestForTesting(.translationComplete("星期五？"))
+        realtime.emit(.responseText, text: "Confirm", final: false, response: "rt")
+        try #require(await waitUntilMain { agent.unheardTurns.map(\.say) == ["Confirm"] })
+        let firstID = try #require(agent.unheardTurns.first?.id)
+        realtime.emit(.responseText, text: "Confirmed.", final: true, response: "rt")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.1, byte: 0x22), response: "rt")
+        realtime.emit(.responseDone, response: "rt")
+        try #require(await waitUntilMain {
+            agent.phase == .listening && agent.unheardTurns.map(\.say) == ["Confirmed."]
+        })
+        #expect(agent.unheardTurns.first?.id == firstID)
+        #expect(model.entries.last?.id == firstID)
+        if rendered { _ = try player.renderOffline(frames: 1024) }
+        model.clearEntries()
+        agent.takeOver()
+        let saved = try #require(model.history.record(id: id))
+        #expect(saved.turns.filter(\.isAgent).map(\.translation) == (rendered ? ["Confirmed."] : []))
+        #expect(agent.unheardTurns.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func realtimeLateResponseIDRetainsBothTextAndAudioIdentity(audioFirst: Bool) async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !agent.isRealtimeConnecting })
+        if audioFirst {
+            realtime.emit(.audio, audio: pcmChunk(seconds: 0.1))
+            try #require(await waitUntilMain { player.isPlaying })
+            _ = try player.renderOffline(frames: 1024)
+            realtime.emit(.responseText, text: "Yes.", final: true, response: "late")
+        } else {
+            realtime.emit(.responseText, text: "Yes.", final: true)
+            try #require(await waitUntilMain { agent.unheardTurns.count == 1 })
+            realtime.emit(.audio, audio: pcmChunk(seconds: 0.1), response: "late")
+        }
+        realtime.emit(.responseDone, response: "late")
+        try #require(await waitUntilMain { agent.phase == .listening })
+        agent.takeOver()
+        let expected: [String] = audioFirst ? ["Yes."] : []
+        #expect(model.entries.map(\.translation) == expected)
+        #expect(agent.historyForTesting.map(\.content) == expected)
+        #expect(agent.unheardTurns.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func completedRealtimeResponseSurvivesTakeoverOnlyIfRendered(rendered: Bool) async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let realtime = RealtimeAgentFixture()
+        let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
+        let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
+        defer { model.stop() }
+        realtime.emit(.ready)
+        try #require(await waitUntilMain { !agent.isRealtimeConnecting })
+
+        realtime.emit(.responseText, text: "Confirmed.", final: true, response: "rt")
+        realtime.emit(.audio, audio: pcmChunk(seconds: 0.1, byte: 0x22), response: "rt")
+        realtime.emit(.audioComplete, response: "rt")
+        realtime.emit(.responseDone, response: "rt")
+        try #require(await waitUntilMain {
+            agent.phase == .listening && player.queuedTranslationSeconds > 0
+                && model.entries.contains { $0.isAgent }
+        })
+        if rendered { _ = try player.renderOffline(frames: 1024) }
+        agent.takeOver()
+        #expect(player.queuedTranslationSeconds == 0)
+        #expect(model.entries.contains { $0.isAgent && $0.translation == "Confirmed." } == rendered)
+        #expect(agent.historyForTesting.contains { $0.content == "Confirmed." } == rendered)
+    }
+
     /// Late text/audio packets carrying the `responseID` of an already-completed
     /// Realtime turn (`.responseDone`) must stay ignored even after the far end
     /// speaks again.
@@ -1320,7 +1558,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [Data]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm) } }
 
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
@@ -1334,6 +1572,8 @@ struct CallAgentTests {
         realtime.emit(.audio, audio: chunk, response: "rt-done")
         realtime.emit(.audioComplete, response: "rt-done")
         realtime.emit(.responseDone, response: "rt-done")
+        try #require(await waitUntilMain { player.queuedTranslationSeconds > 0 })
+        _ = try player.renderOffline(frames: 1024)
         try #require(await waitUntilMain {
             model.agent.phase == .listening
                 && model.agent.historyForTesting.contains { $0.content == "All confirmed." }
@@ -1389,7 +1629,7 @@ struct CallAgentTests {
         try player.start(device: nil)
         let router = ResponseAudioRouter(player: player)
         let order = OSAllocatedUnfairLock(initialState: [UInt8]())
-        player.onTranslationQueued = { pcm in
+        player.onTranslationAcceptedForTesting = { pcm in
             if let tag = pcm.first { order.withLock { $0.append(tag) } }
         }
         let userChunk = pcmChunk(seconds: 0.01, byte: 0x01)
@@ -1432,7 +1672,7 @@ struct CallAgentTests {
         let player2 = TranslationPlayer(manualRendering: true)
         try player2.start(device: nil)
         let queued2 = OSAllocatedUnfairLock(initialState: [Data]())
-        player2.onTranslationQueued = { pcm in queued2.withLock { $0.append(pcm) } }
+        player2.onTranslationAcceptedForTesting = { pcm in queued2.withLock { $0.append(pcm) } }
 
         let harness = CallAgentServiceHarness()
         let agent = harness.agent()
@@ -1538,8 +1778,9 @@ struct CallAgentTests {
         realtime.emit(.responseText, text: "Next reply.", final: true, response: "b")
         realtime.emit(.audio, audio: pcmChunk(seconds: 0.1, byte: 0x55), response: "b")
         realtime.emit(.responseDone, response: "b")
+        try #require(await waitUntilMain { player.queuedTranslationSeconds == 0.1 })
+        _ = try player.renderOffline(frames: 1024)
         try #require(await waitUntilMain { agent.historyForTesting.last?.content == "Next reply." })
-        #expect(player.queuedTranslationSeconds == 0.1)
     }
 
     /// Qwen supports concurrent responses and keeps untagged frames on its
@@ -1548,7 +1789,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [UInt8]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm.first!) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm.first!) } }
         let path = TranslationPlaybackPath()
         path.install(player)
         defer { path.stop() }
@@ -1609,6 +1850,32 @@ struct CallAgentTests {
         #expect(player.queuedTranslationSeconds == 1)
     }
 
+    @Test func delayedDoubaoTranslationAfterHandBackIsRememberedWithoutTakingOver() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let model = await setupAgentModel(backend: .chatAndTTS, player: player)
+        defer { model.stop() }
+        let batcher = model.makeLocalEventBatcherForTesting()
+        var segmenter = DoubaoSegmenter(translates: true)
+        segmenter.reset(streamID: "local")
+        let first = segmenter.beginSource(at: 1000, speakerChanged: false)
+            + segmenter.endSource("你好。", at: 2000)
+        first.forEach { batcher.submit($0) }
+        batcher.submit(.audio(pcmChunk(seconds: 0.1, byte: 0x11)))
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+        model.agent.handBack()
+        let late = segmenter.beginTranslation(at: 1000)
+            + segmenter.endTranslation("Hello.", at: 2000)
+        late.forEach { batcher.submit($0) }
+        try #require(await waitUntilMain { model.agent.historyForTesting.last?.content == "Hello." })
+        #expect(model.agent.phase == .listening)
+
+        let next = segmenter.beginSource(at: 3000, speakerChanged: false)
+            + segmenter.endSource("再见。", at: 4000)
+        next.forEach { batcher.submit($0) }
+        try #require(await waitUntilMain { model.agent.phase == .handedOver })
+    }
+
     /// The user's response is open before handback. Its final text can be
     /// delivered on the main actor before or after the first audio chunk.
     @Test(arguments: [false, true])
@@ -1616,7 +1883,7 @@ struct CallAgentTests {
         let player = TranslationPlayer(manualRendering: true)
         try player.start(device: nil)
         let queued = OSAllocatedUnfairLock(initialState: [UInt8]())
-        player.onTranslationQueued = { pcm in queued.withLock { $0.append(pcm.first!) } }
+        player.onTranslationAcceptedForTesting = { pcm in queued.withLock { $0.append(pcm.first!) } }
         let realtime = RealtimeAgentFixture()
         let agent = CallAgent(services: .init(makeRealtime: { _ in realtime }))
         let model = await setupAgentModel(agent: agent, backend: .doubaoRealtime, player: player)
@@ -1654,6 +1921,7 @@ struct CallAgentTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(queued.withLock { $0 } == [0x11, 0x22])
+        _ = try player.renderOffline(frames: 1024)
         try #require(await waitUntilMain { agent.historyForTesting.last?.content == "Friday works." })
         let next = TranslationEvent.Identity(streamID: "s", responseID: "next")
         batcher.submit(.identified(next, .translationComplete("One more thing.")))
@@ -1785,6 +2053,69 @@ struct CallAgentLifecycleTests {
         .init(materials: "Friday delivery, order A123", goal: "Confirm delivery",
               theirLanguage: "en", myLanguage: "zh", chat: .init(apiKey: "test", model: "test"),
               speech: .init(appID: "test", accessToken: "test"), speakerID: "S_test")
+    }
+
+    @Test func longChatKeepsRecentPairsAndManualCorrectionsWithinBudget() async throws {
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        defer { agent.end(); harness.cleanUp() }
+        agent.replyDelay = .zero
+        var settings = config()
+        settings.materials = "Order #42" + String(repeating: "资料", count: 10_000) + "Only on Friday"
+        agent.begin(settings)
+        agent.takeOver()
+        agent.noteRemote("What time?")
+        agent.noteLocal("Change it", utterance: "one")
+        agent.noteLocal("Change it to four.", utterance: "one")
+        agent.handBack()
+        for i in 0..<24 {
+            agent.noteRemote("Question \(i)")
+            await harness.until { harness.chats.count == i + 1 }
+            harness.finishChat(i)
+            await harness.until { harness.speeches.count == i + 1 }
+            harness.speeches[i].onAudio(Data([1, 2]))
+            harness.finishSpeech(i)
+            await harness.until { agent.phase == .listening }
+        }
+        let messages = try #require(harness.chats.last?.messages)
+        #expect(messages.count == 42)
+        #expect(messages.first?.content.contains("Order #42") == true)
+        #expect(messages.first?.content.contains("Only on Friday") == true)
+        #expect(messages.first?.content.contains("Change it to four.") == true)
+        #expect(messages[1].role == .user)
+        #expect(messages[1].content == "Question 3")
+        #expect(messages.last?.content == "Question 23")
+        #expect(messages[0].content.utf8.count < 20_000)
+        #expect(agent.historyForTesting.count == 50)
+
+        agent.noteRemote("Order #42 " + String(repeating: "你好", count: 4_000) + "When can it arrive?")
+        await harness.until { harness.chats.count == 25 }
+        let long = try #require(harness.chats.last?.messages.last)
+        #expect(long.role == .user)
+        #expect(long.content.utf8.count <= 4_000)
+        #expect(long.content.hasPrefix("Order #42 "))
+        #expect(long.content.hasSuffix("When can it arrive?"))
+        #expect(!long.content.contains("�"))
+    }
+
+    @Test func incompleteChatReplyFailsBeforeSpeechAndCanBeRetried() async throws {
+        let harness = CallAgentServiceHarness()
+        let agent = harness.agent()
+        defer { agent.end(); harness.cleanUp() }
+        agent.replyDelay = .zero
+        agent.begin(config())
+        agent.noteRemote("Does Friday work?")
+        await harness.until { harness.chats.count == 1 }
+        harness.finishChat(0, .success(#"{"say":"Friday is"#))
+        await harness.until {
+            if case .failed = agent.phase { return true }
+            return false
+        }
+        #expect(harness.speeches.isEmpty)
+        #expect(agent.historyForTesting.map(\.content) == ["Does Friday work?"])
+        agent.handBack()
+        await harness.until { harness.chats.count == 2 }
+        #expect(harness.chats[1].messages.last?.content == "Does Friday work?")
     }
 
     @Test func automaticReplyRunsChatAndSpeechThenReturnsToListening() async throws {

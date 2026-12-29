@@ -285,21 +285,37 @@ struct AudioQueueGenerationTests {
         #expect(second.queuedTranslationSeconds > 0)
     }
 
+    /// Give each producer its own short-lived sample storage. The queue
+    /// must copy the block before enqueue returns, just like a HAL callback.
+    private func enqueueMarker(_ value: Float, frames: Int, into queue: RealtimeAudioQueue) throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        var samples = [Float](repeating: value, count: frames)
+        try samples.withUnsafeMutableBytes { bytes in
+            let audio = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress)
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers: audio)
+            let input = try #require(AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: &list, deallocator: nil))
+            input.frameLength = AVAudioFrameCount(frames)
+            queue.enqueue(input)
+            bytes.initializeMemory(as: Float.self, repeating: 0)
+        }
+    }
+
     @Test func invalidationDiscardsPreviousCaptureGeneration() async throws {
         let entered = Mutex(false)
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
         let outcomes = Mutex<(delivered: [AVAudioFrameCount], dropped: Int)>(([], 0))
         let queue = RealtimeAudioQueue(label: "test.audio.epoch", maximumAge: 3) { buffer in
+            #expect(buffer.floatChannelData?[0][0] == 0.5)
             outcomes.withLock { $0.delivered.append(buffer.frameLength) }
         } onDrop: { count in
             outcomes.withLock { $0.dropped += count }
         }
         queue.perform { entered.withLock { $0 = true }; release.wait() }
         try #require(await waitUntil { entered.withLock { $0 } })
-        queue.enqueue(tone(rate: 48_000, channels: 1, frames: 100))
+        try enqueueMarker(0.25, frames: 100, into: queue)
         queue.invalidate()
-        queue.enqueue(tone(rate: 48_000, channels: 1, frames: 200))
+        try enqueueMarker(0.5, frames: 200, into: queue)
         release.signal()
         try #require(await waitUntil { outcomes.withLock { $0.delivered.count + $0.dropped >= 2 } })
         #expect(outcomes.withLock { $0.delivered } == [200])
@@ -318,7 +334,7 @@ struct AudioQueueGenerationTests {
         }
         queue.perform { entered.withLock { $0 = true }; release.wait() }
         try #require(await waitUntil { entered.withLock { $0 } })
-        queue.enqueue(tone(rate: 48_000, channels: 1, frames: 100))
+        try enqueueMarker(0.25, frames: 100, into: queue)
         try await Task.sleep(for: .milliseconds(20))
         release.signal()
         try #require(await waitUntil { outcomes.withLock { $0.delivered + $0.dropped >= 1 } })
@@ -486,25 +502,18 @@ struct CaptureConversionTests {
         let path = SubtitleModel.AudioPath(direction: .local)
         path.install(client: client)
         path.withholdSpeech(true)
-        /// The ring wakes its worker through a dispatch source, which a
-        /// block queued later may overtake, so wait for the result itself.
-        func chunks(atLeast count: Int) -> [Data] {
-            let deadline = Date.now.addingTimeInterval(3)
-            while client.bufferedChunksForTesting.count < count, Date.now < deadline {
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-            return client.bufferedChunksForTesting
-        }
-        path.drainForTesting()
         // 100 ms each: 12 whole chunks of 40 ms, and a remainder.
         for _ in 0..<5 { path.enqueue(tone(rate: 48_000, channels: 1)) }
-        let withheld = chunks(atLeast: 12)
+        path.drainForTesting()
+        let withheld = client.bufferedChunksForTesting
         #expect(withheld.count == 12)
         #expect(withheld.allSatisfy { $0.allSatisfy { $0 == 0 } })
         path.withholdSpeech(false)
-        path.drainForTesting()
         path.enqueue(tone(rate: 48_000, channels: 1))
-        #expect(chunks(atLeast: 14).last?.contains { $0 != 0 } == true)
+        path.drainForTesting()
+        let resumed = client.bufferedChunksForTesting
+        #expect(resumed.count >= 14)
+        #expect(resumed.last?.contains { $0 != 0 } == true)
     }
 
     /// Recording does not depend on a socket: the converted audio of a side

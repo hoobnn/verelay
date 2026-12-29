@@ -156,7 +156,7 @@ extension SubtitleModel {
     /// target; both arrive as cumulative snapshots until `isComplete`.
     @Observable
     final class Entry: Identifiable, Equatable {
-        let id = UUID()
+        let id: UUID
         var direction: Direction = .remote
         var transcript: String = "" {
             didSet { refreshTextFlags() }
@@ -179,6 +179,7 @@ extension SubtitleModel {
         private(set) var hasTranscript = false
         private(set) var hasTranslation = false
         private(set) var isVisible = false
+        @ObservationIgnored var visibilityDidChange: ((Bool) -> Void)?
 
         var isComplete = false
         /// Spoken by the call agent rather than by the user.
@@ -214,6 +215,7 @@ extension SubtitleModel {
         var startsNewSpeaker = false
 
         init(
+            id: UUID = UUID(),
             direction: Direction = .remote,
             transcript: String = "",
             translation: String = "",
@@ -222,6 +224,7 @@ extension SubtitleModel {
             continuesRun: Bool = false,
             startsNewSpeaker: Bool = false
         ) {
+            self.id = id
             self.direction = direction
             self.transcript = transcript
             self.translation = translation
@@ -239,7 +242,10 @@ extension SubtitleModel {
             if hasTranscript != transcriptVisible { hasTranscript = transcriptVisible }
             if hasTranslation != translationVisible { hasTranslation = translationVisible }
             let visible = transcriptVisible || translationVisible
-            if isVisible != visible { isVisible = visible }
+            if isVisible != visible {
+                isVisible = visible
+                visibilityDidChange?(visible)
+            }
         }
 
         static func == (lhs: Entry, rhs: Entry) -> Bool {

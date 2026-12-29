@@ -84,6 +84,7 @@ struct HistoryView: View {
         }
         .toolbar { toolbarItems }
         .task(id: search) { await runSearch() }
+        .focusedSceneValue(\.historyMode, selected?.mode)
         .focusedSceneValue(\.exportSession, selected.map { record in
             ExportAction(key: "\(record.id)-\(record.endedAt.timeIntervalSince1970)") {
                 ExportPanel.present(record)
@@ -212,7 +213,7 @@ struct HistoryView: View {
     /// current call can be reread from here, but it cannot be deleted: the
     /// next autosave would only bring it back.
     private func isLive(_ record: SessionRecord) -> Bool {
-        model.isRunning && record.id == model.liveSessionID
+        record.id == model.activeHistoryID
     }
 
     private func delete(_ id: SessionRecord.ID) {

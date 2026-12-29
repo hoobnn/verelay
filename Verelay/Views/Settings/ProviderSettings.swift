@@ -36,6 +36,7 @@ struct ProviderSettings: View {
         }
         // Every time the tab comes up: the AI agent tab edits the same item.
         .task { await settings.load() }
+        .onChange(of: model.region) { _, _ in settings.regionChanged() }
     }
 }
 
@@ -136,16 +137,15 @@ private struct ProviderDetail: View {
                         .accessibilityIdentifier("provider.use")
                 }
             }
-            if !supportsCurrentLanguages {
+            if let error = settings.draftError(provider), error != provider.missingCredentialsKey {
+                Label(t(error), systemImage: "exclamationmark.triangle.fill")
+                    .font(.App.caption).foregroundStyle(Theme.pending)
+            }
+            if !model.supportsCurrentLanguages(provider) {
                 Label(t("settings.provider.languages.unsupported"), systemImage: "exclamationmark.triangle.fill")
                     .font(.App.caption).foregroundStyle(Theme.pending)
             }
         }
-    }
-
-    private var supportsCurrentLanguages: Bool {
-        provider.supports(model.myLanguage) && provider.supports(model.theirLanguage)
-            && provider.supportsPair(model.myLanguage, model.theirLanguage)
     }
 
     private var actions: some View {

@@ -16,7 +16,9 @@ extension CredentialStore.ForProvider {
         case .doubao(let credentials):
             return credentials.isComplete ? nil : TranslationProvider.doubao.missingCredentialsKey
         case .openai(let credentials):
-            return credentials.isComplete ? nil : TranslationProvider.openai.missingCredentialsKey
+            guard credentials.isComplete else { return TranslationProvider.openai.missingCredentialsKey }
+            return OpenAITranslationClient.Config.translationURL(baseURL: credentials.baseURL) == nil
+                ? "error.invalidOpenAIBaseURL" : nil
         }
     }
 }

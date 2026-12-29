@@ -25,12 +25,19 @@ nonisolated protocol LiveTranslationSession: AnyObject, Sendable {
     /// Ends the stream so the last utterance is still delivered, then closes.
     func finish() async
 
+    /// Most live providers send an explicit close frame. Clock-driven
+    /// services may need to supply a silent tail instead.
+    var liveFinishTimeout: Duration { get }
+    func finishLive() async
+
     /// Tears down at once; nothing reopens a closed session.
     func close()
 }
 
 nonisolated extension LiveTranslationSession {
     func waitUntilReady() async -> Bool { await waitUntilReady(timeout: 15) }
+    var liveFinishTimeout: Duration { .seconds(2) }
+    func finishLive() async { await finish() }
 }
 
 nonisolated extension QwenTranslationClient: LiveTranslationSession {}

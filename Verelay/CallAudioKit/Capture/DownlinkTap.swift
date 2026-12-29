@@ -22,9 +22,36 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
     private static let tapNamePrefix = "call-audio-bridge-tap"
     private static let nextInstanceID = Atomic<UInt64>(0)
 
-    private var tapID: AudioObjectID = 0
-    private var aggregateID: AudioObjectID = 0
-    private var ioProcID: AudioDeviceIOProcID?
+    /// Partially opened resources also tear down if any HAL step throws.
+    private final class Resources {
+        let gate = Gate()
+        var tapID: AudioObjectID = 0
+        var aggregateID: AudioObjectID = 0
+        var ioProcID: AudioDeviceIOProcID?
+
+        deinit { close() }
+
+        func close() {
+            gate.enabled.store(false, ordering: .releasing)
+            if aggregateID != 0, let ioProcID {
+                AudioDeviceStop(aggregateID, ioProcID)
+                AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
+                self.ioProcID = nil
+            }
+            if aggregateID != 0 {
+                AudioHardwareDestroyAggregateDevice(aggregateID)
+                aggregateID = 0
+            }
+            if tapID != 0 {
+                AudioHardwareDestroyProcessTap(tapID)
+                tapID = 0
+            }
+        }
+    }
+
+    /// Only one producer may write the capture ring at a time.
+    private final class Gate: Sendable { let enabled = Atomic(false) }
+    private var running: Resources?
     private let lock = NSLock()
 
     private(set) var format: AVAudioFormat?
@@ -33,13 +60,11 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
     /// realtime thread never touches this object.
     var onBuffer: (@Sendable (CapturedAudio) -> Void)?
 
-    init() {}
-    deinit { teardown() }
-
     func start(bundleIDs: [String], muteSource: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard tapID == 0, !bundleIDs.isEmpty else { return }
+        guard !bundleIDs.isEmpty, !Set(bundleIDs).isSubset(of: Set(self.bundleIDs)) else { return }
+        let candidate = Resources()
 
         Self.sweepStaleAggregates()
 
@@ -59,10 +84,9 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
         guard tapStatus == noErr, newTap != 0 else {
             throw CallAudioError.status("AudioHardwareCreateProcessTap", tapStatus)
         }
-        tapID = newTap
+        candidate.tapID = newTap
 
         guard let tapUID = AudioObject.string(newTap, kAudioTapPropertyUID) else {
-            teardownLocked()
             throw CallAudioError("tap has no UID")
         }
 
@@ -73,13 +97,11 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         let fmtStatus = AudioObjectGetPropertyData(newTap, &formatAddr, 0, nil, &size, &asbd)
         guard fmtStatus == noErr else {
-            teardownLocked()
             throw CallAudioError.status("read tap format", fmtStatus)
         }
         guard asbd.mFormatID == kAudioFormatLinearPCM,
               asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0,
               asbd.mBitsPerChannel == 32, asbd.mChannelsPerFrame > 0 else {
-            teardownLocked()
             throw CallAudioError("unsupported tap format: \(asbd)")
         }
 
@@ -102,15 +124,14 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
             aggregateDescription as CFDictionary, &newAggregate
         )
         guard aggStatus == noErr, newAggregate != 0 else {
-            teardownLocked()
             throw CallAudioError.status("AudioHardwareCreateAggregateDevice", aggStatus)
         }
-        aggregateID = newAggregate
+        candidate.aggregateID = newAggregate
 
         let channels = Int(asbd.mChannelsPerFrame)
         let interleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
         let sampleRate = asbd.mSampleRate
-        format = AVAudioFormat(
+        let nextFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: sampleRate,
             channels: AVAudioChannelCount(channels),
@@ -118,28 +139,34 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
         )
 
         let handler = onBuffer
+        let gate = candidate.gate
         var procID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(
             &procID, newAggregate, nil
         ) { _, inputData, _, _, _ in
-            guard let handler, let buffer = CapturedAudio(
+            guard gate.enabled.load(ordering: .acquiring), let handler, let buffer = CapturedAudio(
                 buffers: inputData, sampleRate: sampleRate,
                 expectedChannels: channels
             ) else { return }
             handler(buffer)
         }
         guard procStatus == noErr, let procID else {
-            teardownLocked()
             throw CallAudioError.status("AudioDeviceCreateIOProcID", procStatus)
         }
-        ioProcID = procID
+        candidate.ioProcID = procID
 
         let startStatus = AudioDeviceStart(newAggregate, procID)
         guard startStatus == noErr else {
-            teardownLocked()
             throw CallAudioError.status("AudioDeviceStart", startStatus)
         }
+        // Leave the current tap serving audio until the replacement has
+        // started. Stop the old IOProc before allowing callbacks from
+        // the replacement through.
+        running?.close()
+        running = candidate
+        format = nextFormat
         self.bundleIDs = bundleIDs
+        gate.enabled.store(true, ordering: .releasing)
         BridgeLog.tap.notice(
             "tap running for \(bundleIDs.joined(separator: ",")): \(sampleRate) Hz \(channels) ch"
         )
@@ -148,29 +175,8 @@ nonisolated final class DownlinkTap: @unchecked Sendable {
     func stop() {
         lock.lock()
         defer { lock.unlock() }
-        teardownLocked()
-    }
-
-    private func teardown() {
-        lock.lock()
-        defer { lock.unlock() }
-        teardownLocked()
-    }
-
-    private func teardownLocked() {
-        if aggregateID != 0, let procID = ioProcID {
-            AudioDeviceStop(aggregateID, procID)
-            AudioDeviceDestroyIOProcID(aggregateID, procID)
-        }
-        ioProcID = nil
-        if aggregateID != 0 {
-            AudioHardwareDestroyAggregateDevice(aggregateID)
-            aggregateID = 0
-        }
-        if tapID != 0 {
-            AudioHardwareDestroyProcessTap(tapID)
-            tapID = 0
-        }
+        running?.close()
+        running = nil
         format = nil
         bundleIDs = []
     }

@@ -102,6 +102,25 @@ struct RealtimeVoiceTrainingModelTests {
         #expect(await fixture.queries == 1)
     }
 
+    @Test func openTrainingViewsReflectPendingAttemptAndResolution() async throws {
+        let fixture = VoiceEnrollmentFixture()
+        let (first, store, _) = try makeModel(fixture)
+        let other = RealtimeVoiceTrainingModel(services: fixture.services, defaults: store)
+        other.voiceID = "S_fixture"
+        await other.query(credentials: credentials)
+        try #require(other.usableVoiceID() == "S_fixture")
+
+        await first.submit(credentials: credentials)
+        #expect(other.phase == .training)
+        #expect(other.requiresQuery)
+        #expect(other.pendingAttempt == first.pendingAttempt)
+        #expect(other.usableVoiceID() == nil)
+        await other.query(credentials: credentials)
+        #expect(other.usableVoiceID() == "S_fixture")
+        #expect(!first.requiresQuery)
+        #expect(first.pendingAttempt == nil)
+    }
+
     @Test func inFlightRequestIdentityIsPersistedBeforeCloudMutationAndDuplicateIsBlocked() async throws {
         let fixture = VoiceEnrollmentFixture(holdSubmission: true)
         let (model, store, name) = try makeModel(fixture)
@@ -118,12 +137,38 @@ struct RealtimeVoiceTrainingModelTests {
         let reopened = RealtimeVoiceTrainingModel(services: fixture.services, defaults: store)
         #expect(reopened.requestID == requestID)
         #expect(reopened.phase == .outcomeUnknown)
+        #expect(reopened.isBusy)
+        await reopened.query(credentials: credentials)
+        #expect(await fixture.queries == 0)
         await reopened.submit(credentials: credentials)
         await model.submit(credentials: credentials)
         #expect(await fixture.submissions == 1)
         await fixture.release()
         await submission.value
+        #expect(!reopened.isBusy)
         #expect(model.pendingAttempt?.requestID == requestID)
+    }
+
+    @Test func lateCompletionCannotClearANewerPersistedAttempt() async throws {
+        let fixture = VoiceEnrollmentFixture(submissionResult: trainingResponse(.ready), holdSubmission: true)
+        let (model, store, key) = try makeModel(fixture)
+        let submission = Task { await model.submit(credentials: credentials) }
+        defer { Task { await fixture.release() } }
+        for _ in 0..<1000 where await fixture.submissions == 0 { await Task.yield() }
+        try #require(await fixture.submissions == 1)
+        let next = RealtimeVoiceTrainingModel.Attempt(
+            voiceKind: .allocated, voiceID: "S_next", language: "zh", submittedAt: .now,
+            requestID: "next-request", outcomeUnknown: true
+        )
+        let newData = try JSONEncoder().encode(next)
+        store.set(newData, forKey: key)
+        await fixture.release()
+        await submission.value
+        #expect(store.data(forKey: key) == newData)
+        #expect(model.pendingAttempt?.requestID == "next-request")
+        #expect(model.voiceID == "S_next")
+        #expect(model.usableVoiceID() == nil)
+        #expect(model.sampleName == nil)
     }
 
     @Test func ambiguousUploadRestoresIdentityWithoutRecordingCredentialsOrTranscript() async throws {

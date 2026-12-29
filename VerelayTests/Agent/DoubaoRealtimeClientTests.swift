@@ -238,6 +238,35 @@ struct DoubaoRealtimeClientTests {
         #expect(backlog.all.last?.text?.contains("backlog") == true)
     }
 
+    @Test func agentTakeoverDetachesInputButKeepsCancellationAndCloseReceipts() async throws {
+        let receipts = RealtimeReceipts()
+        let client = DoubaoRealtimeClient(
+            config: .init(apiKey: "fixture", instructions: "Brief"),
+            sendForTesting: { receipts.sent($0) }
+        )
+        client.onDiagnosticEvent = { receipts.diagnosed($0) }
+        let agent = CallAgent(services: .init(makeRealtime: { _ in client }))
+        defer { agent.end(); client.abort() }
+        agent.begin(.init(materials: "", goal: "", theirLanguage: "en", myLanguage: "zh",
+                          chat: .init(), speech: .init(appID: "", accessToken: "fixture"),
+                          speakerID: "unused", backend: .doubaoRealtime))
+        client.applyForTesting(#"{"type":"session.created","session":{"id":"fixture"}}"#)
+        try await waitUntil { !agent.isRealtimeConnecting }
+        client.applyForTesting(#"{"type":"response.output_audio.started","response_id":"old"}"#)
+
+        agent.takeOver()
+        agent.appendRemoteAudio(Data(repeating: 1, count: 640))
+        try await waitUntil { receipts.messages.last?.0["type"] == .string("session.close") }
+        #expect(receipts.messages.map { $0.0["type"]?.stringValue } == [
+            "session.create", "response.cancel", "input_audio_mute.commit", "session.close",
+        ])
+        client.applyForTesting(#"{"type":"response.canceled"}"#)
+        client.applyForTesting(#"{"type":"session.closed"}"#)
+        #expect(await client.close(timeout: 0.1))
+        #expect(receipts.observed.suffix(2).map(\.kind) == [.interrupted, .closed])
+        #expect(agent.phase == .handedOver)
+    }
+
     @Test func closeRequiresTheServerAckAndRejectsLateAudio() async throws {
         let (client, receipts) = fixture()
         let closing = Task { await client.close(timeout: 10) }

@@ -37,12 +37,68 @@ enum SessionExport {
         }
     }
 
-    /// The file's bytes in the given format.
+    /// Resolve the few localized labels on the main actor once. A long
+    /// transcript stays an immutable value shared with the export worker.
+    nonisolated private struct Speakers: Sendable {
+        let local: String
+        let remote: String
+        let agent: String
+
+        @MainActor init() {
+            local = SubtitleModel.Direction.local.label
+            remote = SubtitleModel.Direction.remote.label
+            agent = t("agent.label")
+        }
+
+        func label(_ turn: SessionRecord.Turn) -> String {
+            if turn.isAgent { return agent }
+            return turn.direction == .local ? local : remote
+        }
+    }
+
+    nonisolated private struct Document: Sendable {
+        let title: String
+        let metadata: [String]
+        let turns: [SessionRecord.Turn]
+        let speakers: Speakers
+
+        @MainActor init(_ session: SessionRecord, format: Format) {
+            let record = session.forPresentation
+            title = SessionExport.title(record)
+            metadata = SessionExport.metadata(record).map { key, value in
+                t("export.meta.line", format == .markdown ? "**\(key)**" : key, value)
+            }
+            turns = record.turns
+            speakers = Speakers()
+        }
+    }
+
+    /// Serialize document generation so successive saves to the same URL
+    /// cannot complete out of order. No AppKit views cross this boundary.
+    private static let writer = DispatchQueue(label: "com.ikuyu.verelay.export", qos: .userInitiated)
+
+    static func write(_ record: SessionRecord, format: Format, to url: URL) async throws {
+        let document = Document(record, format: format)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            writer.async {
+                continuation.resume(with: Result {
+                    try autoreleasepool {
+                        try render(document, format: format).write(to: url, options: .atomic)
+                    }
+                })
+            }
+        }
+    }
+
     static func data(_ record: SessionRecord, format: Format) throws -> Data {
+        try render(Document(record, format: format), format: format)
+    }
+
+    nonisolated private static func render(_ document: Document, format: Format) throws -> Data {
         switch format {
-        case .markdown: return Data(markdown(record).utf8)
-        case .plainText: return Data(plainText(record).utf8)
-        case .word: return try word(record)
+        case .markdown: return Data(markdown(document).utf8)
+        case .plainText: return Data(plainText(document).utf8)
+        case .word: return try word(document)
         }
     }
 
@@ -59,14 +115,13 @@ enum SessionExport {
 
     /// The turns alone, as the clipboard carries them: a header line, then
     /// the source, then the translation, one blank line between turns.
-    /// Who spoke, as a reader of the transcript wants it named.
-    static func speakerLabel(_ turn: SessionRecord.Turn) -> String {
-        turn.isAgent ? t("agent.label") : turn.direction.label
+    static func plainTurns(_ turns: [SessionRecord.Turn]) -> String {
+        plainTurns(turns, speakers: Speakers())
     }
 
-    static func plainTurns(_ turns: [SessionRecord.Turn]) -> String {
+    nonisolated private static func plainTurns(_ turns: [SessionRecord.Turn], speakers: Speakers) -> String {
         turns.map { turn in
-            ["[\(timeLabel(turn.startedAt))] \(speakerLabel(turn))",
+            ["[\(timeLabel(turn.startedAt))] \(speakers.label(turn))",
              turn.transcript, turn.translation]
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
@@ -75,18 +130,27 @@ enum SessionExport {
     }
 
     static func plainText(_ record: SessionRecord) -> String {
-        let header = [title(record)] + metadata(record).map { t("export.meta.line", $0.0, $0.1) }
-        return header.joined(separator: "\n") + "\n\n" + plainTurns(record.turns) + "\n"
+        plainText(Document(record, format: .plainText))
+    }
+
+    nonisolated private static func plainText(_ document: Document) -> String {
+        let header = [document.title] + document.metadata
+        return header.joined(separator: "\n") + "\n\n"
+            + plainTurns(document.turns, speakers: document.speakers) + "\n"
     }
 
     // MARK: - markdown
 
     static func markdown(_ record: SessionRecord) -> String {
-        var lines = ["# \(title(record))", ""]
-        lines += metadata(record).map { "- " + t("export.meta.line", "**\($0.0)**", $0.1) }
+        markdown(Document(record, format: .markdown))
+    }
+
+    nonisolated private static func markdown(_ record: Document) -> String {
+        var lines = ["# \(record.title)", ""]
+        lines += record.metadata.map { "- " + $0 }
         lines += ["", "---"]
         for turn in record.turns {
-            lines += ["", "**\(timeLabel(turn.startedAt)) · \(speakerLabel(turn))**", ""]
+            lines += ["", "**\(timeLabel(turn.startedAt)) · \(record.speakers.label(turn))**", ""]
             if !turn.transcript.isEmpty {
                 lines.append(markdownParagraph(turn.transcript))
             }
@@ -105,7 +169,7 @@ enum SessionExport {
 
     /// Keeps a line from being read as markup it was never meant to be: a
     /// spoken "# 1" is not a heading, and "- " is not a list item.
-    private static func markdownParagraph(_ text: String) -> String {
+    nonisolated private static func markdownParagraph(_ text: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             guard let first = line.first, "#>-+*|".contains(first) else { return String(line) }
             return "\\" + line
@@ -115,7 +179,7 @@ enum SessionExport {
 
     // MARK: - word
 
-    private static func word(_ record: SessionRecord) throws -> Data {
+    nonisolated private static func word(_ record: Document) throws -> Data {
         let document = NSMutableAttributedString()
         func font(_ size: CGFloat, bold: Bool = false) -> NSFont {
             let name = bold ? "HelveticaNeue-Bold" : "HelveticaNeue"
@@ -139,14 +203,14 @@ enum SessionExport {
             .local: NSColor(red: 0.11, green: 0.36, blue: 0.62, alpha: 1),
         ]
 
-        append(title(record), [.font: font(20, bold: true),
+        append(record.title, [.font: font(20, bold: true),
                                .paragraphStyle: paragraph(before: 0, after: 8)])
-        for (key, value) in metadata(record) {
-            append(t("export.meta.line", key, value), [.font: font(10), .foregroundColor: secondary,
+        for line in record.metadata {
+            append(line, [.font: font(10), .foregroundColor: secondary,
                                         .paragraphStyle: paragraph(before: 0, after: 2)])
         }
         for turn in record.turns {
-            append("\(timeLabel(turn.startedAt))  \(speakerLabel(turn))", [
+            append("\(timeLabel(turn.startedAt))  \(record.speakers.label(turn))", [
                 .font: font(9.5, bold: true),
                 .foregroundColor: lanes[turn.direction] ?? secondary,
                 .paragraphStyle: paragraph(before: 14, after: 3),
@@ -206,7 +270,7 @@ enum SessionExport {
         return formatter.string(from: max(duration, 0)) ?? ""
     }
 
-    static func timeLabel(_ date: Date) -> String {
+    nonisolated static func timeLabel(_ date: Date) -> String {
         date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
     }
 }

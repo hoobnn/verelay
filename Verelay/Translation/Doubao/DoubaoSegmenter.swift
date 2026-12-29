@@ -129,13 +129,25 @@ nonisolated struct DoubaoSegmenter {
     mutating func beginTranslation(at startMS: Int32) -> [Event] {
         guard translates else { return [] }
         let events = translationText == nil ? [] : endTranslation("", at: 0)
-        var target = clauses.first { $0.number > translatedClause }
+        // A timed result can have covered several clauses, even though only
+        // the first carried its text. An untimed result must skip all of them.
+        var target = clauses.first { !$0.isTranslated && $0.number > translatedClause }
         translationStartMS = nil
-        if startMS > 0, let first = clauses.first, let last = clauses.last,
-           first.startMS > 0, startMS + 300 >= first.startMS, startMS <= last.startMS + 5_000 {
-            // The last clause to have started by then, and never backwards.
-            target = clauses.last { $0.startMS <= startMS + 300 }
-            translationStartMS = startMS
+        if startMS > 0, let last = clauses.last(where: { $0.startMS > 0 }),
+           startMS - last.startMS <= 5_000 {
+            // Prefer the clause actually speaking at this time. A tolerance
+            // for early timestamps must not skip a short, exact match. A
+            // missing timestamp on an older clause says nothing about later ones.
+            var timed = clauses.last { $0.startMS > 0 && $0.startMS <= startMS }
+            if timed == nil || timed?.endMS.map({ $0 <= startMS }) == true,
+               let next = clauses.first(where: { $0.startMS > startMS }),
+               next.startMS - startMS <= 300 {
+                timed = next
+            }
+            if let timed, timed.number >= translatedClause {
+                target = timed
+                translationStartMS = startMS
+            }
         }
         if let target, target.number >= translatedClause {
             translatedClause = target.number

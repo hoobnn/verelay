@@ -5,9 +5,8 @@ import Foundation
 /// what each side said and the translated speech played for it.
 ///
 /// The originals are fed the 16 kHz mono PCM the audio path has already
-/// converted for upload, before the silence gate; the translations the
-/// service's 24 kHz mono speech as it is queued for playback, after
-/// `ResponseAudioRouter` has put overlapping responses in order.
+/// converted for upload, before the silence gate; the translations are
+/// rendered 24 kHz mono speech after gain, pause and speed changes.
 ///
 /// Every track shares one timeline, starting with the first sound any of
 /// them hears. Capture opens long before that — while waiting for the call,
@@ -49,13 +48,15 @@ nonisolated final class SessionRecorder: @unchecked Sendable {
     private var origin: ContinuousClock.Instant?
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.recording", qos: .utility)
     private var files: [Track: AVAudioFile] = [:]
+    /// Count input samples independently of when the AAC encoder publishes packets.
+    private var written: [Track: AVAudioFramePosition] = [:]
     /// Tracks whose file could not be opened. Retrying on every buffer
     /// would only repeat the error into the log.
     private var failed: Set<Track> = []
     private var isFinished = false
 
-    /// A gap shorter than this is clock jitter between capture and the wall
-    /// clock, not a pause, and is left alone.
+    /// Untimestamped capture can arrive in bursts. Rendered speech has a
+    /// sample clock and does not need this arrival-time tolerance.
     private static let gapTolerance = 0.25
 
     init(id: UUID, directory: URL) {
@@ -63,10 +64,10 @@ nonisolated final class SessionRecorder: @unchecked Sendable {
         self.directory = directory
     }
 
-    /// `pcm` is mono little-endian Int16 at the track's sample rate.
-    func append(_ pcm: Data, to track: Track) {
-        // Taken here, not on the queue: the queue may be running behind.
-        let arrived = ContinuousClock.now
+    /// Mono little-endian Int16. A timestamp denotes the first sample, even
+    /// if the render handoff and AAC writer both run behind.
+    func append(_ pcm: Data, to track: Track, at timestamp: ContinuousClock.Instant? = nil) {
+        let arrived = timestamp ?? ContinuousClock.now
         queue.async { [self] in
             guard !isFinished, !failed.contains(track) else { return }
             if origin == nil {
@@ -77,15 +78,16 @@ nonisolated final class SessionRecorder: @unchecked Sendable {
             let frames = pcm.count / MemoryLayout<Int16>.size
             guard frames > 0 else { return }
             let elapsed = origin.duration(to: arrived)
-            let due = AVAudioFramePosition(
-                (Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18)
-                    * track.sampleRate
-            )
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
+            let due = AVAudioFramePosition((seconds * track.sampleRate).rounded())
+            let gap = due - written[track, default: 0]
             do {
-                if Double(due - file.length) > Self.gapTolerance * track.sampleRate {
-                    try writeSilence(frames: due - file.length, to: file)
+                if gap > 0, timestamp != nil || Double(gap) > Self.gapTolerance * track.sampleRate {
+                    try writeSilence(frames: gap, to: file)
+                    written[track, default: 0] += gap
                 }
                 try write(pcm, frames: frames, to: file)
+                written[track, default: 0] += AVAudioFramePosition(frames)
             } catch {
                 BridgeLog.audio.error(
                     "[\(track.rawValue)] recording write failed: \("\(error)")"

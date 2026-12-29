@@ -24,6 +24,7 @@ extension FocusedValues {
     /// Exports whatever session the visible pane is showing — the live board,
     /// or the one selected in the history. Nil when there is nothing to export.
     @Entry var exportSession: ExportAction?
+    @Entry var historyMode: SubtitleModel.SessionMode?
 }
 
 /// "Export as Document…" for whichever pane published it.
@@ -54,6 +55,13 @@ struct AppCommands: Commands {
     @FocusedValue(\.subtitleActions) private var actions
     @FocusedValue(\.mainPane) private var pane
     @FocusedValue(\.exportSession) private var exportSession
+    @FocusedValue(\.historyMode) private var historyMode
+
+    static func canToggleSourceText(
+        pane: ContentView.Pane?, history: SubtitleModel.SessionMode?, live: SubtitleModel.SessionMode
+    ) -> Bool {
+        (pane == .history ? history : live) == .translate
+    }
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
@@ -73,7 +81,7 @@ struct AppCommands: Commands {
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                     .disabled(actions?.canEdit != true)
                 Button(t("menu.clear")) { actions?.requestClear() }
-                    .disabled(actions?.canEdit != true)
+                    .disabled(actions?.canEdit != true || model.isFinishing)
             }
         }
 
@@ -110,7 +118,9 @@ struct AppCommands: Commands {
                 Toggle(t("display.sourceText"), isOn: Binding(
                     get: { model.showsSourceText }, set: { model.showsSourceText = $0 }
                 ))
-                .disabled(model.runningMode == .transcribe)
+                .disabled(!Self.canToggleSourceText(
+                    pane: pane?.wrappedValue, history: historyMode, live: model.runningMode
+                ))
             }
 
             Section {
@@ -122,9 +132,10 @@ struct AppCommands: Commands {
 
         CommandMenu(t("menu.session")) {
             Button(model.isRunning ? t("menu.session.stop") : t("menu.session.start")) {
-                if model.isRunning { model.stop() } else { model.start() }
+                if model.isRunning { model.finishAndStop() } else { model.start() }
             }
             .keyboardShortcut(.return, modifiers: .command)
+            .disabled(model.isFinishing)
 
             Button(t("audio.skipSpeech")) { model.interruptTranslation() }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])

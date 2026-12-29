@@ -59,27 +59,66 @@ final class RealtimeVoiceTrainingModel {
     @ObservationIgnored private let services: Services
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let pendingKey: String
+    @ObservationIgnored private var pendingData: Data?
     @ObservationIgnored private var sample: Data?
     @ObservationIgnored private var sampleFormat = "wav"
     @ObservationIgnored private var resolvedVoice: DoubaoVoiceServices.VoiceIdentifier?
+
+    /// Several settings views can exist over the lifetime of one request.
+    /// Keep only the in-flight reservation shared, never the user's sample.
+    fileprivate struct Slot: Hashable {
+        let store: ObjectIdentifier
+        let key: String
+    }
+
+    @MainActor @Observable fileprivate final class Requests {
+        var active = Set<Slot>()
+        let views = NSHashTable<RealtimeVoiceTrainingModel>.weakObjects()
+    }
+
+    private static let requests = Requests()
+    private var slot: Slot { Slot(store: ObjectIdentifier(defaults), key: pendingKey) }
 
     init(services: Services = .live, defaults: UserDefaults = .standard,
          pendingKey: String = "realtimeVoiceTraining.pending.v1") {
         self.services = services
         self.defaults = defaults
         self.pendingKey = pendingKey
-        if let encoded = defaults.data(forKey: pendingKey),
-           let attempt = try? JSONDecoder().decode(Attempt.self, from: encoded) {
-            pendingAttempt = attempt
+        refreshAttempt()
+        Self.requests.views.add(self)
+    }
+
+    /// Check the exact record observed before an await. A late response
+    /// must never clear, overwrite or apply a different enrollment.
+    @discardableResult
+    private func refreshAttempt() -> Bool {
+        let stored = defaults.data(forKey: pendingKey)
+        guard stored != pendingData else { return false }
+        pendingData = stored
+        pendingAttempt = stored.flatMap { try? JSONDecoder().decode(Attempt.self, from: $0) }
+        message = nil
+        result = nil
+        resolvedVoice = nil
+        lastQueryRequestID = nil
+        logID = nil
+        requestID = pendingAttempt?.requestID
+        if let attempt = pendingAttempt {
+            if voiceID != attempt.voiceID || voiceKind != attempt.voiceKind {
+                sample = nil
+                sampleName = nil
+                transcript = ""
+            }
             voiceKind = attempt.voiceKind
             voiceID = attempt.voiceID
             language = attempt.language
-            requestID = attempt.requestID
             phase = attempt.outcomeUnknown ? .outcomeUnknown : .training
+        } else {
+            phase = .idle
         }
+        return true
     }
 
-    var isBusy: Bool { phase == .submitting || phase == .querying }
+    var isBusy: Bool { Self.requests.active.contains(slot) }
     var requiresQuery: Bool { pendingAttempt != nil }
     var canSubmit: Bool { !isBusy && !requiresQuery && sample != nil && !voiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -112,7 +151,9 @@ final class RealtimeVoiceTrainingModel {
     }
 
     func submit(credentials: CredentialStore.DoubaoCredentials, isCallRunning: Bool = false) async {
-        guard !isCallRunning, !isBusy, !requiresQuery else { return }
+        guard !isCallRunning, !isBusy, !refreshAttempt(), !requiresQuery else { return }
+        Self.requests.active.insert(slot)
+        defer { Self.requests.active.remove(slot) }
         let selectedVoice = voice
         do {
             try DoubaoVoiceServices.validateRealtimeVoiceIdentifier(selectedVoice)
@@ -138,8 +179,10 @@ final class RealtimeVoiceTrainingModel {
             do {
                 let response = try await services.train(sample, sampleFormat, selectedVoice, transcript,
                                                         language, credentials, submissionID)
+                guard !refreshAttempt() else { return }
                 receive(response, for: selectedVoice)
             } catch {
+                guard !refreshAttempt() else { return }
                 receiveSubmissionError(error)
             }
         } catch {
@@ -150,6 +193,9 @@ final class RealtimeVoiceTrainingModel {
 
     func query(credentials: CredentialStore.DoubaoCredentials) async {
         guard !isBusy else { return }
+        refreshAttempt()
+        Self.requests.active.insert(slot)
+        defer { Self.requests.active.remove(slot) }
         let selectedVoice = pendingAttempt?.voice ?? voice
         do {
             try DoubaoVoiceServices.validateRealtimeVoiceIdentifier(selectedVoice)
@@ -159,8 +205,10 @@ final class RealtimeVoiceTrainingModel {
             result = nil
             resolvedVoice = nil
             let response = try await services.query(selectedVoice, credentials)
+            guard !refreshAttempt() else { return }
             receive(response, for: selectedVoice)
         } catch {
+            guard !refreshAttempt() else { return }
             if let serviceError = error as? DoubaoVoiceServices.VoiceTrainingError {
                 lastQueryRequestID = serviceError.requestID
                 logID = serviceError.logID
@@ -178,6 +226,7 @@ final class RealtimeVoiceTrainingModel {
     /// the exact identity whose successful status was queried or returned.
     func usableVoiceID(isCallRunning: Bool = false) -> String? {
         guard !isCallRunning, !isBusy, pendingAttempt == nil,
+              defaults.data(forKey: pendingKey) == nil,
               phase == .ready || phase == .active,
               resolvedVoice == voice, let result, result.status.isUsable,
               !result.speakerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -231,9 +280,15 @@ final class RealtimeVoiceTrainingModel {
 
     private func persistPending() {
         if let pendingAttempt, let encoded = try? JSONEncoder().encode(pendingAttempt) {
+            pendingData = encoded
             defaults.set(encoded, forKey: pendingKey)
         } else {
+            pendingData = nil
             defaults.removeObject(forKey: pendingKey)
+        }
+        // Existing windows must also see a new upload or its resolution.
+        for view in Self.requests.views.allObjects where view !== self && view.slot == slot {
+            view.refreshAttempt()
         }
     }
 }

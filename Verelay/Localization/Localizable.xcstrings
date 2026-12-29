@@ -1684,6 +1684,57 @@
         }
       }
     },
+    "audio.downlinkDegraded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some app audio is unavailable. Verelay will retry automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选应用的部分声音暂时无法采集，Verelay 会自动重试。"
+          }
+        }
+      }
+    },
+    "audio.echoUnavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Echo cancellation is unavailable for this audio format. Use headphones or choose another audio device."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前音频格式无法使用回声消除。请佩戴耳机或更换音频设备。"
+          }
+        }
+      }
+    },
+    "audio.finalizeTimeout" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The service did not finish in time. The last sentence may be incomplete."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务未能及时返回最终结果，最后一句可能不完整。"
+          }
+        }
+      }
+    },
     "audio.feedbackRoute" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -2007,6 +2058,23 @@
         }
       }
     },
+    "diagnostics.file.incomplete" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The file session ended early. The translation may be incomplete."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件翻译提前结束，结果可能不完整。"
+          }
+        }
+      }
+    },
     "diagnostics.file.note" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2122,6 +2190,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "译文"
+          }
+        }
+      }
+    },
+    "diagnostics.levels.inputMissing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The selected microphone is unavailable. The meter will resume when you reconnect it or choose another input."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选麦克风不可用。重新连接或选择其他输入后，电平表会自动恢复。"
           }
         }
       }
@@ -2687,6 +2772,40 @@
         }
       }
     },
+    "empty.idle.message.remoteOnly" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Press Start, then play audio in the selected app. Only the other side will be translated."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点「开始」，然后让所选应用播放声音。只翻译对方的语音。"
+          }
+        }
+      }
+    },
+    "empty.idle.message.remoteOnly.transcribe" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Press Start, then play audio in the selected app. Only the other side will be transcribed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点「开始」，然后让所选应用播放声音。只转录对方的语音。"
+          }
+        }
+      }
+    },
     "empty.idle.message.transcribe" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2785,6 +2904,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已就绪"
+          }
+        }
+      }
+    },
+    "error.invalidOpenAIBaseURL" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a valid gateway address including the scheme and host, or leave it blank to use OpenAI."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请填写包含协议和主机名的有效网关地址，或留空使用 OpenAI 默认地址。"
           }
         }
       }
@@ -4479,13 +4615,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This input would recapture translated speech. Choose a physical microphone."
+            "value" : "This input would capture the app’s output. Select a separate microphone or change the output device."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前输入会重新采集译声。请选择真实麦克风。"
+            "value" : "当前输入会采到本应用的输出。请选择独立麦克风或更换输出设备。"
           }
         }
       }
@@ -4571,6 +4707,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "出错：%@"
+          }
+        }
+      }
+    },
+    "status.finishing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for the final transcript…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等待最后一句…"
           }
         }
       }
@@ -5578,6 +5731,23 @@
         }
       }
     },
+    "export.inProgress" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exporting transcript…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在导出会话…"
+          }
+        }
+      }
+    },
     "export.failed" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5782,6 +5952,40 @@
         }
       }
     },
+    "history.pendingChanges" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some history changes could not be saved. Check available space and folder access before quitting."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分历史记录更改未能写入。请在退出前检查磁盘空间和文件夹权限并重试。"
+          }
+        }
+      }
+    },
+    "history.retry" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
+        }
+      }
+    },
     "history.delete" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5863,6 +6067,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "会话历史"
+          }
+        }
+      }
+    },
+    "settings.history.active" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recording this session. Turning off recording or history stops recording immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本次会话正在录音。关闭录音或历史记录后，录音会立即停止。"
+          }
+        }
+      }
+    },
+    "settings.history.inactive" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recording is off for this session. Turning it on takes effect with the next session."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本次会话未录音。开启录音后，从下一次会话开始生效。"
           }
         }
       }
@@ -5975,13 +6213,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Audio is kept only when recordings are on: each side's original voice and the translated speech played for it, one AAC file each on a shared timeline, next to the transcript. Sessions are stored on this Mac in Application Support and are never uploaded."
+            "value" : "Turning off history also stops recording. Either switch takes effect immediately when turned off and at the next session when turned on. Original voices and rendered translations are stored as separate AAC files on a shared timeline in Application Support on this Mac."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开“保存录音”后才会保存音频：两侧的原声和播放出来的译声各存一个 AAC 文件，时间轴对齐，和文字放在一起。会话保存在本机的“应用程序支持”文件夹中，不会上传。"
+            "value" : "关闭历史保存也会停止录音。两项设置关闭时立即生效，开启时从下一次会话开始生效。双方原声和实际播放的译声分轨保存为时间对齐的 AAC 文件，位于本机的“应用程序支持”文件夹中。"
           }
         }
       }
@@ -6808,13 +7046,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This service does not support the current language pair. Change it in the subtitle window."
+            "value" : "This service does not support the languages for the selected mode and capture scope. Change them in the subtitle window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此服务不支持当前选择的语言对，请在字幕窗口更换语言。"
+            "value" : "此服务不支持当前模式和采集范围所需的语言。请在字幕窗口更换语言。"
           }
         }
       }

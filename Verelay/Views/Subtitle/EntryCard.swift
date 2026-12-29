@@ -50,6 +50,8 @@ struct EntryCard: View {
     /// redrawn many times a second while text streams in.
     let measure: CGFloat
 
+    var speakerName: String { entry.isAgent ? t("agent.label") : entry.direction.label }
+
     private var isLocal: Bool { entry.direction == .local }
     private var accent: Color { Theme.lane(isLocal) }
 
@@ -97,7 +99,7 @@ struct EntryCard: View {
         // speaker is named in the label instead. `.contain` keeps the two text runs
         // individually selectable inside the row.
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(entry.direction.label)
+        .accessibilityLabel(speakerName)
     }
 
     /// The rail. It replaces the card's border, its fill and its shadow all
@@ -171,7 +173,7 @@ struct EntryCard: View {
             // margin rather than trailing off toward the board's middle.
             if isLocal, showsTime { timeLabel }
 
-            Text(entry.isAgent ? t("agent.label") : entry.direction.label)
+            Text(speakerName)
                 .font(.App.eyebrow)
                 .textCase(.uppercase)
                 .tracking(0.6)

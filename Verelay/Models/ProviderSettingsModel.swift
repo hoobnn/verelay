@@ -71,14 +71,19 @@ final class ProviderSettingsModel {
             || (provider == .gemini && saved.gemini.keychainReadFailed)
     }
 
-    /// Whether the draft has every required field.
-    func canSave(_ provider: TranslationProvider) -> Bool {
-        switch drafts.credentials(for: provider) {
-        case .qwen(let value): value.isComplete
-        case .doubao(let value): value.isComplete
-        case .openai(let value): value.isComplete
-        case .gemini(let value): value.authMode == .vertexADC || !value.apiKey.isEmpty
-        }
+    /// The ADC file is external to the editable Vertex settings. Check it
+    /// off the main actor when testing or starting a session.
+    func draftError(_ provider: TranslationProvider) -> String? {
+        let credentials = drafts.credentials(for: provider)
+        if case .gemini(let value) = credentials, value.authMode == .vertexADC { return nil }
+        return credentials.validationErrorKey
+    }
+
+    func canSave(_ provider: TranslationProvider) -> Bool { draftError(provider) == nil }
+
+    func regionChanged() {
+        tests.removeValue(forKey: .qwen)?.cancel()
+        notices[.qwen] = nil
     }
 
     /// Re-reads the keychain, keeping whatever is being edited.
@@ -109,6 +114,7 @@ final class ProviderSettingsModel {
     }
 
     func save(_ provider: TranslationProvider) async {
+        guard canSave(provider) else { return }
         let credentials = drafts.credentials(for: provider)
         let ok = await Task.detached(priority: .userInitiated) {
             switch credentials {
@@ -153,13 +159,20 @@ final class ProviderSettingsModel {
         tests[provider]?.cancel()
         tests[provider] = nil
         let credentials = drafts.credentials(for: provider)
-        if case .qwen = credentials, let errorKey = credentials.validationErrorKey {
+        if let errorKey = draftError(provider) {
             BridgeLog.socket.error("[settings-test] rejected \(provider.rawValue) credentials: \(errorKey)")
             notices[provider] = .testFailed(t(errorKey))
             return
         }
         notices[provider] = .testing
         tests[provider] = Task {
+            let invalid = await Task.detached(priority: .userInitiated) { credentials.validationErrorKey }.value
+            guard !Task.isCancelled else { return }
+            if let invalid {
+                notices[provider] = .testFailed(t(invalid))
+                tests[provider] = nil
+                return
+            }
             let session = TranslationProvider.makeSession(
                 credentials: credentials, region: region,
                 sourceLanguage: "en", targetLanguage: "zh", wantsAudio: false,
@@ -170,7 +183,11 @@ final class ProviderSettingsModel {
                 if case .failed(let message) = event.payload { failure.set(message) }
             }
             session.connect()
-            let ready = await session.waitUntilReady(timeout: 15)
+            let ready = await withTaskCancellationHandler {
+                await session.waitUntilReady(timeout: 15)
+            } onCancel: {
+                session.close()
+            }
             session.close()
             guard !Task.isCancelled else { return }
             notices[provider] = ready ? .testPassed
@@ -181,13 +198,14 @@ final class ProviderSettingsModel {
 
     private func refreshConfigured() async {
         let stored = saved
-        configured = await Task.detached(priority: .userInitiated) {
+        let available = await Task.detached(priority: .userInitiated) {
             // An unreadable item is refused at start rather than guessed at.
             Set(TranslationProvider.allCases.filter {
                 stored.credentials(for: $0).validationErrorKey == nil
                     && !($0 == .gemini && stored.gemini.keychainReadFailed)
             })
         }.value
+        if saved == stored { configured = available }
     }
 
     /// The failure arrives on the session's own queue.

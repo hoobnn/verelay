@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import UniformTypeIdentifiers
 
 /// The save panel behind "Export as Document…".
@@ -9,6 +10,12 @@ import UniformTypeIdentifiers
 /// Word does it every time.
 @MainActor
 enum ExportPanel {
+    @Observable final class Progress {
+        fileprivate(set) var count = 0
+    }
+
+    static let progress = Progress()
+
     static func present(_ record: SessionRecord) {
         let panel = NSSavePanel()
         let chooser = FormatChooser(panel: panel, record: record)
@@ -23,7 +30,8 @@ enum ExportPanel {
         // so the completion handler keeps it alive for as long as the panel is.
         let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
-            write(record, format: chooser.format, to: url)
+            let format = chooser.format
+            Task { await write(record, format: format, to: url) }
         }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             panel.beginSheetModal(for: window, completionHandler: completion)
@@ -32,14 +40,16 @@ enum ExportPanel {
         }
     }
 
-    private static func write(_ record: SessionRecord, format: SessionExport.Format, to url: URL) {
+    private static func write(_ record: SessionRecord, format: SessionExport.Format, to url: URL) async {
+        progress.count += 1
+        defer { progress.count -= 1 }
         do {
-            try SessionExport.data(record, format: format).write(to: url, options: .atomic)
+            try await SessionExport.write(record, format: format, to: url)
         } catch {
             let alert = NSAlert(error: error)
             alert.messageText = t("export.failed")
             if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-                alert.beginSheetModal(for: window)
+                await alert.beginSheetModal(for: window)
             } else {
                 alert.runModal()
             }

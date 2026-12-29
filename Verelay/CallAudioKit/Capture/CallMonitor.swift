@@ -25,8 +25,7 @@ nonisolated enum CallState: Sendable, Equatable {
     }
 }
 
-/// Watches the audio daemon and reports when a call starts and stops, so a tap
-/// is only alive while there is something to capture.
+/// Watches the selected application and its helpers over a call's lifetime.
 ///
 /// Core Audio posts a notification when the process list changes or a process
 /// starts/stops IO, so this listens rather than polls. A slow poll remains as a
@@ -40,34 +39,54 @@ nonisolated final class CallMonitor: @unchecked Sendable {
     private var processListener: AudioObjectPropertyListenerBlock?
     private var pollTimer: DispatchSourceTimer?
     private var state: CallState = .idle
+    private var running = false
+    private var retryRequested = false
 
     /// Called on an internal queue whenever the call state changes.
-    var onChange: (@Sendable (CallState) -> Void)?
+    private var onChange: (@Sendable (CallState) -> Void)?
 
     init(targetBundleID: String = callAudioBundleID) {
         self.targetBundleID = targetBundleID
     }
 
-    func start() {
+    func start(onChange: (@Sendable (CallState) -> Void)? = nil) {
         queue.async { [weak self] in
-            self?.installProcessListListener()
-            self?.installPollBackstop()
-            self?.reevaluate()
+            guard let self, !running else { return }
+            self.onChange = onChange
+            running = true
+            installProcessListListener()
+            installPollBackstop()
+            reevaluate()
+        }
+    }
+
+    /// A tap can fail independently of process state. Retry on the next
+    /// notification or poll even if every helper is still running.
+    func requestRetry() {
+        queue.async { [weak self] in
+            guard let self, running else { return }
+            retryRequested = true
         }
     }
 
     func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.pollTimer?.cancel()
-            self.pollTimer = nil
-            self.removeIOListener()
-            if let block = self.processListener {
+        // The owner releases the session as soon as stop returns. Keep the
+        // monitor alive until its final listener has been unregistered.
+        queue.async { [self] in
+            guard running else { return }
+            running = false
+            retryRequested = false
+            state = .idle
+            onChange = nil
+            pollTimer?.cancel()
+            pollTimer = nil
+            removeIOListener()
+            if let block = processListener {
                 var addr = AudioObject.address(kAudioHardwarePropertyProcessObjectList)
                 AudioObjectRemovePropertyListenerBlock(
-                    AudioObjectID(kAudioObjectSystemObject), &addr, self.queue, block
+                    AudioObjectID(kAudioObjectSystemObject), &addr, queue, block
                 )
-                self.processListener = nil
+                processListener = nil
             }
         }
     }
@@ -134,10 +153,14 @@ nonisolated final class CallMonitor: @unchecked Sendable {
     // MARK: - state
 
     private func reevaluate() {
-        let owned = AudioProcessObject.owned(by: targetBundleID).map(\.objectID)
+        guard running else { return }
+        let retry = retryRequested
+        retryRequested = false
+        let processes = Self.processes(bundleID: targetBundleID)
+        let owned = processes.map(\.objectID)
         let membershipChanged = owned != watchedProcesses
         if membershipChanged { installIOListeners(for: owned) }
-        let found = Self.findAudioProcess(bundleID: targetBundleID)
+        let found = Self.preferredProcess(in: processes)
 
         let newState: CallState
         if let found, found.isActive {
@@ -148,7 +171,7 @@ nonisolated final class CallMonitor: @unchecked Sendable {
 
         guard newState != state else {
             // Same state, new helper set: the session may need a wider tap.
-            if membershipChanged { onChange?(newState) }
+            if membershipChanged || retry { onChange?(newState) }
             return
         }
         state = newState
@@ -172,18 +195,24 @@ nonisolated final class CallMonitor: @unchecked Sendable {
     /// process objects — helpers included — but retain an idle one so
     /// listeners are attached before playback starts.
     static func findAudioProcess(bundleID: String) -> CallAudioProcess? {
-        var fallback: CallAudioProcess?
-        for object in AudioProcessObject.owned(by: bundleID) {
-            let process = CallAudioProcess(
+        preferredProcess(in: processes(bundleID: bundleID))
+    }
+
+    private static func preferredProcess(in processes: [CallAudioProcess]) -> CallAudioProcess? {
+        processes.first(where: \.isRunningOutput)
+            ?? processes.first(where: \.isRunningInput)
+            ?? processes.first
+    }
+
+    private static func processes(bundleID: String) -> [CallAudioProcess] {
+        AudioProcessObject.owned(by: bundleID).map { object in
+            CallAudioProcess(
                 objectID: object.objectID,
                 pid: object.pid,
                 bundleID: object.bundleID,
                 isRunningInput: object.isRunningInput,
                 isRunningOutput: object.isRunningOutput
             )
-            if process.isRunningOutput { return process }
-            if fallback == nil { fallback = process }
         }
-        return fallback
     }
 }

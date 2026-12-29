@@ -409,6 +409,39 @@ struct DoubaoClientEventTests {
         client.close()
     }
 
+    @Test func untimedTranslationSkipsAllClausesCoveredByThePreviousResult() {
+        let (client, log) = client()
+        defer { client.close() }
+        client.applyForTesting(frame(150))
+        for start in [Int32(1_000), 3_000, 5_000] {
+            client.applyForTesting(frame(650, start: start))
+            client.applyForTesting(frame(652, "一句。", end: start + 1_000))
+        }
+        client.applyForTesting(frame(653, start: 1_000))
+        client.applyForTesting(frame(655, "One and two.", end: 4_000))
+        client.applyForTesting(frame(653))
+        client.applyForTesting(frame(655, "Three."))
+        #expect(log.segments.contains("seg-1:translationComplete:One and two."))
+        #expect(log.segments.contains("seg-2:responseFinished:completed"))
+        #expect(log.segments.contains("seg-3:translationComplete:Three."))
+    }
+
+    @Test func timingPrefersAnExactStartDespiteEarlierMissingTimesOrANearbyNextClause() {
+        let (client, log) = client()
+        defer { client.close() }
+        client.applyForTesting(frame(150))
+        for start in [Int32(0), 1_000, 1_240] {
+            client.applyForTesting(frame(650, start: start))
+            client.applyForTesting(frame(652, "嗯。", end: start + 200))
+        }
+        client.applyForTesting(frame(653, start: 1_000))
+        client.applyForTesting(frame(655, "Second.", end: 1_200))
+        client.applyForTesting(frame(653))
+        client.applyForTesting(frame(655, "Third."))
+        #expect(log.segments.contains("seg-2:translationComplete:Second."))
+        #expect(log.segments.contains("seg-3:translationComplete:Third."))
+    }
+
     /// Frames and times as the live service sent them.
     @Test func clausesOfOneSentenceShareACard() {
         let (client, log) = client(target: "zh")

@@ -92,7 +92,7 @@ struct AICallSimulationTests {
         let model = model(services: services(fixture))
         let player = TranslationPlayer(manualRendering: true)
         let queued = OSAllocatedUnfairLock(initialState: 0)
-        player.onTranslationQueued = { data in queued.withLock { $0 += data.count } }
+        player.onTranslationAcceptedForTesting = { data in queued.withLock { $0 += data.count } }
         try player.start(device: nil)
         defer { model.stop(); player.stop() }
         await model.beginAgentForTesting(chat: chat, speech: .init(appID: "", accessToken: "fixture"), player: player)

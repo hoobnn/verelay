@@ -32,6 +32,24 @@ nonisolated struct SessionRecord: Codable, Identifiable, Hashable, Sendable {
     var turns: [Turn]
 
     var duration: TimeInterval { max(0, endedAt.timeIntervalSince(startedAt)) }
+
+    /// Older clients could store unsolicited translation events even in
+    /// transcription mode. Keep those out of search, copy and export without
+    /// rewriting the user's original JSON. Agent speech uses the same field.
+    var forPresentation: Self {
+        guard mode == .transcribe,
+              turns.contains(where: { !$0.isAgent && (!$0.translation.isEmpty || $0.transcript.isEmpty) })
+        else { return self }
+        var result = self
+        result.turns = turns.compactMap { turn in
+            if turn.isAgent { return turn }
+            guard !turn.transcript.isEmpty else { return nil }
+            var source = turn
+            source.translation = ""
+            return source
+        }
+        return result
+    }
 }
 
 nonisolated extension SessionRecord.Turn {

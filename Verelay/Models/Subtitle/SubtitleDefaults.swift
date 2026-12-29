@@ -77,13 +77,8 @@ extension SubtitleModel {
         static var theirLanguage: String {
             get {
                 let stored = store.string(forKey: theirsKey) ?? ""
-                // The two keys used to be independent — one of them accepted
-                // "" for auto-detect — so a stored pair can be unusable in two
-                // ways: missing, or equal to the other half. Both would leave
-                // the app refusing to start with no visible cause, since there
-                // is no longer a switch to turn the second direction off.
-                // Resolve it here rather than making the user notice.
-                guard Language.named(stored) != nil, stored != myLanguage else {
+                // Transcription accepts the same language on both sides.
+                guard Language.named(stored) != nil, mode == .transcribe || stored != myLanguage else {
                     // Whichever half of the default pair the other side is not
                     // already using, so the fallback never collides.
                     return myLanguage == initialTheirLanguage

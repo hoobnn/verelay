@@ -75,11 +75,17 @@ nonisolated enum ChatCompletionClient {
         optionalParameters.first { body[$0] != nil && message.contains($0) }
     }
 
-    /// Some gateways leave the reasoning at the head of the reply.
+    /// Some gateways leave reasoning blocks at the head of a reply. An
+    /// incomplete block has no safe spoken portion, even for a prose model.
     static func withoutReasoning(_ content: String) -> String {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("<think>"), let end = trimmed.range(of: "</think>") else { return content }
-        return trimmed[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasPrefix("<think>") {
+            guard let end = text.range(of: "</think>") else { return "" }
+            text = text[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.localizedCaseInsensitiveContains("<think"),
+              !text.localizedCaseInsensitiveContains("</think") else { return "" }
+        return text
     }
 
     static func parseReply(_ data: Data) throws -> String {
@@ -89,8 +95,11 @@ nonisolated enum ChatCompletionClient {
         if let error = object["error"] as? [String: Any] {
             throw ServiceError(message: error["message"] as? String ?? "chat request failed")
         }
-        guard let choices = object["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
+        let first = (object["choices"] as? [[String: Any]])?.first
+        if let reason = first?["finish_reason"], reason as? String != "stop" {
+            throw ServiceError(message: "chat reply incomplete")
+        }
+        guard let message = first?["message"] as? [String: Any],
               let content = (message["content"] as? String).map(withoutReasoning),
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ServiceError(message: "chat reply had no content")

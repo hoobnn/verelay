@@ -42,6 +42,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private static let replayBudgetBytes = 160_000
     /// Tail silence streamed during `finish()` to flush the clock-driven S2ST stream.
     private static let defaultFinishDrainMaxSeconds: Double = 7.0
+    private static let drainSilence = GeminiLiveProtocol.audioChunkPayload(Data(count: 3_200)) // 100 ms
     private static let earlyRetryLimit = 3
     /// Matches `SilenceGate.microphone` (-50 dBFS) so room noise does not hold GoAway forever.
     private static let activeInputThreshold: Int16 = 104
@@ -69,7 +70,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private var isStarted = false
     private var isRetired = false
     private var isClosing = false
-    private var isFinishing = false
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isFinishing: Bool { !finishWaiters.isEmpty }
     private var isDormant = false
     private var isReconnecting = false
     private var everStarted = false
@@ -89,12 +91,11 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private var pathSignature: String??
     private var wakeObserver: NSObjectProtocol?
 
-    private var heldAudio: [Data] = []
-    private var heldBytes = 0
-    private var outbound: [(text: String, audioBytes: Int, generation: Int)] = []
+    private var pendingAudio = TranslationAudioBuffer(budget: GeminiTranslationClient.replayBudgetBytes)
     private var sendInFlight = false
+    private var receivedInput = false
 
-    private var readyWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var readyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var audioGate = OutputAudioGate()
     private var segments: StreamSegmentTracker
 
@@ -166,7 +167,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
             ) { [weak self] _ in
-                self?.queue.async {
+                self?.queue.async { [weak self] in
                     self?.drop(reason: "system woke from sleep", disposition: .transient)
                 }
             }
@@ -182,15 +183,13 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             if SilenceGate.peak(of: pcm) > Int(Self.activeInputThreshold) {
                 lastActiveInputAt = now
             }
-            guard isStarted, task != nil else {
-                hold(pcm)
-                if isDormant {
-                    isDormant = false
-                    scheduleReconnect(reason: "audio resumed", immediately: true)
-                }
-                return
+            receivedInput = true
+            pendingAudio.append(pcm)
+            if isDormant {
+                isDormant = false
+                scheduleReconnect(reason: "audio resumed", immediately: true)
             }
-            enqueue(GeminiLiveProtocol.audioChunkPayload(pcm), audioBytes: pcm.count)
+            pump()
         }
     }
 
@@ -205,123 +204,114 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                     continuation.resume(returning: true)
                     return
                 }
-                readyWaiters.append(continuation)
+                let id = UUID()
+                readyWaiters[id] = continuation
                 queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.resolveReady(false)
+                    self?.readyWaiters.removeValue(forKey: id)?.resume(returning: false)
                 }
             }
         }
     }
+
+    // Include one second of scheduling and send headroom beyond the
+    // service's silence clock. A zero-input call needs no artificial audio.
+    var liveFinishTimeout: Duration { .seconds(max(2, finishDrainMaxSeconds + 1)) }
+
+    func finishLive() async { await finish(live: true) }
+    func finish() async { await finish(live: false) }
 
     /// Streams silence frames to drain the clock-driven S2ST pipeline before
     /// closing. Empirically Vertex AI `v1` does not flush S2ST output on
     /// `audioStreamEnd: true` and stalls subsequent turns, so trailing silence
     /// is used instead. Never emits `.finished` if cancelled, failed, dropped,
     /// or timed out with unsent audio.
-    func finish() async {
-        enum Step { case keepGoing, finishedCleanly, timedOut, disconnected, alreadyEnded }
-
-        let chunk = Data(count: 3_200) // 100 ms @ 16 kHz Int16 mono
-        let maxSilenceTicks = Int(finishDrainMaxSeconds * 10)
-        let maxTicks = maxSilenceTicks + 30
-        let clock = ContinuousClock()
-        let started = clock.now
-        var tick = 0
-        var sawOpenOrAudio = false
-        var silenceTicksSent = 0
-
-        while !Task.isCancelled {
-            let step: Step = await withCheckedContinuation { cont in
+    private func finish(live: Bool) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 queue.async { [self] in
-                    if isRetired || isFailed {
-                        cont.resume(returning: .alreadyEnded)
-                        return
-                    }
-                    guard isStarted, task != nil else {
-                        cont.resume(returning: .disconnected)
-                        return
-                    }
-                    isFinishing = true
-                    if segments.isActive || audioGate.isActive { sawOpenOrAudio = true }
-
-                    // Wait for both in-flight and queued frames to clear before
-                    // counting silence drain or declaring completion.
-                    if sendInFlight || !outbound.isEmpty {
-                        cont.resume(returning: tick < maxTicks ? .keepGoing : .timedOut)
-                        return
-                    }
-
-                    if (sawOpenOrAudio && !segments.isActive && !audioGate.isActive && silenceTicksSent >= 15)
-                        || silenceTicksSent >= maxSilenceTicks {
-                        flushOpenAudioAndSegments(status: "completed")
+                    guard !isRetired else { continuation.resume(); return }
+                    finishWaiters.append(continuation)
+                    guard finishWaiters.count == 1 else { return }
+                    if live, !receivedInput, !segments.isActive, !audioGate.isActive {
                         emit(.finished)
-                        cont.resume(returning: .finishedCleanly)
+                        retire()
                         return
                     }
-
-                    silenceTicksSent += 1
-                    enqueue(GeminiLiveProtocol.audioChunkPayload(chunk), audioBytes: 0)
-                    cont.resume(returning: .keepGoing)
+                    drain(started: .now(), tick: 0, silenceTicks: 0, sawActivity: false)
                 }
             }
-
-            switch step {
-            case .keepGoing:
-                tick += 1
-                // Cancellation cuts the sleep short; the loop condition handles it.
-                try? await clock.sleep(until: started + .milliseconds(tick * 100))
-            case .finishedCleanly, .alreadyEnded:
-                close()
-                return
-            case .timedOut:
-                await finishWithFailure("Gemini session ended before all audio was sent.")
-                return
-            case .disconnected:
-                await finishWithFailure("Gemini session disconnected before finishing.")
-                return
-            }
+        } onCancel: {
+            self.close()
         }
-        close()
     }
 
-    private func finishWithFailure(_ message: String) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                if !isRetired && !isFailed {
-                    flushOpenAudioAndSegments(status: "interrupted")
-                    fail(message)
+    /// The socket queue owns the single drain for all finish callers. A
+    /// disconnect, cancellation or late send completion runs on that queue too.
+    private func drain(started: DispatchTime, tick: Int, silenceTicks: Int, sawActivity: Bool) {
+        guard !isRetired else { return }
+        guard isStarted, let task else {
+            flushOpenAudioAndSegments(status: "interrupted")
+            fail("Gemini session disconnected before finishing.")
+            return
+        }
+        let maxSilenceTicks = Int(finishDrainMaxSeconds * 10)
+        let pending = sendInFlight || pendingAudio.bytes > 0
+        if pending && tick >= maxSilenceTicks + 30 {
+            flushOpenAudioAndSegments(status: "interrupted")
+            fail("Gemini session ended before all audio was sent.")
+            return
+        }
+        let active = segments.isActive || audioGate.isActive
+        let hadActivity = sawActivity || active
+        if !pending {
+            if (hadActivity && !active && silenceTicks >= 15) || silenceTicks >= maxSilenceTicks {
+                flushOpenAudioAndSegments(status: "completed")
+                if pendingAudio.discardedBytes > 0 {
+                    fail("Gemini session ended before all audio was sent.")
+                } else {
+                    emit(.finished)
+                    retire()
                 }
-                cont.resume()
+                return
             }
+            send(Self.drainSilence, on: task)
+        }
+        let sent = silenceTicks + (pending ? 0 : 1)
+        queue.asyncAfter(deadline: started + .milliseconds((tick + 1) * 100)) { [weak self] in
+            self?.drain(started: started, tick: tick + 1, silenceTicks: sent, sawActivity: hadActivity)
         }
     }
 
     func close() {
-        queue.async { [self] in
-            isRetired = true
-            isClosing = true
-            isStarted = false
-            setFailed(true)
-            handshakeTimer?.cancel()
-            handshakeTimer = nil
-            rotationRecheckTimer?.cancel()
-            rotationRecheckTimer = nil
-            sweepTimer?.cancel()
-            sweepTimer = nil
-            pathMonitor?.cancel()
-            pathMonitor = nil
-            if let wakeObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            }
-            wakeObserver = nil
-            task?.cancel(with: .goingAway, reason: nil)
-            task = nil
-            outbound.removeAll()
-            heldAudio.removeAll()
-            heldBytes = 0
-            resolveReady(false)
-            urlSession.invalidateAndCancel()
+        queue.async { [self] in retire() }
+    }
+
+    private func retire() {
+        guard !isRetired else { return }
+        isRetired = true
+        isClosing = true
+        isStarted = false
+        setFailed(true)
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
+        rotationRecheckTimer?.cancel()
+        rotationRecheckTimer = nil
+        sweepTimer?.cancel()
+        sweepTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
+        wakeObserver = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        pendingAudio.removeAll()
+        resolveReady(false)
+        let waiting = finishWaiters
+        finishWaiters.removeAll()
+        for continuation in waiting { continuation.resume() }
+        urlSession.invalidateAndCancel()
     }
 
     // MARK: - Connection Lifecycle
@@ -351,6 +341,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 fail("Gemini ADC authentication is not configured.")
                 return
             }
+            let canRetry = reconnectAttempts < Self.earlyRetryLimit
             Task { [weak self] in
                 do {
                     let result = try await adcAuth.accessToken()
@@ -367,7 +358,14 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         )
                     }
                 } catch let authError as GoogleADCAuth.AuthError {
-                    let message = await MainActor.run { authError.failure.localizedMessage }
+                    // Retries do not display an error. Localize only the
+                    // terminal failure so a busy UI cannot stall each attempt.
+                    let message: String
+                    if authError.isTransient && canRetry {
+                        message = authError.failure.fallbackDescription
+                    } else {
+                        message = await MainActor.run { authError.failure.localizedMessage }
+                    }
                     self?.queue.async { [weak self] in
                         guard let self, !self.isRetired, activeGen == self.generation else { return }
                         if authError.isTransient {
@@ -420,9 +418,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         receive(generation: activeGen)
         startHandshakeTimer(generation: activeGen)
 
-        outbound.removeAll { $0.generation != activeGen }
-        outbound.insert((setup, 0, activeGen), at: 0)
-        pump()
+        send(setup, on: wsTask)
     }
 
     private func startHandshakeTimer(generation activeGen: Int) {
@@ -436,7 +432,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     }
 
     private func resolveReady(_ ready: Bool) {
-        let waiters = readyWaiters
+        let waiters = readyWaiters.values
         readyWaiters.removeAll()
         for waiter in waiters { waiter.resume(returning: ready) }
     }
@@ -458,6 +454,10 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             "[\(self.diagnosticLabel)] gemini socket closed (\(String(describing: disposition))): \(safeReason)"
         )
 
+        if isFinishing {
+            fail("Gemini session disconnected before finishing.")
+            return
+        }
         switch disposition {
         case .fatal:
             fail("Gemini: \(safeReason)")
@@ -476,7 +476,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             fail("Gemini authentication rejected: \(safeReason)")
             return
         case .inactivity:
-            if Date().timeIntervalSince(lastAudioAt) >= dormantAfter {
+            if everStarted, pendingAudio.bytes == 0, Date().timeIntervalSince(lastAudioAt) >= dormantAfter {
                 isDormant = true
                 reconnectAttempts = 0
                 BridgeLog.socket.notice(
@@ -484,7 +484,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 )
                 return
             }
-            scheduleReconnect(reason: safeReason, immediately: true)
+            // A close before setup is a failed attempt, even when the
+            // service calls the reason inactivity.
+            handleTransientFailure(reason: safeReason)
             return
         case .transient:
             handleTransientFailure(reason: safeReason)
@@ -493,8 +495,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
     private func handleTransientFailure(reason: String) {
         let safeReason = sanitizeError(reason)
-        guard everStarted || reconnectAttempts < Self.earlyRetryLimit else {
-            fail("Gemini connection failed before ready: \(safeReason)")
+        guard reconnectAttempts < Self.earlyRetryLimit else {
+            fail(pendingAudio.setupFailure("Gemini connection failed before ready: \(safeReason)",
+                                           label: diagnosticLabel, sampleRate: 16_000))
             return
         }
         scheduleReconnect(reason: safeReason)
@@ -502,7 +505,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
     private func scheduleReconnect(reason: String, immediately: Bool = false) {
         guard !isRetired, !isReconnecting else { return }
-        if everStarted, !immediately, Date().timeIntervalSince(lastAudioAt) >= dormantAfter {
+        if everStarted, !immediately, pendingAudio.bytes == 0,
+           Date().timeIntervalSince(lastAudioAt) >= dormantAfter {
             isDormant = true
             reconnectAttempts = 0
             BridgeLog.socket.notice(
@@ -527,7 +531,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         guard pendingRotation, !isRetired, !isClosing, !isFinishing else { return }
         let now = Date()
         let deadlineReached = rotationDeadline.map { now >= $0 } ?? false
-        let hasPendingSend = sendInFlight || outbound.contains { $0.audioBytes > 0 }
+        let hasPendingSend = sendInFlight || pendingAudio.bytes > 0
         let outputIdle = !audioGate.isActive && !segments.isActive
         let inputQuiet = now.timeIntervalSince(lastActiveInputAt) >= goAwayQuietInputWindow
         guard deadlineReached || (!hasPendingSend && outputIdle && inputQuiet) else {
@@ -564,12 +568,14 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     }
 
     private func fail(_ message: String) {
+        guard !isRetired else { return }
         let safe = sanitizeError(message)
         BridgeLog.socket.error(
             "[\(self.diagnosticLabel)] gemini failed: \(safe)"
         )
+        setFailed(true)
         emit(.failed(safe))
-        close()
+        retire()
     }
 
     /// Strips active credentials and Google token patterns before any error
@@ -658,7 +664,6 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 guard !self.isRetired else { return }
                 defer { self.pathSignature = signature }
                 guard let previous = self.pathSignature, previous != signature, signature != nil else { return }
-                self.reconnectAttempts = 0
                 if self.task != nil {
                     self.drop(reason: "network path changed", disposition: .transient)
                 }
@@ -670,38 +675,18 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
     // MARK: - Outbound Queue
 
-    private func hold(_ pcm: Data) {
-        heldAudio.append(pcm)
-        heldBytes += pcm.count
-        while heldBytes > Self.replayBudgetBytes, !heldAudio.isEmpty {
-            heldBytes -= heldAudio.removeFirst().count
-        }
-    }
-
-    private func enqueue(_ text: String, audioBytes: Int) {
-        if audioBytes > 0 {
-            var queued = outbound.reduce(0) { $0 + $1.audioBytes }
-            while queued + audioBytes > Self.replayBudgetBytes,
-                  let stale = outbound.firstIndex(where: { $0.audioBytes > 0 }) {
-                queued -= outbound[stale].audioBytes
-                outbound.remove(at: stale)
-            }
-        }
-        outbound.append((text, audioBytes, generation))
-        pump()
-    }
-
     private func pump() {
-        guard !sendInFlight else { return }
-        outbound.removeAll { $0.generation != generation }
-        guard !outbound.isEmpty, let task else { return }
-        let next = outbound.removeFirst()
+        guard !sendInFlight, isStarted, let task, let pcm = pendingAudio.popFirst() else { return }
+        send(GeminiLiveProtocol.audioChunkPayload(pcm), on: task)
+    }
+
+    private func send(_ text: String, on task: URLSessionWebSocketTask) {
         sendInFlight = true
-        let sentGen = next.generation
-        task.send(.string(next.text)) { [weak self] error in
+        let sentGen = generation
+        task.send(.string(text)) { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                guard sentGen == self.generation else { return }
+                guard sentGen == self.generation, self.task === task else { return }
                 self.sendInFlight = false
                 if let error, !self.isClosing {
                     self.handleSocketFailure(task: task, error: error)
@@ -719,7 +704,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         task.receive { [weak self] result in
             guard let self else { return }
             self.queue.async {
-                guard activeGen == self.generation else { return }
+                guard activeGen == self.generation, self.task === task else { return }
                 switch result {
                 case .failure(let error):
                     if self.isClosing { self.setFailed(true); return }
@@ -786,14 +771,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 emit(.streamStarted(sessionID))
             }
             plannedRotation = false
+            pump()
             emit(.sessionReady)
             resolveReady(true)
-            let carried = heldAudio
-            heldAudio.removeAll()
-            heldBytes = 0
-            for chunk in carried {
-                enqueue(GeminiLiveProtocol.audioChunkPayload(chunk), audioBytes: chunk.count)
-            }
 
         case .serverContent(let content):
             apply(content)

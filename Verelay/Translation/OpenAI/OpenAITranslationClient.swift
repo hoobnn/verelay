@@ -21,18 +21,25 @@ nonisolated final class OpenAITranslationClient: LiveTranslationSession, Transla
         var targetLanguage: String?
         var wantsAudio: Bool
 
-        var url: URL? {
+        var url: URL? { Self.translationURL(baseURL: baseURL) }
+
+        /// Used for preflight as well as constructing the actual request.
+        static func translationURL(baseURL: String) -> URL? {
             let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard var components = URLComponents(
+            guard trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+                  var components = URLComponents(
                 string: trimmed.isEmpty ? OpenAITranslationClient.defaultBaseURL : trimmed
-            ), components.host != nil else { return nil }
-            switch components.scheme {
+            ), let host = components.host, !host.isEmpty,
+               host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+               components.rangeOfPort == nil || (1...65535).contains(components.port ?? 0),
+               components.fragment == nil else { return nil }
+            switch components.scheme?.lowercased() {
             case "https", "wss": components.scheme = "wss"
             case "http", "ws": components.scheme = "ws"
             default: return nil
             }
-            while components.path.hasSuffix("/") { components.path.removeLast() }
-            components.path += "/realtime/translations"
+            while components.percentEncodedPath.hasSuffix("/") { components.percentEncodedPath.removeLast() }
+            components.percentEncodedPath += "/realtime/translations"
             components.queryItems = [.init(name: "model", value: OpenAITranslationClient.modelName)]
             return components.url
         }
@@ -75,6 +82,7 @@ nonisolated final class OpenAITranslationClient: LiveTranslationSession, Transla
         socket = TranslationSocket(options: .init(
             service: "OpenAI",
             replayBudgetBytes: 96_000, // two seconds at 24 kHz mono Int16
+            sampleRate: 24_000,
             // Flushing can take a while; the guide allows 15 s.
             finishTimeout: 10,
             refusalAdvice: "Check the API key and that the account can use \(Self.modelName)."
@@ -204,13 +212,11 @@ nonisolated final class OpenAITranslationClient: LiveTranslationSession, Transla
             emitAudio(gated.actions, closeStatus: "completed")
 
         case "session.closed":
-            flush(status: "completed")
-            if socket.isClosing {
-                onEvent?(.finished)
-                socket.sessionFinished()
-            } else {
-                socket.drop(reason: "service closed the session")
+            socket.sessionFinished {
+                flush(status: "completed")
+                if socket.isClosing { onEvent?(.finished) }
             }
+            socket.drop(reason: "service closed the session")
 
         case "error":
             handleError(event["error"] as? [String: Any] ?? [:])

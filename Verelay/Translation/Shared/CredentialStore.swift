@@ -72,7 +72,7 @@ nonisolated struct CredentialStore {
         /// A gateway that forwards the realtime endpoints; empty for OpenAI.
         var baseURL: String = ""
 
-        var isComplete: Bool { !apiKey.isEmpty }
+        var isComplete: Bool { !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private static let openAIService = "com.ikuyu.livetranslate-bridge.openai"

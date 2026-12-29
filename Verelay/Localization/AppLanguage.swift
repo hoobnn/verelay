@@ -50,11 +50,12 @@ final class LocalizationStore {
     static let shared = LocalizationStore()
 
     private static let defaultsKey = "appLanguage"
+    private let defaults: UserDefaults
 
     var language: AppLanguage {
         didSet {
             guard language != oldValue else { return }
-            UserDefaults.standard.set(language.rawValue, forKey: Self.defaultsKey)
+            defaults.set(language.rawValue, forKey: Self.defaultsKey)
             bundle = Self.bundle(for: language)
         }
     }
@@ -63,8 +64,9 @@ final class LocalizationStore {
     /// bundle if a language is somehow missing from the build.
     private(set) var bundle: Bundle
 
-    private init() {
-        let stored = UserDefaults.standard.string(forKey: Self.defaultsKey)
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.string(forKey: Self.defaultsKey)
         let initial = stored.flatMap(AppLanguage.init(rawValue:))
             ?? AppLanguage.systemPreferred
         language = initial
@@ -120,6 +122,5 @@ extension View {
     @MainActor
     func localized(_ store: LocalizationStore) -> some View {
         environment(\.locale, store.language.locale)
-            .id(store.language)
     }
 }

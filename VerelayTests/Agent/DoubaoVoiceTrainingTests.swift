@@ -42,7 +42,7 @@ private final class VoiceTrainingProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private final class VoiceTrainingHTTPFixture {
+private final class VoiceTrainingHTTPFixture: Sendable {
     let id = UUID().uuidString
     let session: URLSession
 

@@ -14,7 +14,7 @@ import Synchronization
 /// constant latency, conceals nothing, and catches up in one step when the
 /// capture clock outruns the output clock.
 ///
-/// Gain and ducking are applied per sample on the render thread with
+/// Gain and ducking are applied per sample with
 /// one-pole smoothing, so slider moves and ducks are click-free at any rate
 /// and gains above 100 % are plain multiplications ahead of the limiter.
 /// Every engine mutation stays serialized on `control`.
@@ -62,6 +62,18 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     private var originalFormat: AVAudioFormat?
     private var played: PlaybackReference?
     private var converter: OriginalAudioConverter?
+    private var previousHold: Bool?
+    private var stagedGain: Float = 1
+    private var speechTap: RenderedSpeechTap?
+    private struct Receipt {
+        let turn: Int?
+        var frame: Int
+        var end: Int
+        var closed: Bool
+        let settled: @Sendable (Bool) -> Void
+    }
+    private var discardedThrough = 0
+    private var receipts: [Receipt] = []
     private var scratch: [Float] = []
     private let mix = MixState()
     private var suppressResponse = false
@@ -72,13 +84,19 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     private var lastMetric: ContinuousClock.Instant = .now
     var onPlaybackChange: (@Sendable (Bool) -> Void)?
     var onWarning: (@Sendable (String) -> Void)?
-    /// Each piece of translated speech as it is queued to play, in the
-    /// order it will be heard. Called on the control queue.
+    /// PCM submitted to the recorder after rendering, on the control queue.
+    /// Set before starting the player. Skipping pending speech emits nothing.
+    var onRenderedSpeech: (@Sendable (Data, ContinuousClock.Instant) -> Void)?
     var onTranslationQueued: (@Sendable (Data) -> Void)?
+    #if DEBUG
+    var onTranslationAcceptedForTesting: (@Sendable (Data) -> Void)?
+    #endif
 
     /// Shared between the control queue (writes targets, reads counters) and
     /// the render thread (reads targets, bumps counters).
     private final class MixState: @unchecked Sendable {
+        static let capacity = Int(translationRate * (translationBacklog + 1))
+        let progress = SpeechRenderProgress(capacity: capacity)
         let originalGain = AtomicGain(1)
         let translationGain = AtomicGain(1)
         let ducks = Atomic<Bool>(false)
@@ -126,12 +144,17 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                   let translation = AVAudioFormat(standardFormatWithSampleRate: Self.translationRate, channels: 1)
             else { throw CallAudioError("output device reports no usable format") }
 
+            discardedThrough = 0
+            mix.progress.start()
             mix.originalGain.value = Self.clamped(originalVolume)
             mix.translationGain.value = Self.clamped(translationVolume)
+            mix.holdsTranslation.store(false, ordering: .relaxed)
+            stagedGain = mix.originalGain.value
+            previousHold = nil
             mix.ducks.store(ducksOriginal, ordering: .relaxed)
             let originalRing = AudioRing(channels: 2, capacity: Int(outputFormat.sampleRate))
             let translationRing = AudioRing(
-                channels: 1, capacity: Int(Self.translationRate * (Self.translationBacklog + 1))
+                channels: 1, capacity: MixState.capacity
             )
             let originalNode = Self.originalSource(
                 format: original, ring: originalRing, translation: translationRing, mix: mix
@@ -161,6 +184,15 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 )
                 try observePlayback(into: played)
                 self.played = played
+                let tap = RenderedSpeechTap(
+                    queue: control, progress: mix.progress,
+                    records: onRenderedSpeech != nil || onTranslationQueued != nil
+                ) { [onRenderedSpeech, onTranslationQueued] data, timestamp in
+                    onRenderedSpeech?(data, timestamp)
+                    onTranslationQueued?(data)
+                }
+                try tap.install(on: timePitch)
+                speechTap = tap
                 try engine.start()
             } catch {
                 engine.stop()
@@ -185,7 +217,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         }
     }
 
-    /// Takes effect on the next render cycle; the render thread ramps to it.
+    /// Original gain follows incoming blocks, translation gain follows the render cycle.
     /// `holdsTranslation` fades translated speech out and keeps what is
     /// queued, to play on from there once it is cleared.
     func setVolumes(original: Float, translation: Float, holdsTranslation: Bool = false) {
@@ -200,6 +232,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
             prepared = false
             stopStatusTimer()
             engine.stop()
+            discardPendingSpeech()
             stopObservingPlayback()
             if let originalNode { engine.detach(originalNode) }
             if let translationNode { engine.detach(translationNode) }
@@ -221,13 +254,16 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     /// voice output through this response's end; subtitles continue intact.
     /// Returns whether the PCM frames were accepted into the render ring.
     @discardableResult
-    func enqueue(_ pcm: Data) -> Bool {
+    func enqueue(_ pcm: Data, turn: Int? = nil,
+                 onFirstRender: (@Sendable (Bool) -> Void)? = nil) -> Bool {
         withControl {
             guard prepared, !suppressResponse, let ring = translationRing,
                   !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return false }
             responseActive = true
             let frames = pcm.count / 2
-            let ahead = Double(ring.availableFrames) / Self.translationRate
+            let consumed = renderedThrough
+            settleReceipts(before: consumed)
+            let ahead = Double(ring.writtenFrames - consumed) / Self.translationRate
             guard ahead + Double(frames) / Self.translationRate <= Self.translationBacklog else {
                 suppressResponse = true
                 onWarning?("audio.backlog")
@@ -235,16 +271,32 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 return false
             }
             if scratch.count < frames { scratch = [Float](repeating: 0, count: frames) }
-            scratch.withUnsafeMutableBufferPointer { floats in
+            let start = ring.writtenFrames
+            if start == consumed, !hasEffectTail, playbackRate == 1 {
+                // A drained effect may still contain prefetched padding.
+                // Discard only that silence before starting a new utterance.
+                timePitch.reset()
+                mix.progress.discardLookahead()
+            }
+            let written = scratch.withUnsafeMutableBufferPointer { floats in
                 pcm.withUnsafeBytes { bytes in
                     let samples = bytes.bindMemory(to: Int16.self).baseAddress!
                     vDSP_vflt16(samples, 1, floats.baseAddress!, 1, vDSP_Length(frames))
                     var scale = Float(1) / 32_768
                     vDSP_vsmul(floats.baseAddress!, 1, &scale, floats.baseAddress!, 1, vDSP_Length(frames))
                 }
-                ring.write(frames: frames) { _ in UnsafePointer(floats.baseAddress!) }
+                return ring.write(frames: frames, allowPartial: false) { _ in UnsafePointer(floats.baseAddress!) }
             }
-            onTranslationQueued?(pcm)
+            guard written == frames else { return false }
+            if let onFirstRender {
+                receipts.append(Receipt(turn: turn, frame: start, end: start + frames,
+                                        closed: turn == nil, settled: onFirstRender))
+            } else if let turn, receipts.last?.turn == turn {
+                receipts[receipts.count - 1].end = start + frames
+            }
+            #if DEBUG
+            onTranslationAcceptedForTesting?(pcm)
+            #endif
             if !reportedPlaying { reportedPlaying = true; onPlaybackChange?(true) }
             startStatusTimer()
             if let stopped = lastSpeechStop {
@@ -260,7 +312,14 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     }
 
     func responseEnded() {
-        withControl { suppressResponse = false; responseActive = false }
+        withControl {
+            suppressResponse = false
+            responseActive = false
+            if !receipts.isEmpty {
+                receipts[receipts.count - 1].closed = true
+                settleReceipts(before: renderedThrough)
+            }
+        }
     }
 
     func speechStopped() {
@@ -268,12 +327,28 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     }
 
     /// Converts to the lane's output format and hands it to the render ring.
-    func enqueueStagedOriginal(_ source: AVAudioPCMBuffer) {
+    func enqueueStagedOriginal(_ source: AVAudioPCMBuffer, holdsOriginal: Bool? = nil) {
         withControl {
-            guard prepared, let format = originalFormat, let ring = originalRing,
-                  let buffer = converter?.convert(source, to: format),
+            guard prepared, let format = originalFormat, let ring = originalRing else { return }
+            // Bind the override to these samples before the jitter buffer.
+            // Neither edge of a hold may change an earlier block's gain.
+            let held = holdsOriginal ?? mix.holdsTranslation.load(ordering: .relaxed)
+            if let previousHold, held != previousHold { converter = OriginalAudioConverter() }
+            previousHold = held
+            guard let buffer = converter?.convert(source, to: format),
                   let channels = buffer.floatChannelData else { return }
             let frames = Int(buffer.frameLength)
+            let goal = mix.originalGain.value
+            let gainStep = Self.smoothing(seconds: 0.015, rate: Float(format.sampleRate))
+            if goal == 0 { stagedGain = 0 }
+            var gain = stagedGain
+            for index in 0..<frames {
+                gain += (goal - gain) * gainStep
+                let applied = held ? max(1, gain) : gain
+                channels[0][index] *= applied
+                channels[1][index] *= applied
+            }
+            stagedGain = abs(goal - gain) < 1e-5 ? goal : gain
             if ring.write(frames: frames, source: { UnsafePointer(channels[$0]) }) < frames {
                 _ = mix.catchUps.wrappingAdd(1, ordering: .relaxed)
             }
@@ -285,22 +360,47 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     func flush() {
         withControl {
             guard prepared else { return }
-            translationRing?.discard()
+            discardPendingSpeech()
+            // A ring discard cannot withdraw frames already inside the AU.
+            timePitch.reset()
+            mix.progress.discardLookahead()
             suppressResponse = responseActive
             updatePlaybackState()
         }
     }
 
-    var isPlaying: Bool { withControl { (translationRing?.availableFrames ?? 0) > 0 } }
-    var queuedTranslationSeconds: Double {
-        withControl { Double(translationRing?.availableFrames ?? 0) / Self.translationRate }
+    func drainRenderedSpeech() {
+        withControl { speechTap?.drain() }
     }
+
+    /// A board can be cleared between two status timer ticks.
+    func confirmRenderedSpeech() {
+        withControl {
+            settleReceipts(before: renderedThrough)
+        }
+    }
+
+    private var renderedThrough: Int { max(discardedThrough, mix.progress.rendered) }
+    private var hasEffectTail: Bool { mix.progress.soundingThrough > discardedThrough }
+    private var pendingFrames: Int { max(0, (translationRing?.writtenFrames ?? 0) - renderedThrough) }
+    var isPlaying: Bool { withControl { pendingFrames > 0 || hasEffectTail } }
+    var queuedTranslationSeconds: Double {
+        withControl { Double(pendingFrames) / Self.translationRate }
+    }
+
+    #if DEBUG
+    /// Excludes frames already pulled into the time-pitch unit.
+    var unreadTranslationFramesForTesting: Int {
+        withControl { translationRing?.availableFrames ?? 0 }
+    }
+    #endif
 
     /// Uses the production graph without opening a hardware device.
     func renderOffline(frames: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
         try withControl {
             let buffer = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: frames)!
             _ = try engine.renderOffline(frames, to: buffer)
+            speechTap?.drain()
             updatePlaybackState()
             return buffer
         }
@@ -322,6 +422,8 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
 
     /// Call with the engine stopped: the callback holds `played` unretained.
     private func stopObservingPlayback() {
+        speechTap?.uninstall(from: timePitch)
+        speechTap = nil
         guard let played else { return }
         let context = Unmanaged.passUnretained(played).toOpaque()
         _ = limiter.withAudioUnit { AudioUnitRemoveRenderNotify($0, Self.renderNotify, context) }
@@ -349,7 +451,6 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         let rate = Float(format.sampleRate)
         let target = Int(originalTarget * format.sampleRate)
         let ceiling = Int(originalCeiling * format.sampleRate)
-        let gainStep = smoothing(seconds: 0.015, rate: rate)
         let attack = smoothing(seconds: 0.04, rate: rate)
         let release = smoothing(seconds: 0.3, rate: rate)
         let state = LaneState(gain: mix.originalGain.value)
@@ -378,21 +479,18 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 (channel(index) + copied).update(repeating: 0, count: frames - copied)
             }
 
-            let goal = mix.originalGain.value
-            let speaking = translation.availableFrames > 0 && mix.translationGain.value > 0
+            let speaking = (translation.availableFrames > 0 || mix.progress.soundingThrough > 0)
+                && mix.translationGain.value > 0
                 && !mix.holdsTranslation.load(ordering: .relaxed)
             let duckGoal: Float = mix.ducks.load(ordering: .relaxed) && speaking ? duckLevel : 1
             let duckStep = duckGoal < state.duck ? attack : release
-            var gain = state.gain, duck = state.duck
+            var duck = state.duck
             let left = channel(0), right = channel(1)
             for frame in 0..<frames {
-                gain += (goal - gain) * gainStep
                 duck += (duckGoal - duck) * duckStep
-                let applied = gain * duck
-                left[frame] *= applied
-                right[frame] *= applied
+                left[frame] *= duck
+                right[frame] *= duck
             }
-            state.gain = abs(goal - gain) < 1e-5 ? goal : gain
             state.duck = abs(duckGoal - duck) < 1e-5 ? duckGoal : duck
             return noErr
         }
@@ -414,20 +512,26 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 state.gain = 0
                 samples.update(repeating: 0, count: frames)
                 isSilence.pointee = true
+                mix.progress.pulled(samples, count: 0, start: 0, frames: frames)
                 return noErr
             }
-            let copied = ring.read(frames: frames) { _ in samples }
-            if copied < frames { (samples + copied).update(repeating: 0, count: frames - copied) }
             let goal = holds ? 0 : mix.translationGain.value
-            if copied == 0, goal == state.gain {
-                isSilence.pointee = true
-                return noErr
-            }
             var gain = state.gain
-            for frame in 0..<frames {
+            let delivered = ring.readRange(frames: frames, into: { _ in samples })
+            let copied = delivered?.count ?? 0
+            for frame in 0..<copied {
                 gain += (goal - gain) * gainStep
                 samples[frame] *= gain
             }
+            if copied < frames {
+                (samples + copied).update(repeating: 0, count: frames - copied)
+                // Volume changes also settle while no audio is queued.
+                if gain != goal {
+                    for _ in copied..<frames { gain += (goal - gain) * gainStep }
+                }
+                if copied == 0 { isSilence.pointee = true }
+            }
+            mix.progress.pulled(samples, count: copied, start: delivered?.lowerBound ?? 0, frames: frames)
             state.gain = abs(goal - gain) < 1e-5 ? goal : gain
             return noErr
         }
@@ -457,11 +561,40 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         statusTimer = nil
     }
 
-    /// Called on `control`. Reports drain transitions the render thread cannot.
+    private func discardPendingSpeech() {
+        guard let ring = translationRing else { return }
+        ring.discard()
+        settleReceipts(before: renderedThrough, droppingRest: true)
+        discardedThrough = ring.writtenFrames
+    }
+
+    private func settleReceipts(before position: Int, droppingRest: Bool = false) {
+        guard !receipts.isEmpty else { return }
+        var completed: [(Receipt, Bool)] = []
+        for index in receipts.indices {
+            let receipt = receipts[index]
+            let until = max(receipt.frame, min(position, receipt.end))
+            let heard = mix.progress.hasSound(in: receipt.frame..<until)
+            if heard || droppingRest || (receipt.closed && until == receipt.end) {
+                completed.append((receipt, heard))
+            } else {
+                // A leading all-zero packet can be followed by speech for
+                // the same turn. Wait for sound or an explicit end.
+                receipts[index].frame = until
+                break
+            }
+        }
+        if !completed.isEmpty { receipts.removeFirst(completed.count) }
+        for (receipt, heard) in completed { receipt.settled(heard) }
+    }
+
+    /// Called on the control queue. Reports transitions the render thread cannot.
     private func updatePlaybackState() {
         guard prepared else { return }
         adjustPlaybackRate()
-        let playing = (translationRing?.availableFrames ?? 0) > 0
+        let rendered = renderedThrough
+        let playing = (translationRing?.writtenFrames ?? 0) > rendered || hasEffectTail
+        settleReceipts(before: rendered)
         if playing != reportedPlaying {
             reportedPlaying = playing
             onPlaybackChange?(playing)
@@ -474,7 +607,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     /// with hysteresis, so the rate changes a few times per backlog rather
     /// than every tick. Called on `control`.
     private func adjustPlaybackRate() {
-        let backlog = Double(translationRing?.availableFrames ?? 0) / Self.translationRate
+        let backlog = Double(pendingFrames) / Self.translationRate
         var rate = playbackRate
         if backlog >= Self.rushBacklog {
             rate = Self.rushRate
@@ -491,6 +624,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         playbackRate = rate
         timePitch.rate = rate
         timePitch.bypass = rate == 1
+        mix.progress.rate.value = rate
     }
 
     var playbackRateForTesting: Float { withControl { playbackRate } }
@@ -500,7 +634,7 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
         lastMetric = .now
         let rate = originalFormat?.sampleRate ?? 48_000
         let original = Double(originalRing?.availableFrames ?? 0) / rate
-        let translation = Double(translationRing?.availableFrames ?? 0) / Self.translationRate
+        let translation = Double(pendingFrames) / Self.translationRate
         let underruns = mix.underruns.exchange(0, ordering: .relaxed)
         let catchUps = mix.catchUps.exchange(0, ordering: .relaxed)
         BridgeLog.audio.info(

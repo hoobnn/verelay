@@ -62,19 +62,19 @@ nonisolated enum AudioObject {
         return ids
     }
 
-    /// Channels across every stream in `scope`. `kAudioDevicePropertyStreamFormat`
-    /// describes only the first stream, which for an aggregate is one member.
-    static func channelCount(_ device: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+    /// Channel layout across all streams, e.g. [2, 2] versus [4].
+    /// The stream format alone describes just the first aggregate member.
+    static func streamChannels(_ device: AudioObjectID, scope: AudioObjectPropertyScope) -> [UInt32] {
         var addr = address(kAudioDevicePropertyStreamConfiguration, scope: scope)
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        guard AudioObjectGetPropertyDataSize(device, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
         let raw = UnsafeMutableRawPointer.allocate(
             byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment
         )
         defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, raw) == noErr else { return [] }
         let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+        return list.map(\.mNumberChannels)
     }
 
     /// The devices an aggregate (or multi-output device) is built from, empty

@@ -219,6 +219,7 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var hasSnapshot = false
     private var reconcilePending = false
+    private var retryFailedProbes = false
     private var apps: [AudioSourceApplication] = []
     private var probes: [String: ActiveProbe] = [:]
     private var failedBundleIDs: Set<String> = []
@@ -261,6 +262,7 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
             generation &+= 1
             hasSnapshot = false
             reconcilePending = false
+            retryFailedProbes = false
             apps = []
             failedBundleIDs.removeAll()
             tracker.reset()
@@ -273,10 +275,8 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
 
         // `.common` mode keeps ticking while an NSPopUpButton tracks its menu.
         let timer = Timer(timeInterval: drainInterval, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self else { timer.invalidate(); return }
-                self.tickOnMain(token: token)
-            }
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.tickOnMain(token: token) }
         }
         timer.tolerance = min(0.02, drainInterval * 0.25)
         RunLoop.main.add(timer, forMode: .common)
@@ -321,7 +321,9 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
     func refresh() {
         let token: UInt64? = stateLock.withLock {
             guard running else { return nil }
-            failedBundleIDs.removeAll()
+            // Clear failures when the next scan starts. An openTap still
+            // running on the worker can fail after this button press.
+            retryFailedProbes = true
             return generation
         }
         guard let token else { return }
@@ -362,6 +364,10 @@ nonisolated final class AudioSourceMonitor: @unchecked Sendable {
         let stillCurrent: Bool = stateLock.withLock {
             guard running, generation == token else { return false }
             reconcilePending = false
+            if retryFailedProbes {
+                retryFailedProbes = false
+                failedBundleIDs.removeAll()
+            }
             return true
         }
         guard stillCurrent else { return }

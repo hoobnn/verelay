@@ -8,10 +8,8 @@ import Foundation
 /// user translation immediately preempts active agent playback, while agent
 /// speech arriving while user translation is still playing waits in
 /// `pendingAgent` rather than mixing owners in `TranslationPlayer`. Each
-/// deferred agent turn settles once — `true` when accepted by the player or
-/// `false` if retired/discarded/rejected before any frame plays. Successful
-/// delivery is recorded on the queue before another owner can interrupt.
-/// Drop callbacks run after the synchronous queue operation returns.
+/// turn settles once after the render thread consumes its first frame or
+/// the pending turn is dropped before it can reach the player.
 nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     private enum LaneOwner { case none, translation, agent }
     private struct PendingAgentTurn {
@@ -29,7 +27,7 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     private var unidentifiedOpen = false
     private var suppressUnidentified = false
     private var activeAgentTurn: Int?
-    private var settledPlayedTurn = 0
+    private var scheduledTurn = 0
     private var suppressedAgentTurn = 0
     private var retiredAgentTurn = 0
     private var pendingAgent: [PendingAgentTurn] = []
@@ -45,6 +43,11 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     private var reported = Set<String>()
     /// Responses already open when the human gave the agent the floor.
     private var openAtHandBack = Set<String>()
+    // Text and audio can have distinct lifetimes. For example Doubao
+    // identifies source text before it delivers any (untagged) audio.
+    private var recentItems = Set<String>()
+    private var recentItemOrder: [String] = []
+    private var itemsAtHandBack = Set<String>()
     private var pendingBytes = 0
     private static let budget = 15 * 24_000 * 2
 
@@ -65,6 +68,13 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
 
     func accept(_ identity: TranslationEvent.Identity, event: TranslationEvent) {
         let drops: [DropCallback] = queue.sync {
+            if let item = identity.itemID {
+                let key = identity.streamID + "/" + item
+                if recentItems.insert(key).inserted {
+                    recentItemOrder.append(key)
+                    if recentItemOrder.count > 2048 { recentItems.remove(recentItemOrder.removeFirst()) }
+                }
+            }
             if case .itemLinked(let output, let source) = event {
                 if outputSources.count >= 2048 { outputSources.removeAll() }
                 outputSources[identity.streamID + "/" + output] = identity.streamID + "/" + source
@@ -187,6 +197,7 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     /// but its first audio is still in flight. A later sentence still preempts.
     func handBack() {
         queue.sync {
+            itemsAtHandBack = recentItems
             openAtHandBack = Set(order)
             if let active { openAtHandBack.insert(active) }
             if !openAtHandBack.isEmpty, owner == .none { owner = .translation }
@@ -196,14 +207,25 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
     /// Text is batched separately and can arrive after the player has
     /// drained. Keep the handback snapshot until the next handback.
     func wasOpenAtHandBack(_ identity: TranslationEvent.Identity) -> Bool {
-        guard let id = identity.responseID ?? identity.itemID else { return false }
-        return queue.sync { openAtHandBack.contains(identity.streamID + "/" + id) }
+        queue.sync {
+            let prefix = identity.streamID + "/"
+            if let response = identity.responseID, openAtHandBack.contains(prefix + response) { return true }
+            guard let item = identity.itemID else { return false }
+            let key = prefix + item
+            if openAtHandBack.contains(key) || itemsAtHandBack.contains(key) { return true }
+            return outputSources[key].map { itemsAtHandBack.contains($0) } == true
+        }
     }
 
-    /// Enqueues AI agent speech for `turn`, returning `.played` if accepted now,
-    /// `.queued` if deferred in `pendingAgent` while user translation drains
-    /// (invoking `onSettled` once promoted or dropped), or `.rejected` if
-    /// retired, over budget, or rejected by the player.
+    /// Only the first accepted chunk of a turn needs a render receipt.
+    /// The player resolves it even when a synchronous interrupt races a render.
+    private func queueAgentPCM(_ data: Data, turn: Int, onSettled: DropCallback?) -> Bool {
+        let receipt = turn > scheduledTurn ? onSettled : nil
+        guard player?.enqueue(data, turn: turn, onFirstRender: receipt) == true else { return false }
+        scheduledTurn = max(scheduledTurn, turn)
+        return true
+    }
+
     func enqueueAgentAudio(
         _ data: Data,
         turn: Int,
@@ -244,14 +266,8 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
                 owner = .agent
                 activeAgentTurn = turn
             }
-            let played = player?.enqueue(data) == true
-            if played, turn > settledPlayedTurn {
-                // Mark heard before releasing `queue` so a concurrent
-                // `interruptAgent(through:)` serialized behind us sees `heard`.
-                settledPlayedTurn = turn
-                onSettled(true)
-            }
-            return (played ? .played : .rejected, drops)
+            let accepted = queueAgentPCM(data, turn: turn, onSettled: onSettled)
+            return (accepted ? .queued : .rejected, drops)
         }
         Self.fireDrops(drops)
         return delivery
@@ -424,30 +440,25 @@ nonisolated final class ResponseAudioRouter: @unchecked Sendable {
             return drops
         }
         owner = .agent
-        var anyPlayed = false
+        var anyAccepted = false
         for entry in valid {
             player?.responseEnded()
-            var turnPlayed = false
+            var turnAccepted = false
             for chunk in entry.chunks {
-                if player?.enqueue(chunk) == true { turnPlayed = true }
+                if queueAgentPCM(chunk, turn: entry.turn, onSettled: entry.onSettled) { turnAccepted = true }
             }
-            if turnPlayed { anyPlayed = true }
+            if turnAccepted { anyAccepted = true }
             if entry.closed {
                 player?.responseEnded()
                 activeAgentTurn = nil
             } else {
                 activeAgentTurn = entry.turn
             }
-            if turnPlayed {
-                if entry.turn > settledPlayedTurn {
-                    settledPlayedTurn = entry.turn
-                    entry.onSettled?(true)
-                }
-            } else if let cb = entry.onSettled {
+            if !turnAccepted, let cb = entry.onSettled {
                 drops.append(cb)
             }
         }
-        if !anyPlayed, activeAgentTurn == nil, player?.isPlaying != true {
+        if !anyAccepted, activeAgentTurn == nil, player?.isPlaying != true {
             owner = .none
         }
         return drops

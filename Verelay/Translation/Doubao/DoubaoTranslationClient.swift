@@ -222,8 +222,7 @@ nonisolated final class DoubaoTranslationClient: LiveTranslationSession, Transla
 
         case .sessionFinished:
             emit(segmenter.finish())
-            emit(.finished)
-            socket.sessionFinished()
+            socket.sessionFinished { if socket.isClosing { emit(.finished) } }
             // Unless we asked, the service ended an idle session on its own.
             socket.drop(reason: "service finished the session")
 

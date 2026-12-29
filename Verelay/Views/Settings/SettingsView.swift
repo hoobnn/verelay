@@ -64,13 +64,22 @@ private struct GeneralSettings: View {
                 Toggle(t("settings.history.save"), isOn: $model.savesHistory)
                 Toggle(t("settings.history.recording"), isOn: $model.savesRecording)
                     .disabled(!model.savesHistory)
+                if model.isRunning {
+                    Label(
+                        t(model.isRecording ? "settings.history.active" : "settings.history.inactive"),
+                        systemImage: model.isRecording ? "record.circle" : "stop.circle"
+                    )
+                    .font(.App.caption)
+                    .foregroundStyle(.secondary)
+                }
                 HStack(spacing: Theme.spacing12) {
                     Button(t("settings.history.reveal")) { revealHistory() }
                         .disabled(model.history.directory == nil)
                     Button(t("settings.history.deleteAll"), role: .destructive) {
                         confirmsDeleteAll = true
                     }
-                    .disabled(model.history.records.isEmpty)
+                    .disabled(!model.history.isLoaded
+                        || !model.history.records.contains { $0.id != model.activeHistoryID })
                 }
             } header: {
                 Text(t("settings.history.section"))
@@ -100,7 +109,7 @@ private struct GeneralSettings: View {
             Button(t("settings.history.deleteAll"), role: .destructive) {
                 // The session still being written would only be saved again
                 // by the next autosave, so it is the one thing left in place.
-                model.history.deleteAll(except: model.isRunning ? model.liveSessionID : nil)
+                model.history.deleteAll(except: model.activeHistoryID)
             }
         } message: {
             Text(t("settings.history.deleteAll.message"))

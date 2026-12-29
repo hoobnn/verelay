@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Verelay
@@ -119,7 +120,8 @@ struct SessionHistoryTests {
         model.onAudioSessionStartForTesting = { started.withLock { $0 = true } }
         model.start()
         defer { model.stop() }
-        try #require(await waitUntil { started.current })
+        await model.waitForStartupForTesting()
+        try #require(started.current)
         #expect(model.liveSessionID != previous.id)
         #expect(model.history.records == [previous])
     }
@@ -167,5 +169,143 @@ struct SessionHistoryTests {
         let data = try SessionExport.data(sampleRecord(), format: .word)
         // .docx is a zip container.
         #expect(data.prefix(2) == Data("PK".utf8))
+    }
+}
+
+extension SessionHistoryTests {
+    @Test(arguments: [false, true])
+    func recordingCleanupRetriesOnlyAudioEvenBeforeHistoryLoads(beforeLoad: Bool) throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appending(path: UUID().uuidString)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? files.removeItem(at: folder)
+        }
+        var session = sampleRecord()
+        let original = SessionHistory(directory: folder)
+        original.save(session, synchronously: true)
+        let audio = SessionHistory.recordingURL(for: session.id, track: .local, in: folder)
+        try Data([1, 2]).write(to: audio)
+        // A new store has not yet merged the JSON it is reading. A retry
+        // based on record(id:) alone would delete that file as well.
+        let store = beforeLoad ? SessionHistory(directory: folder) : original
+        if beforeLoad { #expect(store.record(id: session.id) == nil) }
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        store.deleteRecordings(for: session.id)
+        #expect(store.needsRetry)
+        #expect(files.fileExists(atPath: audio.path))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        if !beforeLoad {
+            session.turns[0].transcript = "updated"
+            store.save(session, synchronously: true)
+            #expect(store.needsRetry)
+            store.retry()
+        }
+        store.flush()
+        #expect(!store.needsRetry)
+        #expect(!files.fileExists(atPath: audio.path))
+        #expect(SessionHistory.readAll(in: folder) == [session])
+
+        // Successful cleanup still completes before this method returns.
+        try Data([3, 4]).write(to: audio)
+        store.deleteRecordings(for: session.id)
+        #expect(!files.fileExists(atPath: audio.path))
+        #expect(SessionHistory.readAll(in: folder) == [session])
+    }
+
+    @Test func unchangedSaveRecoversFromWriteFailureAndDeletionWinsOverRetry() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data().write(to: folder)
+        let store = SessionHistory(directory: folder)
+        let session = sampleRecord()
+        store.save(session, synchronously: true)
+        #expect(store.needsRetry)
+        try FileManager.default.removeItem(at: folder)
+        store.save(session, synchronously: true)
+        #expect(!store.needsRetry)
+        #expect(SessionHistory.readAll(in: folder) == [session])
+        var changed = session
+        changed.turns[0].transcript = "update"
+        store.save(changed)
+        store.delete(session.id)
+        store.retry()
+        store.flush()
+        #expect(!store.needsRetry)
+        #expect(SessionHistory.readAll(in: folder).isEmpty)
+    }
+
+    @Test func terminationFlushHandlesAWriteWhoseCallbackIsPending() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data().write(to: folder)
+        let store = SessionHistory(directory: folder)
+        let session = sampleRecord()
+        store.save(session)
+        store.flush()
+        #expect(store.needsRetry)
+        try FileManager.default.removeItem(at: folder)
+        store.retry()
+        store.flush()
+        #expect(!store.needsRetry)
+        #expect(SessionHistory.readAll(in: folder) == [session])
+    }
+
+    @Test func legacyTranscriptionHidesUnsolicitedTranslationsWithoutChangingSavedFile() throws {
+        var record = sampleRecord()
+        record.mode = .transcribe
+        record.turns[1].isAgent = true
+        record.turns.append(turn(.remote, "", "extra-only", at: 1_020))
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "legacy.json")
+        let bytes = try JSONEncoder().encode(record)
+        try bytes.write(to: url)
+        let history = try #require(SessionHistory.readAll(in: directory).first)
+        #expect(history.turns.map(\.translation) == ["", "Sure"])
+        #expect(try Data(contentsOf: url) == bytes)
+        for format in SessionExport.Format.allCases {
+            let data = try SessionExport.data(record, format: format)
+            let text = format == .word
+                ? try NSAttributedString(data: data, options: [
+                    .documentType: NSAttributedString.DocumentType.officeOpenXML
+                ], documentAttributes: nil).string
+                : String(decoding: data, as: UTF8.self)
+            #expect(text.contains("1 is the plan") && text.contains("Sure"))
+            #expect(!text.contains("第一是计划") && !text.contains("extra-only"))
+        }
+    }
+
+    @Test func backgroundExportPreservesSpeakerAndFormatsAndSurfacesWriteErrors() async throws {
+        var record = sampleRecord()
+        record.turns[1].isAgent = true
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for format in SessionExport.Format.allCases {
+            let url = directory.appending(path: "sample." + format.fileExtension)
+            try await SessionExport.write(record, format: format, to: url)
+            let bytes = try Data(contentsOf: url)
+            if format == .word {
+                #expect(bytes.starts(with: [0x50, 0x4b]))
+                let contents = try NSAttributedString(
+                    data: bytes, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                    documentAttributes: nil
+                ).string
+                #expect(contents.contains(t("agent.label")))
+                #expect(contents.contains("好的"))
+                #expect(contents.contains("Sure"))
+            } else {
+                #expect(try bytes == SessionExport.data(record, format: format))
+                #expect(String(decoding: bytes, as: UTF8.self).contains(t("agent.label")))
+            }
+        }
+        do {
+            try await SessionExport.write(record, format: .plainText, to: directory)
+            Issue.record("The destination was a directory")
+        } catch {
+            #expect(FileManager.default.fileExists(atPath: directory.path))
+        }
     }
 }

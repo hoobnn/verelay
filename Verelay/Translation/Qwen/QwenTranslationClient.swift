@@ -52,7 +52,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             self.region = region
             self.targetLanguage = targetLanguage
             self.sourceLanguage = sourceLanguage
-            self.wantsAudio = wantsAudio
+            self.wantsAudio = wantsAudio && targetLanguage != nil
             self.phrases = phrases
             self.voice = voice
         }
@@ -112,9 +112,6 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     private static let tracesFrames =
         ProcessInfo.processInfo.environment["CALLAUDIO_DEBUG"] != nil
 
-    /// Mutable only so a session can fall back to the stock voice when the
-    /// service rejects the cloned one; see `handleServiceError`. Every other
-    /// field is fixed for the client's lifetime.
     private let diagnosticLabel: String
     private var itemLinks = ServerItemLinks()
     private var streamID = UUID().uuidString
@@ -130,10 +127,15 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// gave up TLS session resumption on the handshake that most needs it.
     private let urlSession: URLSession
     private let lock = NSLock()
+    // A socket replacement cannot split the commit of a frame and its
+    // submission to URLSession. Capture never waits on this lock. A transport
+    // callback may close the client synchronously during the handoff.
+    private let handoff = NSRecursiveLock()
     private var isOpen = false
-    private var sawSessionUpdated = false
-    private var pendingAudio: [Data] = []
-    private var pendingAudioBytes = 0
+    private var everStarted = false
+    /// One lock orders captured PCM across handshakes, stalls and reconnects.
+    /// In-flight audio belongs to the old socket; unsent audio can be replayed.
+    private var pendingAudio = TranslationAudioBuffer(budget: QwenTranslationClient.reconnectBufferBytes)
     private var finishContinuations: [CheckedContinuation<Void, Never>] = []
     private var readyContinuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var isDead = false
@@ -173,14 +175,6 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// than that nobody is talking.
     private var lastInboundAt = Date()
 
-    /// Audio handed over while the socket was down, replayed once the new one
-    /// is configured. Two seconds cover a reopen — measured at about 0.3 s
-    /// from `resume()` to `session.updated`, plus the first 0.25 s backoff —
-    /// with room for a slow network and for the silence gate's pre-roll,
-    /// without letting a long outage push stale speech into the call.
-    private var reconnectBuffer: [Data] = []
-    private var reconnectBufferedBytes = 0
-
     /// Reopen after this long without a single inbound frame. The service
     /// closes an idle session on its own, and the drop is not always reported
     /// as a socket error — see `sweepIfStalled()`.
@@ -199,6 +193,8 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// Ceiling on the backoff, so a service outage retries forever at a
     /// sane rate rather than either hammering it or giving up on the call.
     private static let maximumReconnectDelay: TimeInterval = 8
+    private static let handshakeTimeout: TimeInterval = 10
+    private static let earlyRetryLimit = 3
 
     /// At 16 kHz mono Int16 one second is 32000 bytes. Bounds the replay
     /// buffer by duration rather than by chunk count, which varies with the
@@ -236,37 +232,11 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     private var pathSignature: String??
     private var wakeObserver: NSObjectProtocol?
 
-    /// WebSocketTask accepts concurrent sends, but unconstrained sends turn a
-    /// brief network stall into hundreds of live completion handlers. A
-    /// single pump preserves ordering and makes the in-flight bound explicit.
-    private struct OutboundMessage: @unchecked Sendable {
-        let text: String
-        let task: URLSessionWebSocketTask
-        let generation: Int
-        /// PCM bytes this message carries, 0 for anything that is not audio.
-        /// The encoded frame is a third larger and JSON-wrapped, so it cannot
-        /// stand in for the duration the budget is really about.
-        let audioBytes: Int
-
-        var isAudio: Bool { audioBytes > 0 }
-    }
-    /// How much audio may sit queued behind a slow send before the oldest is
-    /// dropped.
-    ///
-    /// Expressed in bytes rather than in messages because the caller chooses
-    /// the chunk size: counting messages made the real tolerance a second of
-    /// speech at 100 ms chunks and four tenths at 40 ms, so shortening the
-    /// chunks to cut latency would have quietly shortened the network
-    /// tolerance too. One second at 16 kHz mono Int16 is the same second
-    /// either way.
-    ///
-    /// Matches the reconnect buffer, so the replay that follows a reopen is
-    /// never trimmed by the pump it is replayed through.
-    private static let outboundAudioBudget = reconnectBufferBytes
+    /// Only the serial pump touches these fields. Setup and finish cannot
+    /// overlap: finish is accepted only after the setup acknowledgement.
     private let outboundQueue = DispatchQueue(label: "call-audio-bridge.outbound")
-    private var outboundMessages: [OutboundMessage] = []
-    private var outboundHead = 0
-    private var outboundInFlight = false
+    private var outboundControl: (generation: Int, text: String)?
+    private var inFlightGeneration: Int?
 
     private var sweepTimer: DispatchSourceTimer?
     private let sweepQueue = DispatchQueue(label: "call-audio-bridge.keepalive")
@@ -277,6 +247,10 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     var onRawFrameForTesting: (@Sendable (String) -> Void)?
     var outboundSendForTesting: (@Sendable (String, @escaping @Sendable (Error?) -> Void) -> Void)?
     var beforeOutboundEnqueueForTesting: (@Sendable () -> Void)?
+    var beforeAudioCommitForTesting: (@Sendable () -> Void)?
+    /// Replaces the live connection and its clock. The test drives scheduled
+    /// setup deadlines and retries without opening a network connection.
+    var offlineScheduleForTesting: (@Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void)?
     #endif
 
     /// True once the socket has failed or been closed; callers should stop
@@ -292,7 +266,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             lock.lock()
             let unavailable = isDead || isClosing || isRetired
-            if unavailable || sawSessionUpdated {
+            if unavailable || isOpen {
                 lock.unlock()
                 continuation.resume(returning: !unavailable)
                 return
@@ -311,12 +285,14 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         }
     }
 
-    private func resumeReady(_ ready: Bool) {
+    private func beginSocketChange() {
+        handoff.lock()
         lock.lock()
-        let waiting = readyContinuations.values
-        readyContinuations.removeAll()
+    }
+
+    private func endSocketChange() {
         lock.unlock()
-        for continuation in waiting { continuation.resume(returning: ready) }
+        handoff.unlock()
     }
 
     private var isClosingNow: Bool {
@@ -335,20 +311,34 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     ///
     /// `reason` is nil for a deliberate teardown, where the death is the
     /// point and there is nothing to recover.
-    private func markDead(reason: String? = nil) {
-        lock.lock()
-        let alreadyDead = isDead
+    private func markDead(reason: String? = nil, generation expected: Int,
+                          setupTimeout: Bool = false) {
+        beginSocketChange()
+        guard !isRetired, !isDead, expected == generation,
+              !setupTimeout || (!isOpen && !isClosing) else { endSocketChange(); return }
+        let failedSetup = !isOpen && !isClosing && reason != nil
+            && ((setupTimeout && !everStarted) || reconnectAttempts >= Self.earlyRetryLimit)
         isDead = true
-        let retired = isRetired
-        lock.unlock()
-        guard !alreadyDead else { return }
-        resumeReady(false)
-        resumeFinish()
-        guard let reason, !retired else { return }
+        isOpen = false
+        if failedSetup, let reason {
+            // Claim this generation before releasing either lock. An ack
+            // racing the deadline cannot make the socket usable again.
+            isClosing = true
+            endSocketChange()
+            retire(failure: "Model Studio: could not start a session (\(reason)).")
+            return
+        }
+        let waiting = readyContinuations.values
+        readyContinuations.removeAll()
+        let current = generation
+        endSocketChange()
+        for continuation in waiting { continuation.resume(returning: false) }
+        settleFinish(error: "Model Studio disconnected before the final transcript.", generation: current)
+        guard let reason else { return }
         // Close open translation audio state so queued AI replies can follow
         // after drain even if the socket stays dormant until next speech.
         onEvent?(.audioStreamEnded)
-        scheduleReconnect(reason: reason)
+        scheduleReconnect(reason: reason, generation: current)
     }
 
     init(config: Config, diagnosticLabel: String = "unspecified") {
@@ -372,20 +362,32 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     // MARK: - lifecycle
 
     func connect() {
-        lock.lock()
-        guard task == nil, !isRetired else { lock.unlock(); return }
+        beginSocketChange()
+        guard task == nil, !isRetired, !isClosing, !isReconnecting else { endSocketChange(); return }
         guard let url = config.url else {
-            lock.unlock()
+            endSocketChange()
             BridgeLog.socket.error("[\(self.diagnosticLabel)] invalid workspace ID")
-            onEvent?(.failed("Model Studio: the workspace ID is not valid"))
-            close()
+            retire(failure: "Model Studio: the workspace ID is not valid")
             return
         }
         lastAudioAt = Date()
         openLocked(url: url)
-        lock.unlock()
+        endSocketChange()
+        #if DEBUG
+        if offlineScheduleForTesting != nil { return }
+        #endif
         startSweepTimer()
         startNetworkWatch()
+    }
+
+    private func schedule(after delay: TimeInterval, _ work: @escaping @Sendable () -> Void) {
+        #if DEBUG
+        if let offlineScheduleForTesting {
+            offlineScheduleForTesting(delay, work)
+            return
+        }
+        #endif
+        sweepQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Builds and resumes the socket. The caller holds `lock`, because a
@@ -406,7 +408,6 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         isOpen = false
         isDead = false
         isClosing = false
-        sawSessionUpdated = false
         isDormant = false
         lastInboundAt = Date()
         lastPingAt = Date()
@@ -416,14 +417,26 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
 
         let host = url.host ?? "?"
         BridgeLog.socket.notice("connecting to \(host)")
+        // A pong or session.created says nothing about whether the service
+        // accepted our settings. Only session.updated satisfies this deadline.
+        schedule(after: Self.handshakeTimeout) { [weak self] in
+            self?.markDead(reason: "timed out waiting for session.updated",
+                           generation: opened, setupTimeout: true)
+        }
+        #if DEBUG
+        if offlineScheduleForTesting != nil {
+            sweepQueue.async { [weak self] in self?.sendSessionUpdate(generation: opened) }
+            return
+        }
+        #endif
         task.resume()
         // Both reach for `lock` themselves, so they run after the caller has
         // released it. Hopping off keeps `openLocked` free of a re-entrant
         // lock while still ordering them after the task is installed.
         sweepQueue.async { [weak self] in
             guard let self else { return }
+            self.sendSessionUpdate(generation: opened)
             self.receiveNext(generation: opened)
-            self.sendSessionUpdate()
         }
     }
 
@@ -431,7 +444,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// older one is reporting a socket that has already been replaced.
     private func isCurrent(_ generation: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return generation == self.generation
+        return generation == self.generation && !isDead && !isRetired
     }
 
     /// Reopens the socket after a drop, unless the caller has retired it.
@@ -442,24 +455,27 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// still convert, and `sendAudio` still accepts them. The result is a
     /// session that has silently stopped subtitling while claiming to run.
     /// Reopening is what makes a pause in the conversation survivable.
-    private func scheduleReconnect(reason: String, immediately: Bool = false) {
-        lock.lock()
-        guard !isRetired, !isClosing, !isReconnecting else { lock.unlock(); return }
+    private func scheduleReconnect(reason: String, generation expected: Int, immediately: Bool = false) {
+        beginSocketChange()
+        guard generation == expected, !isRetired, !isClosing, !isReconnecting else {
+            endSocketChange()
+            return
+        }
         // Nothing has been handed over for a while: the upload is gated off,
         // so a new socket would sit idle until the service closes it again.
         // Stay closed and let the next audio reopen it.
-        if !immediately, Date().timeIntervalSince(lastAudioAt) >= Self.dormantAfter {
+        if !immediately, everStarted, pendingAudio.bytes == 0,
+           Date().timeIntervalSince(lastAudioAt) >= Self.dormantAfter {
             let stale = task
             task = nil
             isDead = true
             isOpen = false
-            sawSessionUpdated = false
             let wasDormant = isDormant
             isDormant = true
             reconnectAttempts = 0
             reconnectStartedAt = nil
             generation &+= 1
-            lock.unlock()
+            endSocketChange()
             stale?.cancel(with: .goingAway, reason: nil)
             if !wasDormant {
                 BridgeLog.socket.notice(
@@ -469,12 +485,16 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             }
             return
         }
+        // A liveness sweep can enter here without a socket error. Stop the
+        // old pump immediately, including during the reconnect backoff.
+        isDead = true
+        isOpen = false
         isReconnecting = true
         isDormant = false
         reconnectAttempts += 1
         let attempt = reconnectAttempts
         if reconnectStartedAt == nil { reconnectStartedAt = Date() }
-        lock.unlock()
+        endSocketChange()
 
         // Exponential, capped: the first retry is immediate enough to be
         // invisible in conversation, and a service that is genuinely down is
@@ -488,12 +508,12 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             "reconnecting in \(String(format: "%.2f", delay))s (attempt \(attempt)): \(reason)"
         )
 
-        sweepQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        schedule(after: delay) { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            guard !self.isRetired, let url = self.config.url else {
-                self.isReconnecting = false
-                self.lock.unlock()
+            self.beginSocketChange()
+            guard self.generation == expected, self.isReconnecting,
+                  !self.isRetired, !self.isClosing, let url = self.config.url else {
+                self.endSocketChange()
                 return
             }
             // Drop the old socket before opening the new one: its parked
@@ -502,7 +522,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             self.task = nil
             self.openLocked(url: url)
             self.isReconnecting = false
-            self.lock.unlock()
+            self.endSocketChange()
             stale?.cancel(with: .goingAway, reason: nil)
         }
     }
@@ -551,29 +571,29 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         }
         lock.unlock()
         if shouldSweep {
-            scheduleReconnect(
-                reason: stranded
-                    ? "socket went away without reopening"
-                    : "no inbound frame for \(Int(idle))s"
-            )
+            if stranded {
+                scheduleReconnect(reason: "socket went away without reopening", generation: pingGeneration)
+            } else {
+                markDead(reason: "no inbound frame for \(Int(idle))s", generation: pingGeneration)
+            }
             return
         }
         if pongOverdue {
             BridgeLog.socket.error(
                 "[\(self.diagnosticLabel)] no pong for \(Int(Self.pongTimeout))s"
             )
-            markDead(reason: "no pong for \(Int(Self.pongTimeout))s")
+            markDead(reason: "no pong for \(Int(Self.pongTimeout))s", generation: pingGeneration)
             return
         }
         pingTask?.sendPing { [weak self] error in
             guard let self, self.isCurrent(pingGeneration) else { return }
             if let error {
                 guard !self.isClosingNow else { return }
-                self.markDead(reason: "ping failed: \(error.localizedDescription)")
+                self.markDead(reason: "ping failed: \(error.localizedDescription)", generation: pingGeneration)
                 return
             }
             self.lock.lock()
-            self.pingOutstandingSince = nil
+            if self.generation == pingGeneration { self.pingOutstandingSince = nil }
             self.lock.unlock()
         }
     }
@@ -603,7 +623,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         let wake = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            self?.sweepQueue.async { self?.reopen(reason: "system woke from sleep") }
+            self?.sweepQueue.async { [weak self] in self?.reopen(reason: "system woke from sleep") }
         }
         lock.lock()
         guard !isRetired, pathMonitor == nil else {
@@ -617,18 +637,18 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         monitor.start(queue: sweepQueue)
     }
 
-    /// A reopen for a known cause rather than a failure: the backoff starts
-    /// over, and a dormant socket stays dormant.
+    /// A path change leaves a dormant socket alone. Only acknowledging the
+    /// setup resets the retry budget, even when the route keeps changing.
     private func reopen(reason: String) {
         lock.lock()
         let skip = isRetired || isClosing || isDormant || task == nil
-        if !skip { reconnectAttempts = 0 }
+        let current = generation
         lock.unlock()
         guard !skip else { return }
         BridgeLog.socket.notice(
             "[\(self.diagnosticLabel)] reopening: \(reason)"
         )
-        markDead(reason: reason)
+        markDead(reason: reason, generation: current)
     }
 
     /// Decides what a service `error` frame means for the session.
@@ -638,13 +658,12 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// one as `.failed` retires the whole session at the UI, which is how a
     /// single recoverable 400 used to end subtitling for the rest of a call
     /// while audio capture carried on feeding a socket nobody would reopen.
-    private func handleServiceError(_ message: String) {
+    private func handleServiceError(_ message: String, generation: Int) {
         // A missing cloned voice must be visible. Never silently change the
         // requested voice or switch model to make an unsuccessful clone look OK.
         if currentConfig.wantsAudio, currentConfig.voice.frequency != nil,
            isMissingClonedVoice(message) {
-            onEvent?(.failed(message))
-            close()
+            retire(failure: message, generation: generation)
             return
         }
 
@@ -652,15 +671,14 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             // Retire it: a bad key or an unreachable model is not going to
             // resolve itself, and the idle sweep would otherwise keep
             // reopening the socket to collect the same rejection forever.
-            onEvent?(.failed(message))
-            close()
+            retire(failure: message, generation: generation)
             return
         }
 
         BridgeLog.socket.notice(
             "service error is recoverable; reopening rather than failing the session"
         )
-        markDead(reason: "service error: \(message)")
+        markDead(reason: "service error: \(message)", generation: generation)
     }
 
     /// Whether the service is rejecting a cloned voice it can no longer find.
@@ -706,44 +724,57 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
 
     /// Records that the service is still talking to us. Called for every
     /// inbound frame, including the routine ones the parser ignores.
-    private func noteInbound() {
+    private func noteInbound(generation: Int) {
         lock.lock()
-        lastInboundAt = Date()
+        if generation == self.generation { lastInboundAt = Date() }
         lock.unlock()
     }
 
     /// Sends `session.finish` and waits for `session.finished` before closing.
     /// The service drops the last utterance if the socket closes without it.
     func finish() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            // Register before sending: even an immediate acknowledgement or
-            // concurrent close must wake every caller, with just one finish.
-            lock.lock()
-            guard task != nil, isOpen, !isDead, !isRetired,
-                  !isClosing || !finishContinuations.isEmpty else {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                // Register before sending so even a synchronous acknowledgement
+                // or a concurrent close wakes every caller.
+                lock.lock()
+                guard !isRetired, !isClosing || !finishContinuations.isEmpty else {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                let shouldSend = !isClosing
+                let available = task != nil && isOpen && !isDead
+                let current = generation
+                isClosing = true
+                finishContinuations.append(continuation)
                 lock.unlock()
-                continuation.resume()
-                return
+                guard shouldSend else { return }
+                guard available else {
+                    settleFinish(error: "Model Studio disconnected before the final transcript.", generation: current)
+                    return
+                }
+                sendControl(["type": "session.finish"], generation: current)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+                    self?.settleFinish(error: "Model Studio timed out waiting for the final transcript.", generation: current)
+                }
             }
-            let shouldSend = !isClosing
-            isClosing = true
-            finishContinuations.append(continuation)
-            lock.unlock()
-            guard shouldSend else { return }
-            send(["type": "session.finish"])
-
-            // The server normally answers in well under a second; this bounds
-            // a hang rather than setting an expected wait.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
-                self?.resumeFinish()
-            }
+        } onCancel: {
+            self.close()
         }
         close()
     }
 
     func close() {
-        lock.lock()
-        guard !isRetired else { lock.unlock(); return }
+        retire()
+    }
+
+    private func retire(failure: String? = nil, generation expected: Int? = nil) {
+        beginSocketChange()
+        guard !isRetired, expected == nil || (expected == generation && !isDead) else {
+            endSocketChange()
+            return
+        }
         let task = self.task
         let timer = sweepTimer
         let monitor = pathMonitor
@@ -759,30 +790,36 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         // caller is done, so nothing may reopen it. A reconnect already in
         // flight checks this flag before swapping a new task in.
         isRetired = true
+        isReconnecting = false
         let closedGeneration = generation
         generation &+= 1
-        sawSessionUpdated = false
+        let pending = pendingAudio.chunks.count
+        let lost = pendingAudio.bytes + pendingAudio.discardedBytes
         pendingAudio.removeAll()
-        pendingAudioBytes = 0
-        reconnectBuffer.removeAll()
-        reconnectBufferedBytes = 0
         let readyWaiters = readyContinuations.values
         readyContinuations.removeAll()
         let finishWaiters = finishContinuations
         finishContinuations.removeAll()
-        lock.unlock()
+        endSocketChange()
+        // Observers inspect isFailed synchronously and may stop the lane in
+        // this callback. Publish failure only after making retirement final.
+        if let failure {
+            let lane = diagnosticLabel == "unspecified" ? "" : "[\(diagnosticLabel)] "
+            let ms = Int((Double(lost) / 32).rounded()) // 16 kHz mono Int16
+            let detail = ms > 0 ? " \(ms) ms of audio could not be sent." : ""
+            onEvent?(.failed(lane + failure + detail))
+        }
         for continuation in readyWaiters { continuation.resume(returning: false) }
         for continuation in finishWaiters { continuation.resume() }
         outboundQueue.async { [weak self] in
             guard let self else { return }
-            let pending = self.outboundMessages.count - self.outboundHead
-            if pending > 0 || self.outboundInFlight {
+            let inFlight = self.inFlightGeneration != nil
+            if pending > 0 || inFlight {
                 BridgeLog.socket.notice(
-                    "[\(self.diagnosticLabel)] closed generation=\(closedGeneration) dropping pending=\(pending) inFlight=\(self.outboundInFlight)"
+                    "[\(self.diagnosticLabel)] closed generation=\(closedGeneration) dropping pending=\(pending) inFlight=\(inFlight)"
                 )
             }
-            self.outboundMessages.removeAll()
-            self.outboundHead = 0
+            self.outboundControl = nil
         }
         timer?.cancel()
         monitor?.cancel()
@@ -791,17 +828,30 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         urlSession.invalidateAndCancel()
     }
 
-    private func resumeFinish() {
-        lock.lock()
+    private func settleFinish(error: String? = nil, generation expected: Int) {
+        beginSocketChange()
+        guard expected == generation, !finishContinuations.isEmpty else { endSocketChange(); return }
         let waiting = finishContinuations
         finishContinuations.removeAll()
-        lock.unlock()
+        let discarded = pendingAudio.discardedBytes > 0 || pendingAudio.bytes > 0
+        if error != nil || discarded {
+            isDead = true
+            isOpen = false
+        }
+        endSocketChange()
+        if let error {
+            onEvent?(.failed(error))
+        } else if discarded {
+            onEvent?(.failed("Model Studio session ended before all audio was sent."))
+        } else {
+            onEvent?(.finished)
+        }
         for continuation in waiting { continuation.resume() }
     }
 
     // MARK: - sending
 
-    private func sendSessionUpdate() {
+    private func sendSessionUpdate(generation: Int) {
         let config = currentConfig
         let sessionConfig = config.sessionUpdate
         let keys = sessionConfig.keys.sorted().joined(separator: ",")
@@ -814,78 +864,37 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         BridgeLog.socket.notice(
             "segmentation requested: audio.input.turn_detection=speaker_detection threshold=0.5"
         )
-        send(["type": "session.update", "session": sessionConfig])
+        sendControl(["type": "session.update", "session": sessionConfig], generation: generation)
     }
 
-    /// Queues audio until the session is configured; the service rejects
-    /// `input_audio_buffer.append` sent before `session.updated`.
-    ///
-    /// Audio that arrives between a drop and the reopened session is held in
-    /// `reconnectBuffer` rather than discarded, so the sentence being spoken
-    /// across the gap is still translated once the new socket is configured.
     func sendAudio(_ pcm: Data) {
         guard !pcm.isEmpty else { return }
         lock.lock()
-        // No socket and not coming back: the client is retired, so this is
-        // capture outliving the session by a buffer or two rather than a
-        // fault worth reporting.
         guard !isRetired, !isClosing else { lock.unlock(); return }
         lastAudioAt = Date()
-
-        // Dormant: the socket was left closed while nothing was sent. Hold
-        // this audio like any reconnect gap and reopen without backoff.
-        if isDormant {
-            isDormant = false
-            reconnectBuffer.append(pcm)
-            reconnectBufferedBytes += pcm.count
-            lock.unlock()
-            BridgeLog.socket.notice(
-                "[\(self.diagnosticLabel)] audio resumed; reopening dormant socket"
-            )
-            scheduleReconnect(reason: "audio resumed", immediately: true)
-            return
-        }
-
-        // Mid-reconnect. Keep the most recent second and let the rest go:
-        // what matters is not losing the words spoken across the gap, and
-        // audio older than that arrives too late to be worth translating.
-        guard task != nil, !isDead else {
-            reconnectBuffer.append(pcm)
-            reconnectBufferedBytes += pcm.count
-            while reconnectBufferedBytes > Self.reconnectBufferBytes,
-                  !reconnectBuffer.isEmpty {
-                reconnectBufferedBytes -= reconnectBuffer.removeFirst().count
-            }
-            lock.unlock()
-            return
-        }
-
-        if !sawSessionUpdated {
-            // One second by bytes, not by device-dependent callback count.
-            pendingAudio.append(pcm)
-            pendingAudioBytes += pcm.count
-            var dropped = false
-            while pendingAudioBytes > Self.reconnectBufferBytes,
-                  !pendingAudio.isEmpty {
-                pendingAudioBytes -= pendingAudio.removeFirst().count
-                dropped = true
-            }
-            let depth = pendingAudioBytes
-            let shouldLog = dropped && noteQueueFullLocked()
-            lock.unlock()
-            // A handshake that never lands looks exactly like a working
-            // capture from the audio side, so say it out loud — but once a
-            // second, not once per buffer: at ten buffers a second the log
-            // itself otherwise becomes the problem.
-            if shouldLog {
-                BridgeLog.socket.error(
-                    "handshake audio queue capped at \(depth) bytes; discarding oldest audio"
-                )
-            }
-            return
-        }
+        let wake = isDormant
+        let current = generation
+        isDormant = false
+        // An in-flight send schedules the next pump on completion. An empty
+        // queue needs a wake-up, but a backlog never needs one per packet.
+        let shouldPump = pendingAudio.bytes == 0 && isOpen && !isDead && task != nil
+        let shouldLog = pendingAudio.append(pcm) && noteQueueFullLocked()
         lock.unlock()
-        appendAudio(pcm)
+        if shouldLog {
+            BridgeLog.socket.error(
+                "[\(self.diagnosticLabel)] audio queue capped at \(Self.reconnectBufferBytes) bytes; discarding oldest audio"
+            )
+        }
+        if wake {
+            sweepQueue.async { [weak self] in
+                self?.scheduleReconnect(reason: "audio resumed", generation: current, immediately: true)
+            }
+        } else if shouldPump {
+            #if DEBUG
+            beforeOutboundEnqueueForTesting?()
+            #endif
+            outboundQueue.async { [weak self] in self?.pumpOutbound() }
+        }
     }
 
     /// Whether the queue-full line is due again. Caller holds `lock`.
@@ -898,125 +907,109 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
 
     private var lastQueueFullLog = Date.distantPast
 
-    /// Built by hand: Base64 needs no JSON escaping, and this runs 25 times a
-    /// second per direction, where a `JSONSerialization` round trip through a
-    /// dictionary was most of the cost of each frame.
-    private func appendAudio(_ pcm: Data) {
-        enqueueOutbound(
-            text: #"{"type":"input_audio_buffer.append","audio":""#
-                + pcm.base64EncodedString() + #""}"#,
-            audioBytes: pcm.count
-        )
-    }
-
-    private func flushPendingAudio() {
-        lock.lock()
-        let queued = pendingAudio
-        pendingAudio.removeAll()
-        pendingAudioBytes = 0
-        lock.unlock()
-        for chunk in queued { appendAudio(chunk) }
-    }
-
-    private func send(_ payload: [String: Any]) {
+    private func sendControl(_ payload: [String: Any], generation: Int) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: data, encoding: .utf8) else { return }
-        enqueueOutbound(text: text, audioBytes: 0)
-    }
-
-    private func enqueueOutbound(text: String, audioBytes: Int) {
-        lock.lock()
-        let task = self.task
-        let generation = self.generation
-        lock.unlock()
-        guard let task else { return }
-        let message = OutboundMessage(
-            text: text, task: task, generation: generation,
-            audioBytes: audioBytes
-        )
         #if DEBUG
         beforeOutboundEnqueueForTesting?()
         #endif
         outboundQueue.async { [weak self] in
             guard let self, self.isCurrent(generation) else { return }
-            if audioBytes > 0 {
-                var queued = self.outboundMessages[self.outboundHead...]
-                    .reduce(0) { $0 + $1.audioBytes }
-                // Drop from the front until the new chunk fits. Oldest first,
-                // because on a backlog the stale audio is the part nobody is
-                // waiting for any more.
-                while queued + audioBytes > Self.outboundAudioBudget {
-                    guard let stale = self.outboundMessages[self.outboundHead...]
-                        .firstIndex(where: \.isAudio) else { break }
-                    queued -= self.outboundMessages[stale].audioBytes
-                    self.outboundMessages.remove(at: stale)
-                }
-            }
-            self.outboundMessages.append(message)
+            self.outboundControl = (generation, text)
             self.pumpOutbound()
         }
     }
 
     private func pumpOutbound() {
-        guard !outboundInFlight else { return }
-        while outboundHead < outboundMessages.count,
-              !isCurrent(outboundMessages[outboundHead].generation) {
-            outboundHead += 1
-        }
-        guard outboundHead < outboundMessages.count else {
-            outboundMessages.removeAll(keepingCapacity: true)
-            outboundHead = 0
+        lock.lock()
+        let current = generation
+        guard let task, !isDead, !isRetired, inFlightGeneration != current else {
+            lock.unlock()
             return
         }
-        let message = outboundMessages[outboundHead]
-        outboundHead += 1
-        if outboundHead >= 64, outboundHead * 2 >= outboundMessages.count {
-            outboundMessages.removeFirst(outboundHead)
-            outboundHead = 0
+        // Only the serial pump consumes audio. While it encodes a snapshot,
+        // capture can append to the FIFO or evict its head to stay in budget.
+        let pcm = isOpen ? pendingAudio.chunks.first : nil
+        let discarded = pendingAudio.discardedBytes
+        lock.unlock()
+
+        let text: String
+        if let pcm {
+            text = #"{"type":"input_audio_buffer.append","audio":""#
+                + pcm.base64EncodedString() + #""}"#
+            #if DEBUG
+            beforeAudioCommitForTesting?()
+            #endif
+        } else if let control = outboundControl, control.generation == current {
+            text = control.text
+        } else {
+            return
         }
-        outboundInFlight = true
+
+        handoff.lock()
+        defer { handoff.unlock() }
+        lock.lock()
+        guard generation == current, self.task === task, !isDead, !isRetired else {
+            lock.unlock()
+            return
+        }
+        if pcm != nil {
+            // A replaced generation leaves the original head for its
+            // successor. An overflow, even one replacing it with identical
+            // bytes, must instead prepare the new head from scratch.
+            guard pendingAudio.discardedBytes == discarded, pendingAudio.popFirst() != nil else {
+                lock.unlock()
+                outboundQueue.async { [weak self] in self?.pumpOutbound() }
+                return
+            }
+        } else {
+            outboundControl = nil
+        }
+        inFlightGeneration = current
+        lock.unlock()
+        // Delivery is uncertain from this point on. The socket cannot be
+        // replaced until send returns, but capture can already queue more PCM.
+        let completion: @Sendable (Error?) -> Void = { [weak self] error in
+            self?.finishOutboundSend(error, generation: current)
+        }
         #if DEBUG
         if let sendForTesting = outboundSendForTesting {
-            sendForTesting(message.text) { [weak self] error in
-                self?.finishOutboundSend(error, generation: message.generation)
-            }
+            sendForTesting(text, completion)
             return
         }
         #endif
-        message.task.send(.string(message.text)) { [weak self] error in
-            self?.finishOutboundSend(error, generation: message.generation)
-        }
+        task.send(.string(text), completionHandler: completion)
     }
 
     private func finishOutboundSend(_ error: Error?, generation: Int) {
         outboundQueue.async { [weak self] in
-            guard let self else { return }
-            self.outboundInFlight = false
+            guard let self, self.inFlightGeneration == generation else { return }
+            self.inFlightGeneration = nil
             if let error { self.handleSendFailure(error, generation: generation) }
             self.pumpOutbound()
         }
     }
 
     private func handleSendFailure(_ error: Error, generation: Int) {
-            // As in `receiveNext`: a send that failed on a socket already
-            // replaced is reporting the old connection's death, not the new
-            // one's.
+        // As in `receiveNext`: a send that failed on a socket already
+        // replaced is reporting the old connection's death, not the new
+        // one's.
         guard isCurrent(generation) else { return }
-        guard !isClosingNow else { markDead(); return }
+        guard !isClosingNow else { markDead(generation: generation); return }
         BridgeLog.socket.error(
             "send failed: \(error.localizedDescription)"
         )
         // Not reported as a session failure: the socket is about to be
         // reopened, and a red status for a drop the user never notices would
         // be worse than the drop.
-        markDead(reason: "send failed: \(error.localizedDescription)")
+        markDead(reason: "send failed: \(error.localizedDescription)", generation: generation)
     }
 
     // MARK: - receiving
 
     private func receiveNext(generation: Int) {
         lock.lock()
-        let task = generation == self.generation ? self.task : nil
+        let task = generation == self.generation && !isDead && !isRetired ? self.task : nil
         lock.unlock()
         guard let task else { return }
 
@@ -1029,21 +1022,21 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             guard self.isCurrent(generation) else { return }
             switch result {
             case .failure(let error):
-                guard !self.isClosingNow else { self.markDead(); return }
+                guard !self.isClosingNow else { self.markDead(generation: generation); return }
                 BridgeLog.socket.error(
                     "receive failed: \(error.localizedDescription)"
                 )
-                self.markDead(reason: "receive failed: \(error.localizedDescription)")
+                self.markDead(reason: "receive failed: \(error.localizedDescription)", generation: generation)
             case .success(let message):
                 // Any frame at all proves the connection is alive, including
                 // the routine ones `handle` ignores.
-                self.noteInbound()
+                self.noteInbound(generation: generation)
                 switch message {
                 case .string(let text):
-                    self.handle(text)
+                    self.handle(text, generation: generation)
                 case .data(let data):
                     if let text = String(data: data, encoding: .utf8) {
-                        self.handle(text)
+                        self.handle(text, generation: generation)
                     }
                 @unknown default:
                     break
@@ -1072,7 +1065,7 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         } else { onEvent?(final) }
     }
 
-    private func handle(_ text: String) {
+    private func handle(_ text: String, generation expected: Int) {
         #if DEBUG
         onRawFrameForTesting?(text)
         #endif
@@ -1086,7 +1079,13 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
         guard let data = text.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any],
-              let type = event["type"] as? String else { return }
+              let type = event["type"] as? String, isCurrent(expected) else { return }
+
+        // The provider can still return default translations in ASR-only
+        // mode. Suppress the whole output branch, including links, audio
+        // and the final text repeated inside a response.done envelope.
+        if currentConfig.targetLanguage == nil,
+           type.hasPrefix("response.") || type == "conversation.item.created" { return }
 
         func delta() -> String { event["delta"] as? String ?? "" }
         func transcriptText() -> String {
@@ -1179,8 +1178,8 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
                 guard session?["enable_voice_clone"] as? Bool == true,
                       options?["frequency"] as? String == frequency,
                       output?["voice"] as? String == currentConfig.voice.name else {
-                    onEvent?(.failed("qwen3.8 did not confirm the requested voice-clone configuration"))
-                    close()
+                    retire(failure: "qwen3.8 did not confirm the requested voice-clone configuration",
+                           generation: expected)
                     return
                 }
                 BridgeLog.socket.notice("qwen3.8 voice clone configuration echoed; audio similarity still requires listening")
@@ -1204,9 +1203,9 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
                 BridgeLog.socket.error("service did not echo the model-specific segmentation configuration")
             }
             lock.lock()
-            guard !isRetired, !isClosing, !isDead else { lock.unlock(); return }
+            guard generation == expected, !isRetired, !isClosing, !isDead else { lock.unlock(); return }
             isOpen = true
-            sawSessionUpdated = true
+            everStarted = true
             // A working session clears the ladder, so the next drop — which
             // on a long call is a separate incident, not a continuation of
             // this one — retries promptly again.
@@ -1214,31 +1213,22 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             reconnectAttempts = 0
             let recovery = reconnectStartedAt.map { Date().timeIntervalSince($0) }
             reconnectStartedAt = nil
-            // Audio held across the gap goes in front of whatever queued
-            // behind the handshake, so the utterance stays in order.
-            let carried = reconnectBuffer
-            reconnectBuffer.removeAll()
-            reconnectBufferedBytes = 0
-            pendingAudio.insert(contentsOf: carried, at: 0)
-            pendingAudioBytes += carried.reduce(0) { $0 + $1.count }
-            while pendingAudioBytes > Self.reconnectBufferBytes,
-                  !pendingAudio.isEmpty {
-                pendingAudioBytes -= pendingAudio.removeFirst().count
-            }
-            let queued = pendingAudio.count
+            let queued = pendingAudio.chunks.count
+            let waiting = readyContinuations.values
+            readyContinuations.removeAll()
             lock.unlock()
             BridgeLog.socket.notice(
-                "session.updated; flushing \(queued) queued "
-                    + "buffers\(wasReconnect ? " (after reconnect, \(carried.count) carried)" : "")"
+                "session.updated; flushing \(queued) queued buffers\(wasReconnect ? " (after reconnect)" : "")"
             )
             if let recovery {
                 BridgeLog.socket.notice(
                     "[\(self.diagnosticLabel)] recovered in \(String(format: "%.2f", recovery))s"
                 )
             }
-            emit(.sessionReady)
-            resumeReady(true)
-            flushPendingAudio()
+            outboundQueue.async { [weak self] in self?.pumpOutbound() }
+            if isCurrent(expected) { emit(.sessionReady) }
+            let ready = isCurrent(expected)
+            for continuation in waiting { continuation.resume(returning: ready) }
 
         case "conversation.item.input_audio_transcription.delta":
             // q3.8's transcript path: a true delta, unlike the `.text`
@@ -1301,8 +1291,15 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
             emit(.speechStopped)
 
         case "session.finished":
+            if isClosingNow {
+                settleFinish(generation: expected)
+                return
+            }
+            guard lock.withLock({ generation == expected && isOpen && !isDead }) else {
+                markDead(reason: "service closed before session.updated", generation: expected)
+                return
+            }
             emit(.finished)
-            resumeFinish()
             // Unsolicited, this is the service closing a session that went
             // quiet — the exact case where a pause in the conversation
             // otherwise ends the subtitles for good. Only a `finish()` we
@@ -1311,14 +1308,14 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
                 BridgeLog.socket.notice(
                     "service finished the session unprompted; reopening"
                 )
-                markDead(reason: "service closed an idle session")
+                markDead(reason: "service closed an idle session", generation: expected)
             }
 
         case "error":
             let message = (event["error"] as? [String: Any])?["message"] as? String
                 ?? text
             BridgeLog.socket.error("service error: \(message)")
-            handleServiceError(message)
+            handleServiceError(message, generation: expected)
 
         default:
             // An event the parser does not know is indistinguishable from a
@@ -1330,7 +1327,13 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     // MARK: - testing
 
     #if DEBUG
-    func receiveFrameForTesting(_ frame: String) { handle(frame) }
+    func receiveFrameForTesting(_ frame: String, generation: Int? = nil) {
+        let current = generation ?? lock.withLock { self.generation }
+        noteInbound(generation: current)
+        handle(frame, generation: current)
+    }
+
+    var generationForTesting: Int { lock.withLock { generation } }
 
     /// Drives the across-a-drop audio buffer without a socket.
     ///
@@ -1342,37 +1345,30 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// added to fix — the call recovers, and the words spoken during the
     /// recovery are gone.
     func simulateDropForTesting() {
-        lock.lock()
+        beginSocketChange()
         task = nil
         isOpen = false
         isDead = true
-        sawSessionUpdated = false
-        lock.unlock()
+        endSocketChange()
     }
 
     /// The bytes currently held for replay.
     var bufferedBytesForTesting: Int {
         lock.lock(); defer { lock.unlock() }
-        return reconnectBufferedBytes
+        return pendingAudio.bytes
     }
 
     /// The chunks currently held for replay, oldest first.
     var bufferedChunksForTesting: [Data] {
         lock.lock(); defer { lock.unlock() }
-        return reconnectBuffer
+        return Array(pendingAudio.chunks)
     }
 
-    /// Moves the held audio onto the pending queue the way a reopened
-    /// session's `session.updated` does, and reports what is now queued.
+    /// Takes the raw replay queue as if a new session had consumed it.
     func drainBufferForTesting() -> [Data] {
-        lock.lock()
-        let carried = reconnectBuffer
-        reconnectBuffer.removeAll()
-        reconnectBufferedBytes = 0
-        pendingAudio.insert(contentsOf: carried, at: 0)
-        pendingAudioBytes += carried.reduce(0) { $0 + $1.count }
-        let queued = pendingAudio
-        lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        let queued = Array(pendingAudio.chunks)
+        pendingAudio.removeAll()
         return queued
     }
 
@@ -1386,20 +1382,22 @@ nonisolated final class QwenTranslationClient: NSObject, @unchecked Sendable {
     /// Installs an open socket state without opening a network connection, for
     /// deterministic outbound queue tests.
     func installOpenSessionForTesting() {
-        lock.lock()
+        beginSocketChange()
         task = urlSession.webSocketTask(with: URL(string: "wss://example.invalid")!)
         isOpen = true
+        everStarted = true
         isDead = false
         isClosing = false
         isRetired = false
-        sawSessionUpdated = true
+        isReconnecting = false
         generation &+= 1
-        lock.unlock()
+        endSocketChange()
     }
 
     func outboundStateForTesting() -> (pending: Int, inFlight: Bool) {
         outboundQueue.sync {
-            (outboundMessages.count - outboundHead, outboundInFlight)
+            let queued = lock.withLock { pendingAudio.chunks.count }
+            return (queued + (outboundControl == nil ? 0 : 1), inFlightGeneration != nil)
         }
     }
 

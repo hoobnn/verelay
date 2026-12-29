@@ -17,6 +17,7 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
         var connected = false
         var finishCalls = 0
         var sentChunkCount = 0
+        var peak = 0
         var readyWaiters: [CheckedContinuation<Bool, Never>] = []
         var finishWaiters: [CheckedContinuation<Bool, Never>] = []
         var onSendAudio: (@Sendable () -> Void)?
@@ -42,10 +43,22 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
     var isClosed: Bool { state.withLock { $0.closed } }
     var isConnected: Bool { state.withLock { $0.connected } }
     var finishCallCount: Int { state.withLock { $0.finishCalls } }
+    var peak: Int { state.withLock { $0.peak } }
     var sentChunkCount: Int { state.withLock { $0.sentChunkCount } }
 
     func setOnSendAudio(_ handler: (@Sendable () -> Void)?) {
         state.withLock { $0.onSendAudio = handler }
+    }
+
+    /// Hold only the first send on the file worker. This lets the main actor
+    /// cancel at a known point even while instrumenting the full test suite.
+    func pauseFirstSend() -> DispatchSemaphore {
+        let gate = DispatchSemaphore(value: 0)
+        setOnSendAudio { [weak self] in
+            guard self?.sentChunkCount == 1 else { return }
+            if gate.wait(timeout: .now() + 8) != .success { Issue.record("First send was never released") }
+        }
+        return gate
     }
 
     func connect() {
@@ -63,6 +76,7 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
     func sendAudio(_ pcm: Data) {
         let handler = state.withLock { state -> (@Sendable () -> Void)? in
             state.sentChunkCount += 1
+            state.peak = max(state.peak, Int(SilenceGate.peak(of: pcm)))
             return state.onSendAudio
         }
         handler?()
@@ -121,6 +135,11 @@ private nonisolated final class StubFileSession: LiveTranslationSession, @unchec
         for waiter in waiters.1 { waiter.resume(returning: false) }
     }
 
+    func fail(_ message: String) {
+        state.withLock { $0.failed = true }
+        emit(.failed(message))
+    }
+
     func emit(_ event: TranslationEvent) {
         let callback = state.withLock { $0.onEvent }
         callback?(event)
@@ -153,7 +172,7 @@ private func writeTemporaryWAV(seconds: Double) throws -> URL {
     return url
 }
 
-@MainActor
+@MainActor @Suite(.serialized)
 struct DiagnosticsModelTests {
     private func waitUntilMain(
         timeout: Duration = .seconds(3),
@@ -294,6 +313,8 @@ struct DiagnosticsModelTests {
         defer { try? FileManager.default.removeItem(at: wav) }
 
         let session = StubFileSession(autoReady: true, autoFinish: false)
+        let firstSend = session.pauseFirstSend()
+        defer { firstSend.signal() }
         let model = makeSubtitleModel()
         let diagnostics = DiagnosticsModel()
         diagnostics.loadCredentialsForTesting = { _ in
@@ -306,6 +327,8 @@ struct DiagnosticsModelTests {
 
         diagnostics.cancelFileStream()
         let chunksAtCancel = session.sentChunkCount
+        firstSend.signal()
+        #expect(chunksAtCancel == 1)
         #expect(session.isClosed)
         #expect(!diagnostics.isStreamingFile)
 
@@ -384,6 +407,8 @@ struct DiagnosticsModelTests {
         defer { try? FileManager.default.removeItem(at: wav) }
 
         let session = StubFileSession(autoReady: true, autoFinish: false)
+        let firstSend = session.pauseFirstSend()
+        defer { firstSend.signal() }
         let scopeState = Mutex<(active: Bool, releases: Int)>((false, 0))
         let model = makeSubtitleModel()
 
@@ -406,6 +431,8 @@ struct DiagnosticsModelTests {
         try #require(await waitUntil(timeout: .seconds(2)) { session.sentChunkCount >= 1 })
 
         diagnostics = nil
+        firstSend.signal()
+        #expect(session.sentChunkCount == 1)
 
         try #require(await waitUntil(timeout: .seconds(2)) { session.isClosed })
         try #require(await waitUntil(timeout: .seconds(2)) { scopeState.withLock { !$0.active && $0.releases == 1 } })
@@ -679,5 +706,244 @@ struct DiagnosticsModelTests {
         try await Task.sleep(for: .milliseconds(30))
         #expect(!diagnostics.isStreamingFile)
         #expect(!diagnostics.fileLines.contains { $0.text == "concurrent" })
+    }
+}
+
+extension DiagnosticsModelTests {
+    @Test func revisingAFileItemPreservesItsPositionAcrossSpeakersAndStreams() async throws {
+        let file = try writeTemporaryWAV(seconds: 0.05)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let client = StubFileSession()
+        let diagnostics = DiagnosticsModel()
+        diagnostics.loadCredentialsForTesting = { _ in .qwen(.init(apiKey: "k", workspaceID: "test")) }
+        diagnostics.makeSessionForTesting = { _ in client }
+        let first = TranslationEvent.Identity(streamID: "a", itemID: "1")
+        let second = TranslationEvent.Identity(streamID: "a", itemID: "2")
+        let repeated = TranslationEvent.Identity(streamID: "b", itemID: "1")
+        client.setOnSendAudio { [weak client] in
+            client?.emit(.identified(first, .transcriptComplete("一个长句")))
+            client?.emit(.identified(first, .translationComplete("A long")))
+            client?.emit(.identified(second, .translationComplete("Yes.")))
+            client?.emit(.identified(first, .translationComplete("A long sentence.")))
+            client?.emit(.identified(repeated, .translationComplete("Yes.")))
+        }
+        diagnostics.streamFile(at: file, using: makeSubtitleModel())
+        try #require(await waitUntilMain { !diagnostics.isStreamingFile })
+        #expect(diagnostics.fileLines.filter { $0.kind != .status }.map(\.text)
+                == ["一个长句", "A long sentence.", "Yes.", "Yes."])
+    }
+
+    @Test func stoppingDrainsFinalTextAndBoundsAnUnresponsiveProvider() async throws {
+        let model = makeSubtitleModel()
+        model.beginForTesting(scope: .localOnly, preserveTranscript: false)
+        let client = StubFileSession(autoFinish: false)
+        let batch = model.makeLocalEventBatcherForTesting(client: client)
+        let id = TranslationEvent.Identity(streamID: "one", itemID: "last")
+        client.emit(.sessionReady)
+        client.emit(.identified(id, .transcriptComplete("收到")))
+        model.finishAndStop(timeout: .milliseconds(100))
+        #expect(model.isFinishing)
+        let session = model.liveSessionID
+        model.clearEntries()
+        #expect(model.liveSessionID == session)
+        client.emit(.identified(id, .translationComplete("Received.")))
+        try #require(await waitUntilMain { !model.isRunning })
+        #expect(!model.isFinishing)
+        #expect(client.isClosed)
+        #expect(model.history.records.count == 1)
+        #expect(model.history.record(id: session)?.turns.map(\.transcript) == ["收到"])
+        #expect(model.history.record(id: session)?.turns.map(\.translation) == ["Received."])
+        #expect(model.displayedAudioNotice == t("audio.finalizeTimeout"))
+        model.beginForTesting(preserveTranscript: false)
+        #expect(model.displayedAudioNotice == nil)
+        batch.submit(.transcriptComplete("stale"))
+        batch.flush()
+        #expect(model.entryCount == 0)
+        model.stop()
+    }
+
+    @Test func finalizationFailureRemainsVisibleUntilClearingTheBoard() async throws {
+        let model = makeSubtitleModel()
+        model.beginForTesting(preserveTranscript: false)
+        let client = StubFileSession(autoFinish: false)
+        let batch = model.makeLocalEventBatcherForTesting(client: client)
+        batch.submit(.sessionReady)
+        batch.submit(.transcriptComplete("first"))
+        model.finishAndStop()
+        try #require(await waitUntilMain { client.finishCallCount == 1 })
+        client.fail("incomplete transcript")
+        client.close()
+        try #require(await waitUntilMain { !model.isRunning })
+        #expect(model.displayedAudioNotice == "incomplete transcript")
+        model.clearEntries()
+        #expect(model.displayedAudioNotice == nil)
+    }
+
+    @Test func finishingAResponsiveSessionDoesNotWaitForTheDeadline() async throws {
+        let model = makeSubtitleModel()
+        model.beginForTesting(preserveTranscript: false)
+        let client = StubFileSession()
+        let batch = model.makeLocalEventBatcherForTesting(client: client)
+        batch.submit(.sessionReady)
+        batch.submit(.transcriptComplete("done"))
+        model.finishAndStop(timeout: .seconds(20))
+        try #require(await waitUntilMain { !model.isRunning })
+        #expect(client.finishCallCount == 1)
+        #expect(model.history.records.first?.turns.first?.transcript == "done")
+        #expect(model.audioNotice == nil)
+        #expect(model.displayedAudioNotice == nil)
+    }
+
+    @Test func captureTailIsFlushedOnlyOnce() async throws {
+        let session = StubFileSession()
+        let path = SubtitleModel.AudioPath(direction: .local)
+        path.install(client: session)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320))
+        buffer.frameLength = 320
+        buffer.floatChannelData![0].initialize(repeating: 0.25, count: 320)
+        path.enqueue(buffer)
+        path.drainForTesting()
+        #expect(session.sentChunkCount == 0)
+        await path.flushTail()
+        await path.flushTail()
+        #expect(session.sentChunkCount == 1)
+    }
+}
+
+extension DiagnosticsModelTests {
+    @Test(arguments: [SubtitleModel.HoldSource.shortcut, .button, .accessibility])
+    func routeRebuildCannotUploadSpeechWhileTheUserStillHoldsOriginal(source: SubtitleModel.HoldSource) throws {
+        let model = makeSubtitleModel()
+        model.beginForTesting(scope: .localOnly, preserveTranscript: false)
+        model.installLocalPlayerForTesting(TranslationPlayer(manualRendering: true))
+        model.setHoldsOriginal(true, source: source)
+        model.stop(preserveRouteWatcher: true)
+        #expect(model.holdsOriginal)
+        model.beginForTesting(scope: .localOnly, preserveTranscript: true)
+        model.installLocalPlayerForTesting(TranslationPlayer(manualRendering: true))
+        let client = StubFileSession()
+        _ = model.makeLocalEventBatcherForTesting(client: client)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 640))
+        buffer.frameLength = 640
+        buffer.floatChannelData![0].initialize(repeating: 0.25, count: 640)
+        for _ in 0..<3 { model.feedLocalAudioForTesting(buffer) }
+        #expect(client.sentChunkCount > 0)
+        #expect(client.peak == 0)
+        #expect(model.agent.isOriginalHeld && !model.agent.canHandBack)
+        model.setHoldsOriginal(false, source: source)
+        for _ in 0..<3 { model.feedLocalAudioForTesting(buffer) }
+        #expect(client.peak > 0)
+        model.stop()
+        #expect(!model.holdsOriginal && !model.canHoldOriginal)
+    }
+}
+
+extension DiagnosticsModelTests {
+    @Test(arguments: [false, true])
+    func rejectedSessionKeepsThePreviousBoardUnlessNewTextArrived(lateText: Bool) {
+        SubtitleModel.withTemporaryDefaults {
+            let model = SubtitleModel()
+            model.savesHistory = false
+            model.beginForTesting(mode: .transcribe, scope: .remoteOnly, preserveTranscript: false)
+            model.ingestForTesting(.transcriptComplete("previous"), mode: .transcribe, scope: .remoteOnly)
+            model.stop()
+            let previous = model.boardRecord
+            model.savesHistory = true
+            model.beginForTesting(scope: .localOnly, preserveTranscript: false)
+            let newID = model.liveSessionID
+            let client = StubFileSession(autoReady: false)
+            let batch = model.makeLocalEventBatcherForTesting(client: client)
+            client.fail("rejected")
+            if lateText {
+                client.emit(.transcriptComplete("final text"))
+                client.emit(.translationComplete("末句"))
+            }
+            batch.flush()
+            #expect(!model.isRunning && client.isClosed)
+            #expect(model.status == .failed("rejected"))
+            if lateText {
+                #expect(model.liveSessionID == newID)
+                #expect(model.history.record(id: newID)?.turns.map(\.translation) == ["末句"])
+            } else {
+                #expect(model.boardRecord == previous)
+                #expect(model.runningMode == .transcribe && model.runningScope == .remoteOnly)
+                model.clearEntries()
+                #expect(model.history.records.isEmpty)
+            }
+        }
+    }
+}
+
+extension DiagnosticsModelTests {
+    @Test(arguments: [false, true])
+    func aDisconnectBeforeFinishKeepsPartialTextAndReportsOneError(explicitError: Bool) async throws {
+        let file = try writeTemporaryWAV(seconds: 0.5)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let session = StubFileSession()
+        let diagnostics = DiagnosticsModel()
+        diagnostics.loadCredentialsForTesting = { _ in .qwen(.init(apiKey: "k", workspaceID: "test")) }
+        diagnostics.makeSessionForTesting = { _ in session }
+        session.setOnSendAudio { [weak session] in
+            session?.emit(.translationComplete("partial"))
+            if explicitError { session?.fail("connection closed") }
+            else { session?.close() }
+        }
+        diagnostics.streamFile(at: file, using: makeSubtitleModel())
+        try #require(await waitUntilMain { !diagnostics.isStreamingFile })
+        #expect(session.isClosed)
+        #expect(diagnostics.fileLines.filter { $0.kind == .translation }.map(\.text) == ["partial"])
+        let errors = diagnostics.fileLines.filter(\.isError)
+        #expect(errors.count == 1)
+        #expect(errors.first?.text == (explicitError ? t("diagnostics.file.error", "connection closed")
+                                                     : t("diagnostics.file.incomplete")))
+        #expect(!diagnostics.fileLines.contains { $0.text == t("diagnostics.file.finished") })
+    }
+}
+
+extension DiagnosticsModelTests {
+    @Test(arguments: [false, true])
+    func geminiLiveStopWaitsForDelayedWordsAndSkipsEmptySessions(hasInput: Bool) async throws {
+        let sent = LockedBox(0)
+        let server = try await LoopbackWebSocketServer { _, connection in
+            LoopbackWebSocketServer.receiveText(connection) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(connection, json: ["setupComplete": ["sessionId": "stop"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    let count = sent.withLock { $0 += 1; return $0 }
+                    if count == 23 {
+                        LoopbackWebSocketServer.send(connection, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "末句"],
+                                "outputTranscription": ["text": "Final words."],
+                            ],
+                        ])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+        let client = GeminiTranslationClient(config: .init(
+            auth: .developerAPIKey("fixture"), sourceLanguage: "zh", targetLanguage: "en",
+            wantsAudio: false, customURL: server.url, finishDrainMaxSeconds: 3.2
+        ))
+        let model = makeSubtitleModel()
+        model.beginForTesting(scope: .localOnly, preserveTranscript: false)
+        _ = model.makeLocalEventBatcherForTesting(client: client)
+        defer { model.stop() }
+        client.connect()
+        try #require(await client.waitUntilReady(timeout: 5))
+        if hasInput { client.sendAudio(Data(repeating: 16, count: 3200)) }
+        model.finishAndStop()
+        try #require(await waitUntilMain(timeout: .seconds(7)) { !model.isRunning })
+        #expect(model.audioNotice == nil)
+        if hasInput {
+            #expect(sent.current >= 23)
+            #expect(model.history.records.first?.turns.map(\.translation) == ["Final words."])
+        } else {
+            #expect(sent.current == 0)
+            #expect(model.history.records.isEmpty)
+        }
     }
 }

@@ -56,6 +56,239 @@ struct RealtimeAgentIntegrationTests {
 
     private func drain() async { for _ in 0..<100 { await Task.yield() } }
 
+    @Test func freshMutedCallCannotRestoreThePreviousCallOnRebuild() async throws {
+        let session = RealtimeAgentFixture()
+        var model: SubtitleModel!
+        SubtitleModel.withTemporaryDefaults {
+            model = SubtitleModel(agent: CallAgent(services: services(session)))
+            model.agentEnabled = true
+            model.agentBackend = .doubaoRealtime
+            model.myLanguage = "zh"
+            model.theirLanguage = "en"
+            model.localTranslationVolume = 1
+            model.beginForTesting(preserveTranscript: false)
+        }
+        defer { model.stop() }
+        let speech = config().speech
+        await model.beginAgentForTesting(chat: .init(), speech: speech)
+        model.agent.takeOver()
+        model.agent.noteRemote("Old order?")
+        model.agent.noteLocal("Confirm at 4 PM.")
+        model.stop()
+
+        SubtitleModel.withTemporaryDefaults { model.localTranslationVolume = 0 }
+        model.beginForTesting(preserveTranscript: false)
+        await model.beginAgentForTesting(chat: .init(), speech: speech)
+        try #require(model.agent.phase == .off)
+        SubtitleModel.withTemporaryDefaults { model.localTranslationVolume = 1 }
+        model.stop(preserveRouteWatcher: true)
+        model.beginForTesting(preserveTranscript: true)
+        await model.beginAgentForTesting(chat: .init(), speech: speech, resuming: true)
+        session.emit(.ready)
+        await drain()
+        #expect(model.agent.phase == .listening)
+        #expect(session.state.withLock { $0.connected } == 2)
+        #expect(session.state.withLock { $0.contexts }.isEmpty)
+        #expect(session.state.withLock { $0.initialInstructions.last?.contains("Confirm at 4 PM.") } == false)
+    }
+
+    @Test(arguments: [false, true])
+    func routeRestartPreservesUnflushedLocalTakeover(withTranslation: Bool) async throws {
+        let session = RealtimeAgentFixture()
+        let agent = CallAgent(services: services(session))
+        var model: SubtitleModel!
+        SubtitleModel.withTemporaryDefaults {
+            model = SubtitleModel(agent: agent)
+            model.agentEnabled = true
+            model.agentBackend = .doubaoRealtime
+            model.myLanguage = "zh"
+            model.theirLanguage = "en"
+            model.localTranslationVolume = 1
+            model.beginForTesting(preserveTranscript: false)
+        }
+        defer { model.stop() }
+        let speech = config().speech
+        await model.beginAgentForTesting(chat: .init(), speech: speech)
+        session.emit(.ready)
+        await drain()
+        try #require(agent.phase == .listening)
+
+        // A route change can run before the main-actor text batch arrives.
+        let batcher = model.makeLocalEventBatcherForTesting()
+        batcher.submit(.speechStarted)
+        if withTranslation { batcher.submit(.translationComplete("At four PM.")) }
+        model.stop(preserveRouteWatcher: true)
+        model.beginForTesting(preserveTranscript: true)
+        await model.beginAgentForTesting(chat: .init(), speech: speech, resuming: true)
+        #expect(agent.phase == .handedOver)
+        #expect(session.state.withLock { $0.connected } == 1)
+        agent.appendRemoteAudio(Data([1, 2]))
+        #expect(session.state.withLock { $0.audio }.isEmpty)
+        agent.handBack()
+        #expect(session.state.withLock { $0.connected } == 2)
+        if withTranslation {
+            #expect(session.state.withLock { $0.initialInstructions.last?.contains("At four PM.") } == true)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func takingOverAfterRealtimeFailureRequiresExplicitHandback(closed: Bool, rebuild: Bool) async {
+        let session = RealtimeAgentFixture()
+        let agent = CallAgent(services: services(session))
+        defer { agent.end() }
+        agent.begin(config())
+        session.emit(.ready)
+        await drain()
+        let stale = session.onEvent
+        session.emit(closed ? .closed : .failed, text: "disconnected")
+        await drain()
+        guard case .failed = agent.phase else {
+            Issue.record("Expected the lost connection to be visible")
+            return
+        }
+        let failure = agent.phase
+        agent.isOriginalHeld = true
+        agent.noteLocalSpeech()
+        agent.handBack()
+        agent.isOriginalHeld = false
+        agent.noteLocalSpeech()
+        stale?(.init(kind: .ready))
+        await drain()
+        #expect(agent.phase == failure && agent.canHandBack)
+        agent.noteRemote("At three?")
+        agent.noteLocal("At four PM.", utterance: "manual")
+        if rebuild {
+            agent.end()
+            agent.begin(config(), resuming: true)
+            #expect(agent.phase == .handedOver)
+        }
+        agent.appendRemoteAudio(Data([1, 2]))
+        #expect(!agent.isRealtimeConnecting)
+        #expect(session.state.withLock { $0.connected == 1 && $0.audio.isEmpty })
+        agent.handBack()
+        session.emit(.ready)
+        await drain()
+        agent.appendRemoteAudio(Data([3, 4]))
+        #expect(agent.phase == .listening)
+        #expect(session.state.withLock { $0.connected == 2 && $0.audio == Data([3, 4]) })
+        #expect(session.state.withLock { $0.contexts.last?.map(\.text) } == ["At three?", "At four PM."])
+        #expect(session.state.withLock { $0.initialInstructions.last?.contains("At four PM.") } == true)
+    }
+
+    @Test func humanOwnershipSurvivesFailureRebuildAndMutedHandback() async {
+        let session = RealtimeAgentFixture()
+        let agent = CallAgent(services: services(session))
+        defer { agent.end() }
+        agent.begin(config())
+        session.emit(.ready)
+        await drain()
+        let oldCallback = session.onEvent
+        agent.takeOver()
+        oldCallback?(.init(kind: .failed, text: "disconnected"))
+        await drain()
+        agent.noteRemote("At three?")
+        agent.noteLocal("Four.")
+        agent.end()
+        agent.begin(config(), resuming: true)
+        agent.appendRemoteAudio(Data([1, 2]))
+        #expect(agent.phase == .handedOver)
+        #expect(!agent.isRealtimeConnecting)
+        #expect(session.state.withLock { $0.audio }.isEmpty)
+        #expect(session.state.withLock { $0.connected } == 1)
+        agent.isOutputMuted = true
+        #expect(!agent.canHandBack)
+        agent.handBack()
+        #expect(agent.phase == .handedOver)
+        #expect(session.state.withLock { $0.connected } == 1)
+        agent.isOutputMuted = false
+        #expect(agent.canHandBack)
+        agent.handBack()
+        session.emit(.ready)
+        await drain()
+        #expect(session.state.withLock { $0.connected } == 2)
+        #expect(session.state.withLock { $0.contexts.last?.map(\.text) } == ["At three?", "Four."])
+    }
+
+    @Test func lateManualCorrectionsUpdateTheirOriginalPositionsAndFutureInstructions() async {
+        let session = RealtimeAgentFixture()
+        let agent = CallAgent(services: services(session))
+        defer { agent.end() }
+        agent.begin(config())
+        session.emit(.ready)
+        await drain()
+        agent.takeOver()
+        agent.noteRemote("What time?")
+        agent.noteLocal("Originally five.", utterance: "local/1")
+        agent.noteLocalSource("local/2", afterHandBack: false)
+        agent.noteLocalSource("local/3", afterHandBack: false)
+        agent.handBack()
+        agent.noteLocal("Thanks.", utterance: "local/3", afterHandBack: true)
+        agent.noteLocal("Confirm by text.", utterance: "local/2", afterHandBack: true)
+        agent.noteLocal("Four PM.", utterance: "local/1", afterHandBack: true)
+        session.emit(.ready)
+        await drain()
+        #expect(session.state.withLock { $0.contexts.last?.map(\.text) } ==
+                ["What time?", "Four PM.\nConfirm by text.\nThanks."])
+        session.emit(.sourceTranscript, text: "Anything else?", final: true)
+        await drain()
+        agent.noteLocal("Confirm by email.", utterance: "local/2", afterHandBack: true)
+        #expect(agent.historyForTesting.map(\.content) ==
+                ["What time?", "Four PM.", "Confirm by email.", "Thanks.", "Anything else?"])
+        agent.takeOver()
+        agent.handBack()
+        let instructions = session.state.withLock { $0.initialInstructions.last ?? "" }
+        #expect(instructions.contains("Four PM.") && instructions.contains("Confirm by email."))
+        #expect(!instructions.contains("Originally five.") && !instructions.contains("Confirm by text."))
+
+        agent.end()
+        agent.begin(config())
+        agent.takeOver()
+        agent.noteLocal("New call.", utterance: "local/1")
+        #expect(agent.historyForTesting.map(\.content) == ["New call."])
+    }
+
+    @Test func delayedManualAnswerDoesNotConsumeANewerChatQuestion() async throws {
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil)
+        let sent = OSAllocatedUnfairLock(initialState: [ChatCompletionClient.Message]())
+        let agent = CallAgent(services: .init(complete: { messages, _ in
+            sent.withLock { $0 = messages }
+            return "OK."
+        }, synthesize: { _, _, _, _, _ in }))
+        agent.replyDelay = .zero
+        var model: SubtitleModel!
+        SubtitleModel.withTemporaryDefaults {
+            model = SubtitleModel(agent: agent)
+            model.agentEnabled = true
+            model.agentBackend = .chatAndTTS
+            model.myLanguage = "zh"
+            model.theirLanguage = "en"
+            model.localTranslationVolume = 1
+            model.beginForTesting(preserveTranscript: false)
+        }
+        defer { model.stop() }
+        await model.beginAgentForTesting(chat: .init(apiKey: "fixture", model: "fixture"),
+                                         speech: config().speech, player: player)
+        let batch = model.makeLocalEventBatcherForTesting()
+        let id = TranslationEvent.Identity(streamID: "mic", itemID: "seg-1")
+        agent.noteRemote("When?")
+        batch.submit(.identified(id, .speechStarted))
+        batch.submit(.identified(id, .transcriptComplete("四点。")))
+        batch.flush()
+        try #require(agent.phase == .handedOver)
+        agent.handBack()
+        agent.noteRemote("Where?")
+        batch.submit(.identified(id, .translationComplete("Four PM.")))
+        batch.flush()
+        #expect(agent.phase == .listening)
+        #expect(agent.unansweredForTesting == ["Where?"])
+        #expect(agent.historyForTesting.map(\.content) == ["When?", "Four PM."])
+        try #require(await waitUntil { !sent.withLock { $0.isEmpty } })
+        let request = sent.withLock { Array($0.dropFirst()) }
+        #expect(request.map(\.content) == ["When?", "Four PM.", "Where?"])
+        #expect(request.map(\.role) == [.user, .assistant, .user])
+    }
+
     @Test func aFreshModelDefaultsToRealtimeWithItsOwnJupiterVoice() {
         SubtitleModel.withTemporaryDefaults {
             let model = SubtitleModel()

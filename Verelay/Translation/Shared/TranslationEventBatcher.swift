@@ -1,47 +1,73 @@
 import AVFoundation
 import Foundation
+import Synchronization
 
 /// Coalesces socket text deltas into one main-actor delivery per display
 /// frame. Audio bypasses the batch entirely and goes straight to playback.
 nonisolated final class TranslationEventBatcher: @unchecked Sendable {
-    private let queue: DispatchQueue
-    private let deliver: @Sendable ([TranslationEvent]) -> Void
+    private let deliver: @MainActor @Sendable ([TranslationEvent]) -> Void
     private let deliverAudio: @Sendable (Data) -> Void
     private let audioEvent: @Sendable (TranslationEvent) -> Void
-    private var pending: [TranslationEvent] = []
-    private var scheduled = false
+
+    private struct Inbox {
+        var events: [TranslationEvent] = []
+        var deadline: DispatchTime?
+        var closed = false
+    }
+    private let inbox = Mutex(Inbox())
 
     init(
         label: String,
-        deliver: @escaping @Sendable ([TranslationEvent]) -> Void,
+        deliver: @escaping @MainActor @Sendable ([TranslationEvent]) -> Void,
         deliverAudio: @escaping @Sendable (Data) -> Void,
         audioEvent: @escaping @Sendable (TranslationEvent) -> Void = { _ in }
     ) {
-        queue = DispatchQueue(label: label, qos: .userInitiated)
         self.deliver = deliver
         self.deliverAudio = deliverAudio
         self.audioEvent = audioEvent
     }
 
     func submit(_ event: TranslationEvent) {
-        audioEvent(event)
         if case .audio(let data) = event.payload {
+            guard !inbox.withLock({ $0.closed }) else { return }
+            audioEvent(event)
             if case .identified = event { return }
             deliverAudio(data)
             return
         }
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.pending.append(event)
-            if self.isTerminal(event) {
-                self.flush()
-            } else if !self.scheduled {
-                self.scheduled = true
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(16)) {
-                    [weak self] in self?.flush()
-                }
+        // Leave every accepted event in the inbox until the main actor
+        // consumes it. A queued main-actor task must not own a detached batch
+        // that stop() can no longer reach.
+        let (accepted, deadline) = inbox.withLock { box -> (Bool, DispatchTime?) in
+            guard !box.closed else { return (false, nil) }
+            box.events.append(event)
+            let target: DispatchTime = isTerminal(event) ? .now() : .now() + .milliseconds(16)
+            if let pending = box.deadline, pending <= target { return (true, nil) }
+            box.deadline = target
+            return (true, target)
+        }
+        guard accepted else { return }
+        // A synchronous router observation can wait for a player. The final
+        // text must already be available to a concurrent stop before that.
+        audioEvent(event)
+        if let deadline {
+            DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+                self?.flush(ifScheduledFor: deadline)
             }
         }
+    }
+
+    @MainActor
+    func flush(closing: Bool = false, ifScheduledFor deadline: DispatchTime? = nil) {
+        let events = inbox.withLock { box -> [TranslationEvent] in
+            if let deadline, deadline != box.deadline { return [] }
+            if closing { box.closed = true }
+            box.deadline = nil
+            let events = box.events
+            box.events = []
+            return events
+        }
+        if !events.isEmpty { deliver(events) }
     }
 
     private func isTerminal(_ event: TranslationEvent) -> Bool {
@@ -54,13 +80,6 @@ nonisolated final class TranslationEventBatcher: @unchecked Sendable {
         }
     }
 
-    private func flush() {
-        guard !pending.isEmpty else { scheduled = false; return }
-        let batch = pending
-        pending.removeAll(keepingCapacity: true)
-        scheduled = false
-        deliver(batch)
-    }
 }
 
 /// Thread-safe indirection that keeps decoded speech off the main actor.
@@ -72,6 +91,8 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
     private final class Callback: @unchecked Sendable { weak var owner: TranslationPlaybackPath? }
     private let callback: Callback
     private let originalQueue: RealtimeAudioQueue
+    // Read and replaced only on the original-lane worker, in queue order.
+    private weak var originalPlayer: TranslationPlayer?
 
     init() {
         let callback = Callback()
@@ -91,8 +112,8 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
     }
 
     func install(_ player: TranslationPlayer?) {
-        originalQueue.invalidate()
         lock.lock()
+        originalQueue.invalidate { [weak self, weak player] in self?.originalPlayer = player }
         let previous = self.player
         self.player = player
         responseRouter = player.map { ResponseAudioRouter(player: $0) }
@@ -158,13 +179,12 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
 
     func enqueueOriginal(_ buffer: CapturedAudio) { originalQueue.enqueue(buffer) }
 
-    func enqueueOriginal(_ buffer: AVAudioPCMBuffer) { originalQueue.enqueue(buffer) }
+    func enqueueOriginal(_ buffer: AVAudioPCMBuffer, holdsOriginal: Bool = false) {
+        originalQueue.enqueue(buffer, holdsOriginal: holdsOriginal)
+    }
 
     private func playOriginal(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let player = self.player
-        lock.unlock()
-        player?.enqueueStagedOriginal(buffer)
+        originalPlayer?.enqueueStagedOriginal(buffer, holdsOriginal: originalQueue.handlingHoldsOriginal)
     }
 
     func audioEvent(_ event: TranslationEvent, token: Int? = nil) {
@@ -188,6 +208,20 @@ nonisolated final class TranslationPlaybackPath: @unchecked Sendable {
             player?.speechStopped()
         default: break
         }
+    }
+
+    func drainRenderedSpeech() {
+        lock.lock()
+        let player = self.player
+        lock.unlock()
+        player?.drainRenderedSpeech()
+    }
+
+    func confirmRenderedSpeech() {
+        lock.lock()
+        let player = self.player
+        lock.unlock()
+        player?.confirmRenderedSpeech()
     }
 
     func interrupt() {

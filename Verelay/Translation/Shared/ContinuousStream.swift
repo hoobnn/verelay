@@ -143,6 +143,8 @@ nonisolated struct StreamSegmentTracker: Sendable {
     /// A side this heavy (about 15 s of speech) is cut without waiting for
     /// its counterpart; text with no sentence end at all gets twice as long.
     private static let softLimit = 70.0
+    /// A stream of symbols or one unbroken word can have almost zero weight.
+    private static let byteLimit = 4_096
 
     private let sourceLanguage: String
     private let targetLanguage: String?
@@ -155,6 +157,9 @@ nonisolated struct StreamSegmentTracker: Sendable {
     private(set) var isActive = false
     private var sourceText = ""
     private var translationText = ""
+    /// The last card was forced shut while waiting for output. Only a
+    /// translation arriving before the next source or pause can amend it.
+    private var lateTranslation: String?
     private var quietSamples = 0
 
     init(sourceLanguage: String, targetLanguage: String?, streamID: String = "gemini") {
@@ -186,23 +191,37 @@ nonisolated struct StreamSegmentTracker: Sendable {
 
         quietSamples = 0
         isActive = true
+        if input.isEmpty, let previous = lateTranslation,
+           previous.utf8.count + output.utf8.count <= Self.byteLimit {
+            let amended = previous + output
+            lateTranslation = amended
+            return [identified(.translationComplete(Self.trimmed(amended)))]
+        }
+        lateTranslation = nil
         sourceText += input
         translationText += output
-        var events = openIfNeeded()
-        var changedSource = !input.isEmpty, changedTranslation = !output.isEmpty
-        while let cut = nextCut() {
-            let source = String(sourceText[cut.source...])
-            let translation = String(translationText[cut.translation...])
-            sourceText = String(sourceText[..<cut.source])
-            translationText = String(translationText[..<cut.translation])
-            events += closeCard(status: "completed")
-            // Leading space only: the next chunk may rely on the trailing one.
-            sourceText = String(source.drop(while: \.isWhitespace))
-            translationText = String(translation.drop(while: \.isWhitespace))
+        var events: [TranslationEvent] = []
+        var source = Sentences(sourceText)
+        var translation = Sentences(translationText)
+        var split = false
+        while let cut = nextCut(source: source, translation: translation) {
+            sourceText = source.take(through: cut.source)
+            translationText = translation.take(through: cut.translation)
             events += openIfNeeded()
-            changedSource = true
-            changedTranslation = true
+            if cut.sourceLimited, isOpen, source.remaining.isEmpty, translation.remaining.isEmpty,
+               translationText.utf8.count <= Self.byteLimit {
+                lateTranslation = translationText
+            }
+            events += closeCard(status: "completed")
+            split = true
         }
+        if split {
+            sourceText = String(source.remaining)
+            translationText = String(translation.remaining)
+        }
+        events += openIfNeeded()
+        let changedSource = split || !input.isEmpty
+        let changedTranslation = split || !output.isEmpty
         if changedSource, !sourceText.isEmpty {
             events.append(identified(.transcript(Self.trimmed(sourceText))))
         }
@@ -216,6 +235,7 @@ nonisolated struct StreamSegmentTracker: Sendable {
     mutating func closeOpen(status: String) -> [TranslationEvent] {
         quietSamples = 0
         isActive = false
+        lateTranslation = nil
         return closeCard(status: status)
     }
 
@@ -244,38 +264,122 @@ nonisolated struct StreamSegmentTracker: Sendable {
 
     // MARK: - cutting
 
-    private typealias Cut = (source: String.Index, translation: String.Index)
+    /// A single update can contain many complete pairs. Keep indices and
+    /// cumulative speech weights in the original strings so that taking a
+    /// card never copies or rescans the remaining sentences.
+    private struct Sentences {
+        typealias End = (index: String.Index, weight: Double)
+        private(set) var remaining: Substring
+        private(set) var ends: ArraySlice<End>
+        private(set) var consumed = 0.0
+        private let total: Double
+
+        init(_ text: String) {
+            var previous = text.startIndex
+            var weight = 0.0
+            let boundaries: [End] = SentenceBoundary.ends(in: text).map { index in
+                weight += SentenceBoundary.weight(of: text[previous..<index])
+                previous = index
+                return (index, weight)
+            }
+            ends = boundaries[...]
+            remaining = text[...]
+            total = weight + SentenceBoundary.weight(of: text[previous...])
+        }
+
+        mutating func take(through proposed: String.Index) -> String {
+            let index = limitedEnd(through: proposed)
+            let piece = String(remaining[..<index])
+            var previous = remaining.startIndex
+            while let first = ends.first, first.index <= index {
+                consumed = first.weight
+                previous = first.index
+                ends.removeFirst()
+            }
+            if previous < index {
+                consumed += SentenceBoundary.weight(of: remaining[previous..<index])
+            }
+            // Keep trailing whitespace, as the next update can rely on it.
+            remaining = remaining[index...].drop(while: \.isWhitespace)
+            return piece
+        }
+
+        /// A whole backlog can arrive in a single update. Bound both sides
+        /// even for a matched pair, without breaking a composed character.
+        private func limitedEnd(through proposed: String.Index) -> String.Index {
+            let piece = remaining[..<proposed]
+            guard piece.utf8.count > byteLimit else { return proposed }
+            let limit = piece.utf8.index(piece.startIndex, offsetBy: byteLimit)
+            var end = piece.startIndex
+            var separator: String.Index?
+            while end < limit {
+                let next = piece.index(after: end)
+                guard next <= limit else { break }
+                if Self.isSeparator(piece[end]) { separator = next }
+                end = next
+            }
+            // A single grapheme may itself exceed the limit. Always advance.
+            return separator ?? (end > piece.startIndex ? end : piece.index(after: end))
+        }
+
+        private static func isSeparator(_ character: Character) -> Bool {
+            character.isWhitespace || "，、；,;".contains(character)
+        }
+
+        /// Cut the source even when a translation is missing or has stalled.
+        var sourceLimit: String.Index? {
+            if let last = ends.last, remaining.utf8.count >= byteLimit || total - consumed >= softLimit {
+                let boundary = ends.first {
+                    $0.weight - consumed >= softLimit || remaining[..<$0.index].utf8.count >= byteLimit
+                }
+                return boundary?.index ?? last.index
+            }
+            return forcedEnd
+        }
+
+        /// With no sentence end, allow twice as much speech and prefer the
+        /// last word boundary. The byte cap also covers single words or symbols.
+        var forcedEnd: String.Index? {
+            guard remaining.utf8.count >= byteLimit || total - consumed >= softLimit * 2 else { return nil }
+            guard remaining.utf8.count <= byteLimit,
+                  let space = remaining.dropLast().lastIndex(where: Self.isSeparator)
+            else { return remaining.endIndex }
+            return remaining.index(after: space)
+        }
+    }
 
     /// Where the open card should end, or nil to keep it open.
-    private func nextCut() -> Cut? {
-        let sourceEnds = SentenceBoundary.ends(in: sourceText)
+    private func nextCut(
+        source: Sentences, translation: Sentences
+    ) -> (source: String.Index, translation: String.Index, sourceLimited: Bool)? {
         guard targetLanguage != nil else {
-            let end = sourceEnds.first ?? Self.forcedEnd(in: sourceText)
-            return end.map { ($0, translationText.startIndex) }
+            let end = source.ends.first?.index ?? source.forcedEnd
+            return end.map { ($0, translation.remaining.startIndex, false) }
         }
-        guard !translationText.isEmpty else {
-            // Speech already in the target language is not translated. Until
-            // that much has gone by, the translation may just be late.
-            guard SentenceBoundary.weight(of: sourceText) >= Self.softLimit,
-                  let end = sourceEnds.last ?? Self.forcedEnd(in: sourceText) else { return nil }
-            return (end, translationText.startIndex)
+        guard !translation.remaining.isEmpty else {
+            return source.sourceLimit.map { ($0, translation.remaining.startIndex, true) }
         }
 
-        for translationEnd in SentenceBoundary.ends(in: translationText) {
-            let said = SentenceBoundary.weight(of: translationText[..<translationEnd])
-            let candidates = sourceEnds.map { end in
-                (end: end, imbalance: Self.imbalance(SentenceBoundary.weight(of: sourceText[..<end]), said))
-            }
+        for translated in translation.ends {
+            let said = translated.weight - translation.consumed
             // The first fair match, not the best: a short sentence after it
             // often evens out the count without belonging here.
-            let match = candidates.first { $0.imbalance <= Self.fairImbalance }
-                ?? candidates.min { $0.imbalance < $1.imbalance }
-            if let match, match.imbalance <= Self.maximumImbalance { return (match.end, translationEnd) }
-            // No fair match, and neither side is likely to produce one.
-            if said >= Self.softLimit { return (match?.end ?? sourceText.endIndex, translationEnd) }
+            var bestEnd: String.Index?
+            var best = Double.infinity
+            for spoken in source.ends {
+                let weight = spoken.weight - source.consumed
+                let imbalance = Self.imbalance(weight, said)
+                if imbalance <= Self.fairImbalance { return (spoken.index, translated.index, false) }
+                if imbalance < best { best = imbalance; bestEnd = spoken.index }
+                if weight >= said { break }
+            }
+            if let bestEnd, best <= Self.maximumImbalance { return (bestEnd, translated.index, false) }
+            if said >= Self.softLimit { return (bestEnd ?? source.remaining.endIndex, translated.index, false) }
         }
-        guard let end = Self.forcedEnd(in: translationText) else { return nil }
-        return (sourceEnds.last ?? sourceText.endIndex, end)
+        if let end = translation.forcedEnd {
+            return (source.ends.last?.index ?? source.remaining.endIndex, end, false)
+        }
+        return source.sourceLimit.map { ($0, translation.remaining.endIndex, true) }
     }
 
     /// How many times heavier one side is; the constant keeps two-word
@@ -283,15 +387,6 @@ nonisolated struct StreamSegmentTracker: Sendable {
     private static func imbalance(_ first: Double, _ second: Double) -> Double {
         let ratio = (first + 2) / (second + 2)
         return max(ratio, 1 / ratio)
-    }
-
-    /// For text that never ends a sentence: its last word boundary, once it
-    /// is twice the soft limit.
-    private static func forcedEnd(in text: String) -> String.Index? {
-        guard SentenceBoundary.weight(of: text) >= softLimit * 2 else { return nil }
-        guard let space = text.dropLast().lastIndex(where: { $0.isWhitespace || "，、；,;".contains($0) })
-        else { return text.endIndex }
-        return text.index(after: space)
     }
 
     private static func trimmed(_ text: String) -> String {

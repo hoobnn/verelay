@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 
 /// The capture → resample → socket hop, which is the one part of the subtitle
 /// pipeline that never touches the main actor.
@@ -26,7 +27,9 @@ extension SubtitleModel {
         /// client, but the recording carries on under the same session.
         private var recorder: SessionRecorder?
         /// While set the service hears silence instead of this side.
-        private var withholdsSpeech = false
+        private let withholding = Atomic<Bool>(false)
+        var withholdsSpeech: Bool { withholding.load(ordering: .acquiring) }
+        private var previousHold = false
         private let queue: RealtimeAudioQueue
         private let callback: Callback
 
@@ -59,8 +62,7 @@ extension SubtitleModel {
             gatesMicrophone: Bool = false,
             hangoverSeconds: Double = 3
         ) {
-            queue.invalidate()
-            queue.perform { [weak self] in
+            queue.invalidate { [weak self] in
                 guard let self else { return }
                 self.client = client
                 self.staged.removeAll(keepingCapacity: true)
@@ -73,6 +75,16 @@ extension SubtitleModel {
             }
         }
 
+        /// Called only after capture has stopped. Preserve the last partial
+        /// 40 ms of speech and respect the same silence gate as full chunks.
+        func flushTail() async {
+            await queue.drainAccepted { [self] in
+                if let client, !staged.isEmpty {
+                    stage(Data(count: Self.chunkBytes - staged.count), to: client)
+                }
+            }
+        }
+
         /// Starts or, with nil, stops handing converted audio to `recorder`.
         func record(into recorder: SessionRecorder?) {
             queue.perform { [weak self] in self?.recorder = recorder }
@@ -82,7 +94,7 @@ extension SubtitleModel {
         /// sentence before it and never translates what is said meanwhile.
         /// The recording still gets the real audio.
         func withholdSpeech(_ withholds: Bool) {
-            queue.perform { [weak self] in self?.withholdsSpeech = withholds }
+            withholding.store(withholds, ordering: .releasing)
         }
 
         /// Realtime conversational VAD needs the quiet spans as well as speech.
@@ -102,21 +114,24 @@ extension SubtitleModel {
             }
         }
 
-        func enqueue(_ buffer: CapturedAudio) { queue.enqueue(buffer) }
+        func enqueue(_ buffer: CapturedAudio) { queue.enqueue(buffer, holdsOriginal: withholdsSpeech) }
 
-        func enqueue(_ buffer: AVAudioPCMBuffer) { queue.enqueue(buffer) }
+        func enqueue(_ buffer: AVAudioPCMBuffer, holdsOriginal: Bool? = nil) {
+            queue.enqueue(buffer, holdsOriginal: holdsOriginal ?? withholdsSpeech)
+        }
 
         #if DEBUG
         /// Returns once everything enqueued so far has been processed.
         func drainForTesting() {
-            let done = DispatchSemaphore(value: 0)
-            queue.perform { done.signal() }
-            done.wait()
+            queue.drainForTesting()
         }
         #endif
 
         private func process(_ buffer: AVAudioPCMBuffer) {
-            if resampler == nil || sourceFormat != buffer.format {
+            let held = queue.handlingHoldsOriginal
+            // Do not carry the resampling filter's tail across a hold boundary.
+            if held != previousHold || resampler == nil || sourceFormat != buffer.format {
+                previousHold = held
                 sourceFormat = buffer.format
                 resampler = try? Resampler(sourceFormat: buffer.format)
                 if resampler == nil { BridgeLog.audio.error("resampler could not be built") }
@@ -136,7 +151,7 @@ extension SubtitleModel {
             pcmObserver?(pcm)
             guard let client else { return }
             report(sent: pcm)
-            stage(withholdsSpeech ? Data(count: pcm.count) : pcm, to: client)
+            stage(held ? Data(count: pcm.count) : pcm, to: client)
         }
 
         /// Regroups the converted PCM into `Self.chunkBytes` chunks and passes

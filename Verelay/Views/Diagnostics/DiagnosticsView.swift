@@ -9,6 +9,17 @@ struct DiagnosticsView: View {
     @State private var isPickingFile = false
     @State private var acceptsFileResult = false
 
+    private struct MeterSelection: Equatable {
+        let source: String
+        let input: String
+        let sessionOwnsInput: Bool
+    }
+
+    private var meterSelection: MeterSelection {
+        MeterSelection(source: model.sourceBundleID, input: model.inputDeviceUID,
+                       sessionOwnsInput: model.isRunning && model.runningScope.captures(.local))
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
@@ -36,10 +47,10 @@ struct DiagnosticsView: View {
             diagnostics.stopMetering()
             diagnostics.cancelFileStream()
         }
-        // A session started or stopped while the panel is open: hand the
-        // microphone over, or take it back.
-        .onChange(of: model.isRunning && model.runningScope.captures(.local)) { _, owns in
-            diagnostics.setSessionOwnsInput(owns)
+        .onChange(of: meterSelection) { _, selection in
+            diagnostics.updateMetering(sourceBundleID: selection.source,
+                                       inputDeviceUID: selection.input,
+                                       sessionOwnsInput: selection.sessionOwnsInput)
         }
         .fileImporter(
             isPresented: $isPickingFile,
@@ -76,18 +87,21 @@ struct DiagnosticsView: View {
         Card(t("diagnostics.levels.title"),
              subtitle: t("diagnostics.levels.note")) {
             LevelMeters(diagnostics: diagnostics)
+            if diagnostics.missingMeterInput {
+                Label(t("diagnostics.levels.inputMissing"), systemImage: "mic.slash")
+                    .foregroundStyle(Theme.pending)
+                    .font(.App.caption)
+            }
 
             Button(role: diagnostics.isMetering ? .destructive : nil) {
                 if diagnostics.isMetering {
                     diagnostics.stopMetering()
                 } else {
+                    let selection = meterSelection
                     diagnostics.startMetering(
-                        sourceBundleID: model.sourceBundleID,
-                        inputDevice: AudioInputDevice.named(uid: model.inputDeviceUID),
-                        // A running session already holds the microphone; the
-                        // meter shows the downlink only until it lets go.
-                        sessionOwnsInput: model.isRunning
-                            && model.runningScope.captures(.local)
+                        sourceBundleID: selection.source,
+                        inputDeviceUID: selection.input,
+                        sessionOwnsInput: selection.sessionOwnsInput
                     )
                 }
             } label: {
@@ -124,8 +138,7 @@ struct DiagnosticsView: View {
 
             if !diagnostics.fileLines.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(diagnostics.fileLines.enumerated()), id: \.offset) {
-                        _, line in
+                    ForEach(diagnostics.fileLines) { line in
                         Text(line.display)
                             .font(.App.body)
                             .foregroundStyle(line.isError ? Color.red : .primary)

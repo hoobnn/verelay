@@ -119,20 +119,20 @@ struct EmptyState: View {
         }
     }
 
+    var idleMessageKey: String {
+        switch (scope, mode) {
+        case (.both, .translate): "empty.idle.message"
+        case (.both, .transcribe): "empty.idle.message.transcribe"
+        case (.localOnly, .translate): "empty.idle.message.localOnly"
+        case (.localOnly, .transcribe): "empty.idle.message.localOnly.transcribe"
+        case (.remoteOnly, .translate): "empty.idle.message.remoteOnly"
+        case (.remoteOnly, .transcribe): "empty.idle.message.remoteOnly.transcribe"
+        }
+    }
+
     private var message: String {
         switch status {
-        case .idle:
-            // Capturing our own side alone involves no call, so the usual
-            // "answer your iPhone" instruction would be wrong rather than
-            // merely incomplete.
-            if scope == .localOnly {
-                return mode == .transcribe
-                    ? t("empty.idle.message.localOnly.transcribe")
-                    : t("empty.idle.message.localOnly")
-            }
-            return mode == .transcribe
-                ? t("empty.idle.message.transcribe")
-                : t("empty.idle.message")
+        case .idle: return t(idleMessageKey)
         case .connecting: return t("empty.connecting.message")
         case .waitingForCall: return t("empty.waitingForCall.message")
         case .running: return t("empty.running.message")

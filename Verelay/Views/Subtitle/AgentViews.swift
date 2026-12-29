@@ -20,7 +20,8 @@ struct AgentButton: View {
             } else if agent.phase == .handedOver || isFailed {
                 Button(t("agent.handBack"), systemImage: "sparkles") { agent.handBack() }
                     .buttonStyle(.glass)
-                    .help(t("agent.handBack.help"))
+                    .disabled(!agent.canHandBack)
+                    .help(t(agent.isOutputMuted ? "agent.outputMuted" : "agent.handBack.help"))
                     .transition(.opacity)
             }
             Button {
@@ -470,16 +471,15 @@ struct AgentSettings: View {
         chat.baseURL = chat.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         chat.apiKey = chat.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         chat.model = chat.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        var speech = speech
-        speech.cloneSpeakerID = speech.cloneSpeakerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cloneSpeakerID = speech.cloneSpeakerID.trimmingCharacters(in: .whitespacesAndNewlines)
         isBusy = true
         Task {
             defer { isBusy = false }
-            saveResult = await Task.detached(priority: .userInitiated) {
+            saveResult = await Task.detached(priority: .userInitiated) { [chat, cloneSpeakerID] in
                 // The Doubao item is shared with the credentials tab; only
                 // the trained voice is edited here.
                 var stored = CredentialStore.loadDoubao()
-                stored.cloneSpeakerID = speech.cloneSpeakerID
+                stored.cloneSpeakerID = cloneSpeakerID
                 return CredentialStore.saveAgent(chat) && CredentialStore.saveDoubao(stored)
             }.value
         }

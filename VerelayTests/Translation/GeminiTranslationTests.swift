@@ -690,6 +690,73 @@ struct GeminiAudioAndSegmentationTests {
         ])
     }
 
+    @Test(arguments: ["", "好。", "好"])
+    func aMissingOrStalledTranslationStillBoundsSourceCards(output: String) {
+        let line = "This is a long sentence left unprocessed in the running translation."
+        let result = cards((0..<30).map { (line + " ", $0 == 0 ? output : nil) })
+        #expect(result.count > 1)
+        #expect(result.map { $0[0] }.joined(separator: " ") == Array(repeating: line, count: 30).joined(separator: " "))
+        #expect(result.map { $0[1] }.joined() == output)
+        #expect(result.allSatisfy { $0[0].utf8.count <= 5 * (line.utf8.count + 1) })
+    }
+
+    @Test(arguments: ["", "好。"])
+    func aBacklogWithNoMatchingTranslationIsSplitWithinTheUpdate(output: String) {
+        let line = "This is a long sentence left unprocessed in the running translation. "
+        let backlog = String(repeating: line, count: 600)
+        let result = cards([(backlog, output)] + Array(repeating: (line, nil), count: 5))
+        #expect(result.map { $0[0] }.joined(separator: " ") + " " == backlog + String(repeating: line, count: 5))
+        #expect(result.map { $0[1] }.joined() == output)
+        #expect(result.allSatisfy { $0[0].utf8.count <= 5 * line.utf8.count })
+    }
+
+    @Test(arguments: ["x", "表", "👩🏽‍💻"])
+    func aSingleOversizedUpdatePreservesCharactersOnBothSides(symbol: String) {
+        let text = String(repeating: symbol, count: 9_001)
+        let result = cards([(text + ".", text + "。")])
+        #expect(result.allSatisfy { $0.allSatisfy { $0.utf8.count <= 4_096 } })
+        #expect(result.map { $0[0] }.joined() == text + ".")
+        #expect(result.map { $0[1] }.joined() == text + "。")
+        #expect(result.dropLast().allSatisfy { $0[0].last == symbol.first && $0[1].last == symbol.first })
+    }
+
+    @Test(arguments: ["x", "🌀"])
+    func unbrokenLowWeightInputDoesNotGrowForever(symbol: String) {
+        let chunk = String(repeating: symbol, count: 512)
+        let result = cards(Array(repeating: (chunk, nil), count: 12))
+        #expect(result.count > 1)
+        #expect(result.allSatisfy { $0[0].utf8.count <= 4_096 })
+        #expect(result.map { $0[0] }.joined() == String(repeating: chunk, count: 12))
+    }
+
+    @Test func aLateTranslationAmendsOnlyTheLastForcedCardUntilTheNextSource() throws {
+        var stream = StreamSegmentTracker(sourceLanguage: "en", targetLanguage: "zh")
+        let source = String(repeating: "word ", count: 50) + "end."
+        let first = stream.accept(inputText: source, outputText: "好", hadVoiceAudio: false, sampleCount: 0)
+        #expect(first.contains { if case .transcriptComplete(source) = $0.payload { true } else { false } })
+        let amendment = stream.accept(inputText: nil, outputText: "的。", hadVoiceAudio: false, sampleCount: 0)
+        try #require(amendment.count == 1)
+        guard case .identified(let id, .translationComplete("好的。")) = amendment[0] else {
+            Issue.record("A delayed translation must amend the original card")
+            return
+        }
+        #expect(id.itemID == "seg-1")
+        let next = stream.accept(inputText: "Thank you.", outputText: "谢谢。", hadVoiceAudio: false, sampleCount: 0)
+        #expect(next.contains {
+            if case .identified(let id, .translationComplete("谢谢。")) = $0 { id.itemID == "seg-2" } else { false }
+        })
+    }
+
+    @Test func aLargeBurstOfAlignedPairsPreservesEveryBoundaryAndTail() {
+        let source = (0..<150).map { "This is sentence \($0)." }
+        let target = (0..<150).map { "这是第\($0)句。" }
+        let result = cards([
+            (source.joined(separator: " ") + " And one", target.joined() + "还有"),
+            (" more.", "一句。"),
+        ])
+        #expect(result == zip(source, target).map { [$0, $1] } + [["And one more.", "还有一句。"]])
+    }
+
     @Test func aClosedSentenceStillCountsAsActiveUntilQuiet() {
         var tracker = StreamSegmentTracker(sourceLanguage: "zh", targetLanguage: "en")
         _ = tracker.accept(inputText: "可以。", outputText: "Sure.", hadVoiceAudio: true, sampleCount: 6_000)
@@ -1065,6 +1132,40 @@ struct GeminiIntegrationTests {
         #expect(connectionCount.current == 2)
     }
 
+    @Test func concurrentFinishesShareOneSilenceDrain() async throws {
+        let audioCount = LockedBox(0)
+        let server = try await LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "drain"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    audioCount.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { server.stop() }
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(config: .init(
+            auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+            wantsAudio: true, customURL: server.url, finishDrainMaxSeconds: 0.3
+        ))
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed: terminal.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        client.connect()
+        try #require(await client.waitUntilReady(timeout: 5))
+        async let first: Void = client.finish()
+        async let second: Void = client.finish()
+        _ = await (first, second)
+        #expect(terminal.current == ["finished"])
+        #expect(audioCount.current == 3)
+    }
+
     /// Fails if `finish()` emits `.finished` after a mid-stream disconnect
     /// before a reconnected session is ready, which would make replay scripts
     /// and Diagnostics report false success.
@@ -1332,6 +1433,44 @@ struct GeminiIntegrationTests {
         #expect(silentAttempts.current >= 2)
     }
 
+    @Test func stalledRecoveryWithUnsentAudioHasABoundedDeadline() async throws {
+        let opens = LockedBox(0)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    opens.withLock { $0 += 1 }
+                    if index == 0 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "s1"]])
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError),
+                                                  reason: "Transient drop")
+                }
+            }
+        }
+        defer { server.stop() }
+        let failures = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(config: .init(
+            auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+            wantsAudio: true, customURL: server.url, handshakeTimeout: 0.8, dormantAfter: 0.5
+        ), diagnosticLabel: "local")
+        defer { client.close() }
+        client.onEvent = { event in
+            if case .failed(let message) = event.payload { failures.withLock { $0.append(message) } }
+        }
+        client.connect()
+        try #require(await client.waitUntilReady(timeout: 3))
+        client.sendAudio(Data(count: 1_280))
+        try #require(await waitUntil { opens.current == 2 })
+        // The final utterance waits for confirmation longer than the idle
+        // threshold. There will be no subsequent audio to wake a dormant client.
+        client.sendAudio(Data(count: 3_200))
+        try #require(await waitUntil(timeout: .seconds(8)) { !failures.current.isEmpty })
+        #expect(opens.current == 4 && failures.current.count == 1 && client.isFailed)
+        #expect(failures.current.first?.contains("[local]") == true)
+        #expect(failures.current.first?.contains("100 ms") == true)
+    }
+
     /// Fails if WS 1011 carrying a quota message is treated as transient and
     /// loops reconnects instead of failing fast.
     @Test func close1011WithQuotaMessageFailsFast() async throws {
@@ -1419,9 +1558,11 @@ struct GeminiIntegrationTests {
             }
         }
         client.connect()
-        #expect(await waitUntil(timeout: .seconds(5)) { attempts.current >= 1 })
-        // earlyRetryLimit = 3 retries -> 4 total OAuth attempts within ~2 s, then `.failed`.
-        #expect(await waitUntil(timeout: .seconds(5)) { !failures.current.isEmpty && client.isFailed })
+        // Wait on the handshake's actual terminal state, including the
+        // localized failure delivered after three retries.
+        #expect(await client.waitUntilReady(timeout: 15) == false)
+        #expect(client.isFailed)
+        #expect(failures.current.count == 1)
         #expect(attempts.current == 4)
     }
 

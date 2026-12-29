@@ -37,10 +37,17 @@ struct EchoCancellationTests {
     /// A headset's crosstalk at −20 dB: gone from the result, whatever the
     /// two devices' rates and however their clocks differ, while the user's
     /// own voice over it stays.
-    @Test(arguments: [
+    /// Synthesize one six-second signal at a time. Running every rate and
+    /// drift combination together can starve the live loopback tests of CPU.
+    @Test(.serialized, arguments: [
         (render: 48_000.0, capture: 48_000.0, drift: 0.0),
         (render: 44_100.0, capture: 48_000.0, drift: 0.000_12),
         (render: 48_000.0, capture: 16_000.0, drift: -0.000_12),
+        (render: 48_000.0, capture: 11_025.0, drift: 0.0),
+        (render: 22_050.0, capture: 48_000.0, drift: 0.0),
+        (render: 48_000.0, capture: 22_050.0, drift: 0.0),
+        (render: 48_000.0, capture: 48_000.0, drift: 0.0025),
+        (render: 48_000.0, capture: 48_000.0, drift: -0.0025),
     ])
     func removesPlaybackAndKeepsTheUser(render: Double, capture: Double, drift: Double) throws {
         let far = Voice(seed: 1, gain: 0.5), near = Voice(seed: 7, gain: 0.3)
@@ -81,7 +88,8 @@ struct EchoCancellationTests {
                 cleaned += UnsafeBufferPointer(start: output.floatChannelData![0], count: Int(output.frameLength))
             }
         }
-        #expect(captured.count - cleaned.count < Int(capture / 100))
+        #expect(!canceller.failed)
+        #expect(captured.count - cleaned.count < Int((capture / 100).rounded()))
 
         func level(_ samples: [Float], _ from: Double, _ to: Double) -> Double {
             let range = samples[Int(from * capture)..<Int(to * capture)]
@@ -95,7 +103,7 @@ struct EchoCancellationTests {
         let path = MicrophonePath()
         let heard = Mutex<[Float]>([])
         let done = DispatchSemaphore(value: 0)
-        path.install(reference: nil) { buffer in
+        path.install(reference: nil) { buffer, _ in
             heard.withLock { $0 += UnsafeBufferPointer(
                 start: buffer.floatChannelData![0], count: Int(buffer.frameLength)) }
             done.signal()
@@ -111,7 +119,7 @@ struct EchoCancellationTests {
         let path = MicrophonePath()
         let reports = Mutex(0)
         let done = DispatchSemaphore(value: 0)
-        path.install(reference: nil, onClipping: { reports.withLock { $0 += 1 } }) { _ in done.signal() }
+        path.install(reference: nil, onClipping: { reports.withLock { $0 += 1 } }) { _, _ in done.signal() }
         for index in 0..<50 {
             try enqueue([Float](repeating: 1, count: 480), into: path)
             try #require(done.wait(timeout: .now() + 5) == .success)
@@ -121,13 +129,140 @@ struct EchoCancellationTests {
         path.stop()
     }
 
-    private func enqueue(_ samples: [Float], into path: MicrophonePath) throws {
+    @Test func holdEdgesSurviveEchoCancellationBlockBoundaries() throws {
+        let path = MicrophonePath()
+        let lengths = Mutex<[Int]>([])
+        let done = DispatchSemaphore(value: 0)
+        path.install(reference: PlaybackReference(sampleRate: 48_000, channelCount: 2)) { buffer, held in
+            lengths.withLock { $0.append((held ? -1 : 1) * Int(buffer.frameLength)) }
+            done.signal()
+        }
+        defer { path.stop() }
+        // The first AEC block includes audio from both sides of three edges.
+        for size in [120, -48, 64, -248, -480, 480] {
+            try enqueue([Float](repeating: 0.2, count: abs(size)), into: path, held: size < 0)
+        }
+        for _ in 0..<6 { try #require(done.wait(timeout: .now() + 3) == .success) }
+        #expect(lengths.withLock { $0 } == [120, -48, 64, -248, -480, 480])
+    }
+
+    @Test(arguments: [false, true])
+    func bothHoldEdgesBlockTheAPMFilterTailOnlyWhenEnabled(cancelsEcho: Bool) throws {
+        let path = MicrophonePath()
+        let results = Mutex<[(Bool, Float)]>([])
+        let done = DispatchSemaphore(value: 0)
+        let reference = cancelsEcho ? PlaybackReference(sampleRate: 48_000, channelCount: 2) : nil
+        path.install(reference: reference) { buffer, held in
+            let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+            let peak = samples.reduce(Float.zero) { max($0, abs($1)) }
+            results.withLock { $0.append((held, peak)) }
+            done.signal()
+        }
+        defer { path.stop() }
+        // A 10 ms switch back and forth restarts the tail guard on each
+        // edge. Sustained speech resumes after three complete AEC frames.
+        let blocks = [false, false, false, false, true, false, true, true, true, true,
+                      false, false, false, false]
+        let step = 10 * Double.pi / 480
+        let tone = (0..<480).map { Float(0.5 * cos(step * Double($0))) }
+        for held in blocks {
+            try enqueue(tone, into: path, held: held)
+            try #require(done.wait(timeout: .now() + 3) == .success)
+        }
+        let samples = results.withLock { $0 }
+        #expect(samples.map { $0.0 } == blocks)
+        for (index, result) in samples.enumerated() {
+            if cancelsEcho && ((4...8).contains(index) || (10...12).contains(index)) {
+                #expect(result.1 == 0)
+            } else {
+                #expect(result.1 > 0.01)
+            }
+        }
+    }
+
+    @Test func reinstallDropsPendingSamplesAndHoldState() throws {
+        let path = MicrophonePath()
+        let lengths = Mutex<[Int]>([])
+        let done = DispatchSemaphore(value: 0)
+        let reference = PlaybackReference(sampleRate: 48_000, channelCount: 2)
+        let receive: MicrophonePath.Output = { buffer, held in
+            lengths.withLock { $0.append((held ? -1 : 1) * Int(buffer.frameLength)) }
+            done.signal()
+        }
+        defer { path.stop() }
+        path.install(reference: reference, output: receive)
+        // 120 held frames remain queued in the old canceller.
+        try enqueue([Float](repeating: 0.2, count: 600), into: path, held: true)
+        try #require(done.wait(timeout: .now() + 3) == .success)
+        path.stop()
+        path.install(reference: reference, output: receive)
+        try enqueue([Float](repeating: 0, count: 480), into: path, held: false)
+        try #require(done.wait(timeout: .now() + 3) == .success)
+        #expect(lengths.withLock { $0 } == [-480, 480])
+    }
+
+    @Test(arguments: [false, true])
+    func finishDrainsPartialBlocksUnderTheirCapturedHoldState(cancelsEcho: Bool) async throws {
+        let path = MicrophonePath()
+        let lengths = Mutex<[Int]>([])
+        let reference = cancelsEcho ? PlaybackReference(sampleRate: 48_000, channelCount: 2) : nil
+        let receive: MicrophonePath.Output = { buffer, held in
+            lengths.withLock { $0.append((held ? -1 : 1) * Int(buffer.frameLength)) }
+        }
+        path.install(reference: reference, output: receive)
+        // The last 201 frames contain two edges and need padding for APM.
+        // Do not wait for the dispatch source to deliver the callbacks.
+        for size in [480, -113, 33, -55] {
+            try enqueue([Float](repeating: 0.2, count: abs(size)), into: path, held: size < 0)
+        }
+        await path.finish()
+        #expect(lengths.withLock { $0 } == [480, -113, 33, -55])
+        try enqueue([Float](repeating: 0.9, count: 480), into: path)
+        await path.finish()
+        #expect(lengths.withLock { $0 } == [480, -113, 33, -55])
+        path.install(reference: reference, output: receive)
+        try enqueue([Float](repeating: 0.3, count: 117), into: path, sampleRate: 22_050)
+        await path.finish()
+        #expect(lengths.withLock { $0 } == [480, -113, 33, -55, 117])
+    }
+
+    @Test func immediateStopDoesNotFlushAnAbortedAECBlock() async throws {
+        let path = MicrophonePath()
+        path.install(reference: PlaybackReference(sampleRate: 48_000, channelCount: 2)) { _, _ in
+            Issue.record("Aborted microphone input reached the consumer")
+        }
+        try enqueue([Float](repeating: 0.4, count: 120), into: path, held: true)
+        path.stop()
+        await path.finish()
+    }
+
+    @Test func unsupportedEchoFormatNotifiesOnceAndKeepsAudio() throws {
+        let path = MicrophonePath()
+        let reports = Mutex(0), frames = Mutex(0)
+        let done = DispatchSemaphore(value: 0)
+        path.install(reference: PlaybackReference(sampleRate: 48_000, channelCount: 2),
+                     onEchoCancellationUnavailable: { reports.withLock { $0 += 1 } }) { buffer, _ in
+            frames.withLock { $0 += Int(buffer.frameLength) }
+            done.signal()
+        }
+        defer { path.stop() }
+        for _ in 0..<2 {
+            try enqueue([Float](repeating: 0.2, count: 160), into: path, sampleRate: 4_000)
+            try #require(done.wait(timeout: .now() + 3) == .success)
+        }
+        #expect(reports.withLock { $0 } == 1)
+        #expect(frames.withLock { $0 } == 320)
+    }
+
+    private func enqueue(_ samples: [Float], into path: MicrophonePath,
+                         held: Bool = false, sampleRate: Double = 48_000) throws {
         var samples = samples
         try samples.withUnsafeMutableBytes { bytes in
             var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
                 mNumberChannels: 1, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
             try withUnsafePointer(to: &list) {
-                path.enqueue(try #require(CapturedAudio(buffers: $0, sampleRate: 48_000, hostTime: 1)))
+                path.enqueue(try #require(CapturedAudio(buffers: $0, sampleRate: sampleRate, hostTime: 1)),
+                             holdsOriginal: held)
             }
         }
     }

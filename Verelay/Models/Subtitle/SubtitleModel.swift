@@ -30,32 +30,55 @@ final class SubtitleModel {
     init(history: SessionHistory? = nil, agent: CallAgent? = nil) {
         self.history = history ?? SessionHistory(directory: nil)
         self.agent = agent ?? CallAgent()
-        board.onChange = { [weak self] in self?.noteBoardChanged() }
-        board.onNotice = { [weak self] in self?.audioNotice = $0 }
+        observeBoard()
         // Quitting mid-call calls no `stop()`, so the last few seconds of the
         // board would otherwise never reach the disk.
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.persistBoard(synchronously: true)
-                self?.endRecording()
+                guard let self else { return }
+                self.stop()
+                self.history.flush()
+                self.endRecording()
             }
         }
     }
 
     @ObservationIgnored private var terminationObserver: (any NSObjectProtocol)?
 
-    @ObservationIgnored private let board = SubtitleBoard(mode: Defaults.mode)
+    isolated deinit {
+        if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        autosaveTask?.cancel()
+        finishingTask?.cancel()
+        finishDeadline?.cancel()
+    }
+
+    private var board = SubtitleBoard(mode: Defaults.mode)
+
+    private func observeBoard() {
+        board.onChange = { [weak self] in self?.noteBoardChanged() }
+        board.onNotice = { [weak self] in self?.audioNotice = $0 }
+    }
 
     var entries: [Entry] { board.entries }
     var visibleEntries: [VisibleEntry] { board.visibleEntries }
     var entryCount: Int { board.entryCount }
     var scrollTick: Int { board.scrollTick }
 
-    private(set) var status: Status = .idle
+    private var currentStatus: Status = .idle
+    private var startupErrorKey: String?
+    private(set) var status: Status {
+        get { startupErrorKey.map { .failed(t($0)) } ?? currentStatus }
+        set { startupErrorKey = nil; currentStatus = newValue }
+    }
     private(set) var callState: CallState = .idle
     private(set) var isRunning = false
+    private(set) var isFinishing = false
+    @ObservationIgnored private var readyLanes = Set<Direction>()
+    @ObservationIgnored private var capturingLanes = Set<Direction>()
+    @ObservationIgnored private var finishingTask: Task<Void, Never>?
+    @ObservationIgnored private var finishDeadline: Task<Void, Never>?
 
     /// The mode the entries on the board were produced under, which is not
     /// necessarily the one `mode` now holds: the board outlives the session,
@@ -131,6 +154,9 @@ final class SubtitleModel {
         didSet {
             let gain = Self.clampedVolume(remoteOriginalVolume)
             Defaults.remoteOriginalVolume = gain
+            if gain == 0, gains.remoteOriginal > 0 {
+                unmutedVolumes[\.remoteOriginalVolume] = gains.remoteOriginal
+            }
             gains.remoteOriginal = gain
             applyRemoteVolumes()
         }
@@ -140,6 +166,9 @@ final class SubtitleModel {
         didSet {
             let gain = Self.clampedVolume(remoteTranslationVolume)
             Defaults.remoteTranslationVolume = gain
+            if gain == 0, gains.remoteTranslation > 0 {
+                unmutedVolumes[\.remoteTranslationVolume] = gains.remoteTranslation
+            }
             gains.remoteTranslation = gain
             applyRemoteVolumes()
             requestSpeechIfUnmuted(.remote, gain: gain)
@@ -150,6 +179,9 @@ final class SubtitleModel {
         didSet {
             let gain = Self.clampedVolume(localOriginalVolume)
             Defaults.localOriginalVolume = gain
+            if gain == 0, gains.localOriginal > 0 {
+                unmutedVolumes[\.localOriginalVolume] = gains.localOriginal
+            }
             gains.localOriginal = gain
             applyLocalVolumes()
         }
@@ -159,7 +191,11 @@ final class SubtitleModel {
         didSet {
             let gain = Self.clampedVolume(localTranslationVolume)
             Defaults.localTranslationVolume = gain
+            if gain == 0, gains.localTranslation > 0 {
+                unmutedVolumes[\.localTranslationVolume] = gains.localTranslation
+            }
             gains.localTranslation = gain
+            agent.isOutputMuted = gain == 0
             applyLocalVolumes()
             requestSpeechIfUnmuted(.local, gain: gain)
             // Muted, the agent would go on answering into silence: muting
@@ -181,6 +217,25 @@ final class SubtitleModel {
     }
 
     @ObservationIgnored private var gains = Gains()
+    @ObservationIgnored private var unmutedVolumes: [ReferenceWritableKeyPath<SubtitleModel, Double>: Double] = [:]
+
+    /// All windows and sliders share the last audible gain of each lane.
+    func toggleMute(_ channel: ReferenceWritableKeyPath<SubtitleModel, Double>) {
+        self[keyPath: channel] = self[keyPath: channel] > 0 ? 0 : (unmutedVolumes[channel] ?? 1)
+    }
+
+    func feedbackRisk(
+        inputs: [AudioInputDevice], outputs: [AudioOutputDevice],
+        defaultInput: AudioInputDevice?, defaultOutput: AudioOutputDevice?
+    ) -> Bool {
+        guard scope.captures(.local) else { return false }
+        let input = inputDeviceUID.isEmpty ? defaultInput : inputs.first { $0.uid == inputDeviceUID }
+        let local = outputDeviceUID.isEmpty ? nil : outputs.first { $0.uid == outputDeviceUID }
+        let remote = remoteOutputDeviceUID.isEmpty ? defaultOutput : outputs.first { $0.uid == remoteOutputDeviceUID }
+        return AudioRoutePolicy.feedsOwnOutput(
+            input: input, outputs: [local, scope.captures(.remote) ? remote : nil]
+        )
+    }
 
     private func applyRemoteVolumes() {
         // While the source app was left unmuted this lane must stay silent —
@@ -195,7 +250,7 @@ final class SubtitleModel {
     private func applyLocalVolumes() {
         // Held, our voice has to be heard even if its slider is down.
         localPlaybackPath.setVolumes(
-            original: Float(holdsOriginal ? max(gains.localOriginal, 1) : gains.localOriginal),
+            original: Float(gains.localOriginal),
             translation: Float(gains.localTranslation),
             holdsTranslation: holdsOriginal
         )
@@ -205,12 +260,30 @@ final class SubtitleModel {
 
     /// True while the user holds the key or button that puts their own voice
     /// on the call instead of its translation.
-    private(set) var holdsOriginal = false
+    enum HoldSource: Hashable { case button, shortcut, accessibility }
+    private var heldSources: Set<HoldSource> = []
+    var holdsOriginal: Bool { !heldSources.isEmpty }
+    var accessibilityHoldsOriginal: Bool { heldSources.contains(.accessibility) }
 
-    /// Whether our side is being translated into an open output, which is
-    /// the only time there is a translation to step in front of.
-    private(set) var canHoldOriginal = false {
-        didSet { if !canHoldOriginal { setHoldsOriginal(false) } }
+    // An output can disappear while the user is still holding the key.
+    // Keep its release handler and the upload gate alive through a rebuild.
+    private var holdRouteAvailable = false
+    var canHoldOriginal: Bool { holdRouteAvailable || holdsOriginal }
+
+    private func updateHoldRoute(available: Bool) {
+        let wasEnabled = canHoldOriginal
+        holdRouteAvailable = available
+        if !canHoldOriginal { holdHotKey.unregister() }
+        else if !wasEnabled { registerHoldShortcut() }
+    }
+
+    private func endOriginalHold() {
+        holdHotKey.unregister()
+        holdRouteAvailable = false
+        heldSources.removeAll()
+        agent.isOriginalHeld = false
+        uplinkPath.withholdSpeech(false)
+        applyLocalVolumes()
     }
 
     var holdShortcut = Defaults.holdShortcut {
@@ -226,10 +299,14 @@ final class SubtitleModel {
     /// Speech withheld here is never translated, so nothing of it can arrive
     /// late; a translation of what was said before is held back meanwhile
     /// and plays on afterwards.
-    func setHoldsOriginal(_ holds: Bool) {
-        guard holds != holdsOriginal, canHoldOriginal || !holds else { return }
-        holdsOriginal = holds
-        uplinkPath.withholdSpeech(holds)
+    func setHoldsOriginal(_ holds: Bool, source: HoldSource = .button) {
+        guard canHoldOriginal || !holds else { return }
+        let wasHeld = holdsOriginal
+        if holds { heldSources.insert(source) } else { heldSources.remove(source) }
+        guard holdsOriginal != wasHeld else { return }
+        if !canHoldOriginal { holdHotKey.unregister() }
+        agent.isOriginalHeld = holdsOriginal
+        uplinkPath.withholdSpeech(holdsOriginal)
         applyLocalVolumes()
         // The agent recognises us taking the floor from the transcript,
         // which this speech never gets.
@@ -237,9 +314,10 @@ final class SubtitleModel {
     }
 
     private func registerHoldShortcut() {
-        setHoldsOriginal(false)
+        setHoldsOriginal(false, source: .shortcut)
+        guard canHoldOriginal else { return }
         let registered = holdHotKey.register(holdShortcut) { [weak self] isDown in
-            self?.setHoldsOriginal(isDown)
+            self?.setHoldsOriginal(isDown, source: .shortcut)
         }
         if !registered { audioNotice = t("audio.holdOriginal.shortcut.failed") }
     }
@@ -452,6 +530,16 @@ final class SubtitleModel {
         didSet {
             guard savesHistory != oldValue else { return }
             Defaults.savesHistory = savesHistory
+            if !savesHistory {
+                // Never re-import the opted-out part of this call when the
+                // preference is turned back on, even across a route restart.
+                allowsHistoryForCall = false
+                allowsRecordingForCall = false
+                autosaveTask?.cancel()
+                autosaveTask = nil
+                isHistoryDirty = false
+                endRecording()
+            }
         }
     }
 
@@ -462,8 +550,20 @@ final class SubtitleModel {
         didSet {
             guard savesRecording != oldValue else { return }
             Defaults.savesRecording = savesRecording
+            if !savesRecording {
+                allowsRecordingForCall = false
+                guard recorder != nil else { return }
+                // The first transcript can still be waiting on the service.
+                // Stop writing now, decide whether the recording is orphaned
+                // only once this page has ended.
+                endRecording(finalize: false)
+                for batcher in Array(eventBatchers.values) { batcher.flush() }
+                persistBoard()
+            }
         }
     }
+
+    private(set) var isRecording = false
 
     /// The scope the entries on the board were produced under. Pinned at
     /// `start()` alongside `runningMode`, and read by views for the same
@@ -519,7 +619,9 @@ final class SubtitleModel {
     ///
     /// Transcribing, only the captured sides' languages matter; translating,
     /// both do, and the provider may also restrict which pairs it offers.
-    var providerSupportsLanguages: Bool {
+    var providerSupportsLanguages: Bool { supportsCurrentLanguages(provider) }
+
+    func supportsCurrentLanguages(_ provider: TranslationProvider) -> Bool {
         guard translates else {
             return (!scope.captures(.remote) || provider.supports(theirLanguage))
                 && (!scope.captures(.local) || provider.supports(myLanguage))
@@ -582,12 +684,16 @@ final class SubtitleModel {
 
     private var session: CallAudioSession?
     private var clients: [Direction: any LiveTranslationSession] = [:]
+    @ObservationIgnored private var failedLanes = Set<Direction>()
+    @ObservationIgnored private var closingSession = false
     @ObservationIgnored private var eventBatchers: [Direction: TranslationEventBatcher] = [:]
     @ObservationIgnored private var startupTask: Task<Void, Never>?
     /// A fresh start owns no board until its route passes validation.
     @ObservationIgnored private var scopeBeforeStartup: CaptureScope?
     #if DEBUG
     @ObservationIgnored var loadCredentialsForTesting: (@Sendable (TranslationProvider) -> CredentialStore.ForProvider)?
+    /// The route and board lifecycle can be tested without ever opening a
+    /// hardware device or connecting a placeholder credential to a provider.
     @ObservationIgnored var onAudioSessionStartForTesting: (@Sendable () -> Void)?
     @ObservationIgnored var resolveRouteForTesting: (
         @Sendable (_ inputUID: String, _ localOutputUID: String, _ remoteOutputUID: String)
@@ -595,10 +701,15 @@ final class SubtitleModel {
     )?
     var isWatchingRoutesForTesting: Bool { routeWatcher != nil }
     func triggerRouteEvaluationForTesting() { routeWatcher?.evaluateForTesting() }
+    func waitForStartupForTesting() async { await startupTask?.value }
     #endif
     @ObservationIgnored private var routeWatcher: AudioRouteWatcher?
     @ObservationIgnored private var sessionGeneration = 0
     var audioNotice: String?
+    // Live routing and level hints expire when capture ends. A finalization
+    // error concerns the transcript that is still on screen after Stop.
+    private var finalizationNotice: String?
+    var displayedAudioNotice: String? { isRunning ? audioNotice : finalizationNotice }
 
     func interruptTranslation() {
         agent.skipCurrentSpeech()
@@ -634,10 +745,13 @@ final class SubtitleModel {
                 )
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
                 BridgeLog.audio.notice("selected audio endpoint changed; rebuilding routes")
+                // A route event can arrive during initial validation, before
+                // the previous board has been replaced by this call.
+                let resume = self.scopeBeforeStartup == nil && self.boardIsOpen
                 self.stop(preserveRouteWatcher: true)
-                self.start(preserveTranscript: true)
+                self.startConnection(preserveTranscript: resume)
             }
         }
     }
@@ -662,18 +776,25 @@ final class SubtitleModel {
 
     func start(preserveTranscript: Bool = false) {
         guard !isRunning else { return }
+        if !preserveTranscript { captureSavingPreferences() }
+        startConnection(preserveTranscript: preserveTranscript)
+    }
+
+    private func startConnection(preserveTranscript: Bool) {
+        finalizationNotice = nil
         // Translating a language into itself would echo the speaker back at
         // themselves; refuse rather than running a session that cannot work.
         // Transcription is exempt — see `hasUsableLanguagePair`.
         guard hasUsableLanguagePair else {
-            failStartup(StartFailure.sameLanguages.message, reason: "same languages")
+            failStartup(StartFailure.sameLanguages.rawValue, reason: "same languages")
             return
         }
         guard providerSupportsLanguages else {
-            failStartup(StartFailure.unsupportedLanguage.message, reason: "unsupported language")
+            failStartup(StartFailure.unsupportedLanguage.rawValue, reason: "unsupported language")
             return
         }
 
+        if !preserveTranscript { agent.resetConversation() }
         scopeBeforeStartup = preserveTranscript ? nil : runningScope
         isRunning = true
         sessionGeneration &+= 1
@@ -706,7 +827,7 @@ final class SubtitleModel {
                   self.sessionGeneration == generationAtStart else { return }
             if let errorKey = prepared.credentialErrorKey {
                 self.failStartup(
-                    t(errorKey),
+                    errorKey,
                     reason: "rejected \(provider.rawValue) credentials: \(errorKey)"
                 )
                 return
@@ -719,15 +840,18 @@ final class SubtitleModel {
         }
     }
 
-    private func failStartup(_ message: String, reason: String) {
+    private func failStartup(_ key: String, reason: String) {
         BridgeLog.socket.error("[session-start] aborted: \(reason)")
         isRunning = false
         if let scopeBeforeStartup { runningScope = scopeBeforeStartup }
         scopeBeforeStartup = nil
         stopWatchingRoutes()
         startupTask = nil
+        endOriginalHold()
         endRecording()
-        status = .failed(message)
+        boardIsOpen = false
+        restorePreviousBoardIfNeeded()
+        startupErrorKey = key
     }
 
     private func startPrepared(
@@ -758,7 +882,7 @@ final class SubtitleModel {
         if capturedScope.captures(.local) {
             guard !AudioRoutePolicy.missingExplicitInput(uid: inputUID, resolved: inputDevice) else {
                 failStartup(
-                    t("audio.inputMissing"),
+                    "audio.inputMissing",
                     reason: "missing input device \(inputUID)"
                 )
                 return
@@ -768,7 +892,7 @@ final class SubtitleModel {
                 capturedScope.captures(.remote) ? remoteOutputDevice : nil,
             ]) else {
                 failStartup(
-                    t("audio.feedbackRoute"),
+                    "audio.feedbackRoute",
                     reason: "feedback audio route"
                 )
                 return
@@ -776,7 +900,7 @@ final class SubtitleModel {
         }
         if capturedScope.captures(.remote), !remoteOutputUID.isEmpty, remoteOutputDevice == nil {
             failStartup(
-                t("audio.remoteOutputMissing"),
+                "audio.remoteOutputMissing",
                 reason: "missing remote output device \(remoteOutputUID)"
             )
             return
@@ -786,12 +910,9 @@ final class SubtitleModel {
         // running, but the entries already on the board were produced under
         // the mode that was current when they arrived, and the view reads this
         // rather than the live preference to decide how to lay them out.
-        runningMode = mode
         if !preserveTranscript {
-            clearEntries()
+            beginFreshBoard(mode: mode, previousScope: scopeBeforeStartup ?? runningScope)
             scopeBeforeStartup = nil
-            pinBoard()
-            if recorder == nil { beginRecording() }
         }
         if capturedScope.captures(.local), !outputUID.isEmpty, localOutputDevice == nil {
             audioNotice = t("audio.outputMissing")
@@ -823,9 +944,6 @@ final class SubtitleModel {
             )
         } else { localRouteReady = false }
         guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
-        canHoldOriginal = translates && localRouteReady
-        if canHoldOriginal { registerHoldShortcut() }
-        startupTask = nil
         textOnlyLanes = []
         if provider.supportsTextOnlyMode {
             if translates, remoteRouteReady, gains.remoteTranslation == 0 {
@@ -851,7 +969,7 @@ final class SubtitleModel {
             )
             clients[.remote] = downlink
             downlinkPath.install(client: downlink, hangoverSeconds: hangoverSeconds)
-            downlink.connect()
+            connect(downlink)
         }
 
         // The mirror image: we speak ours and are translated into theirs.
@@ -881,13 +999,15 @@ final class SubtitleModel {
                 gatesMicrophone: gatesMicrophoneSilence,
                 hangoverSeconds: hangoverSeconds
             )
-            uplink.connect()
+            connect(uplink)
         }
 
         await beginAgentIfRequested(credentials: credentials, localRouteReady: localRouteReady,
                                     resuming: preserveTranscript)
-        guard isRunning, sessionGeneration == generationAtStart else { return }
+        guard isRunning, !isFinishing, !Task.isCancelled, sessionGeneration == generationAtStart else { return }
 
+        startupTask = nil
+        updateHoldRoute(available: translates && localRouteReady)
         let session = CallAudioSession(sourceBundleID: sourceBundleID)
         session.capturesUplink = capturedScope.captures(.local)
         if capturedScope.captures(.local) { installMicrophonePath() }
@@ -906,14 +1026,22 @@ final class SubtitleModel {
         let generation = sessionGeneration
         session.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
                 self.apply(callState: state)
             }
         }
-        session.onError = { [weak self] error in
+        session.onCaptureResult = { [weak self] source, result in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
-                self.status = .failed("\(error)")
+                guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
+                self.captureResult(result, from: source == .uplink ? .local : .remote)
+            }
+        }
+        session.onDownlinkWarning = { [weak self] warning in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
+                let message = t("audio.downlinkDegraded")
+                if warning != nil { self.audioNotice = message }
+                else if self.audioNotice == message { self.audioNotice = nil }
             }
         }
         self.session = session
@@ -927,6 +1055,13 @@ final class SubtitleModel {
         apply(callState: session.currentState)
     }
 
+    private func connect(_ client: any LiveTranslationSession) {
+        #if DEBUG
+        if onAudioSessionStartForTesting != nil { return }
+        #endif
+        client.connect()
+    }
+
     /// Opens the playback engine, downgrading to subtitles-only rather than
     /// failing the whole session if the device cannot be opened — a missing
     /// BlackHole should not cost the user their subtitles.
@@ -937,29 +1072,36 @@ final class SubtitleModel {
         originalVolume: Double,
         translationVolume: Double
     ) async -> Bool {
-        let player = TranslationPlayer()
+        #if DEBUG
+        let offline = onAudioSessionStartForTesting != nil
+        #else
+        let offline = false
+        #endif
+        let player = TranslationPlayer(manualRendering: offline)
         let generation = sessionGeneration
         let shouldDuck = direction == .remote && ducksOriginal
-        player.onTranslationQueued = { [weak self] pcm in
-            self?.recordTranslation(pcm, from: direction)
+        if recorder != nil {
+            player.onRenderedSpeech = { [weak self] pcm, timestamp in
+                self?.recordTranslation(pcm, from: direction, at: timestamp)
+            }
         }
         player.onWarning = { [weak self] message in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
                 self.audioNotice = t(message)
             }
         }
         if direction == .local {
             player.onPlaybackChange = { [weak self] speaking in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                    guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
                     self.isSpeaking = speaking
                 }
             }
         }
         do {
             try await Task.detached(priority: .userInitiated) {
-                try player.start(device: device, originalVolume: Float(originalVolume),
+                try player.start(device: offline ? nil : device, originalVolume: Float(originalVolume),
                     translationVolume: Float(translationVolume), ducksOriginal: shouldDuck)
             }.value
             guard isRunning, sessionGeneration == generation, !Task.isCancelled else {
@@ -980,15 +1122,83 @@ final class SubtitleModel {
         }
     }
 
-    func stop(preserveRouteWatcher: Bool = false) {
-        if !preserveRouteWatcher { stopWatchingRoutes() }
-        sessionGeneration &+= 1
-        guard isRunning else { return }
+    /// The Stop command releases both devices immediately. Give connected
+    /// providers a short, bounded opportunity to finalize the last words.
+    /// A route rebuild or app termination can still close synchronously.
+    func finishAndStop(timeout: Duration? = nil) {
+        guard isRunning, !isFinishing else { return }
+        for batcher in Array(eventBatchers.values) { batcher.flush() }
+        let live = clients.filter { readyLanes.contains($0.key) && !$0.value.isFailed }
+        guard isRunning, let grace = live.values.map(\.liveFinishTimeout).max() else { stop(); return }
+        isFinishing = true
+        let generation = sessionGeneration
+        stopWatchingRoutes()
+        session?.stop()
+        session = nil
+        stopDevices()
+        finishingTask = Task { [weak self, microphonePath, uplinkPath, downlinkPath] in
+            guard !Task.isCancelled else { return }
+            await microphonePath.finish()
+            guard !Task.isCancelled else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for (direction, client) in live {
+                    let path = direction == .local ? uplinkPath : downlinkPath
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        await path.flushTail()
+                        guard !Task.isCancelled else { return }
+                        await client.finishLive()
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self, sessionGeneration == generation else { return }
+            stop()
+        }
+        finishDeadline = Task { [weak self] in
+            try? await Task.sleep(for: timeout ?? grace)
+            guard !Task.isCancelled, let self, sessionGeneration == generation else { return }
+            stop()
+            if finalizationNotice == nil { finalizationNotice = t("audio.finalizeTimeout") }
+        }
+    }
+
+    private func stopDevices(preservingHold: Bool = false) {
         startupTask?.cancel()
         startupTask = nil
         speechRequestTask?.cancel()
         speechRequestTask = nil
         textOnlyLanes.removeAll()
+        if !preservingHold { endOriginalHold() }
+        agent.end()
+        if !isFinishing { microphonePath.stop() }
+        downlinkPath.observePCM(nil)
+        remotePlaybackPath.stop()
+        localPlaybackPath.stop()
+        replaysRemoteOriginal = true
+        isSpeaking = false
+    }
+
+    func stop(preserveRouteWatcher: Bool = false) {
+        guard !closingSession else { return }
+        if !preserveRouteWatcher { stopWatchingRoutes() }
+        guard isRunning else { return }
+        closingSession = true
+        defer { closingSession = false }
+        finishingTask?.cancel()
+        finishingTask = nil
+        finishDeadline?.cancel()
+        finishDeadline = nil
+        session?.stop()
+        session = nil
+        // A final human turn belongs to the agent's takeover context as well
+        // as to the transcript. Deliver it before ending the agent.
+        for batcher in eventBatchers.values { batcher.flush(closing: true) }
+        if isFinishing { microphonePath.stop() }
+        else { stopDevices(preservingHold: preserveRouteWatcher) }
+        isFinishing = false
+        sessionGeneration &+= 1
+        readyLanes.removeAll()
+        capturingLanes.removeAll()
         if let scopeBeforeStartup {
             // The old board is already sealed. Cancelling a new start must
             // not change its end time, history, or capture scope.
@@ -1003,22 +1213,12 @@ final class SubtitleModel {
             if preserveRouteWatcher { board.seal(direction) }
         }
         isRunning = false
-        canHoldOriginal = false
-        holdHotKey.unregister()
-        session?.stop()
-        session = nil
-        agent.end()
-        microphonePath.stop()
-        downlinkPath.observePCM(nil)
         downlinkPath.install(client: nil)
         uplinkPath.install(client: nil)
         for client in clients.values { client.close() }
         clients.removeAll()
         eventBatchers.removeAll()
-        remotePlaybackPath.stop()
-        localPlaybackPath.stop()
-        replaysRemoteOriginal = true
-        isSpeaking = false
+        failedLanes.removeAll()
         status = .idle
         callState = .idle
         // `runningMode` deliberately survives: the entries it describes are
@@ -1026,7 +1226,11 @@ final class SubtitleModel {
         boardEndedAt = .now
         persistBoard()
         // An internal restart continues the same session, and its recording.
-        if !preserveRouteWatcher { endRecording() }
+        if !preserveRouteWatcher {
+            boardIsOpen = false
+            endRecording()
+            restorePreviousBoardIfNeeded()
+        }
     }
 
     /// Empties the board without touching the session, so a long call can be
@@ -1036,6 +1240,11 @@ final class SubtitleModel {
     /// goes into a session of its own: clearing is the user saying "from
     /// here", and the part before it stays in the history as it was.
     func clearEntries() {
+        // A final translation can still belong to an existing source line.
+        guard !isFinishing else { return }
+        finalizationNotice = nil
+        previousBoard = nil
+        for batcher in Array(eventBatchers.values) { batcher.flush() }
         persistBoard()
         let wasRecording = recorder != nil
         endRecording()
@@ -1072,6 +1281,22 @@ final class SubtitleModel {
     /// Nil until a real session has started: a board seeded for a preview or
     /// fed by a test is never written to the history.
     @ObservationIgnored private var boardSetup: BoardSetup?
+    // A sealed board can still be exported, but cannot be autosaved again
+    // after the user deletes it or changes the global history preference.
+    private var boardIsOpen = false
+    private var allowsHistoryForCall = false
+    @ObservationIgnored private var allowsRecordingForCall = false
+
+    /// A new start may spend time loading credentials while the previous,
+    /// already sealed board remains on screen. Only protect a writable ID.
+    var activeHistoryID: UUID? { boardIsOpen && allowsHistoryForCall ? liveSessionID : nil }
+
+    /// Capture consent at Start, before the first suspension. During a call
+    /// either consent can be revoked, but only another Start may grant it.
+    private func captureSavingPreferences() {
+        allowsHistoryForCall = savesHistory
+        allowsRecordingForCall = savesHistory && savesRecording
+    }
 
     /// The id the board is saved under. Kept across the internal restarts a
     /// route change or a volume raised from zero cause — those reopen the
@@ -1088,7 +1313,44 @@ final class SubtitleModel {
     /// that a crash loses a sentence rather than the call.
     private static let autosaveDelay: Duration = .seconds(5)
 
+    // Configuration can be valid locally but rejected during the handshake.
+    // Keep the sealed board by reference until the new call is usable. It is
+    // never shared with the new recorder, agent, or history writer.
+    private struct PreviousBoard {
+        let board: SubtitleBoard
+        let id: UUID
+        let scope: CaptureScope
+        let setup: BoardSetup?
+        let ended: Date?
+    }
+    @ObservationIgnored private var previousBoard: PreviousBoard?
+
+    private func beginFreshBoard(mode: SessionMode, previousScope: CaptureScope) {
+        persistBoard()
+        endRecording()
+        previousBoard = board.entryCount == 0 ? nil : PreviousBoard(
+            board: board, id: liveSessionID, scope: previousScope, setup: boardSetup, ended: boardEndedAt
+        )
+        board = SubtitleBoard(mode: mode)
+        observeBoard()
+        liveSessionID = UUID()
+        boardEndedAt = nil
+        pinBoard()
+        beginRecording()
+    }
+
+    private func restorePreviousBoardIfNeeded() {
+        defer { previousBoard = nil }
+        guard let saved = previousBoard, board.entryCount == 0 else { return }
+        board = saved.board
+        liveSessionID = saved.id
+        runningScope = saved.scope
+        boardSetup = saved.setup
+        boardEndedAt = saved.ended
+    }
+
     private func pinBoard() {
+        boardIsOpen = true
         boardSetup = BoardSetup(mode: runningMode, scope: runningScope,
                                 myLanguage: myLanguage, theirLanguage: theirLanguage)
     }
@@ -1104,7 +1366,12 @@ final class SubtitleModel {
     }
 
     private func record(setup: BoardSetup) -> SessionRecord? {
-        let turns = board.turns
+        // Realtime text can lead its audio by a whole turn. Pending replies
+        // are visible on the live board but cannot be saved as spoken yet.
+        if !agent.unheardTurns.isEmpty {
+            localPlaybackPath.confirmRenderedSpeech()
+        }
+        let turns = board.turns(excluding: Set(agent.unheardTurns.map(\.id)))
         guard let first = turns.first, let last = turns.last else { return nil }
         let endedAt = isRunning && scopeBeforeStartup == nil ? Date.now : (boardEndedAt ?? last.startedAt)
         return SessionRecord(
@@ -1121,19 +1388,20 @@ final class SubtitleModel {
 
     /// Writes the board into the history under `liveSessionID`, replacing
     /// the copy saved last time.
-    private func persistBoard(synchronously: Bool = false) {
+    private func persistBoard() {
         autosaveTask?.cancel()
         autosaveTask = nil
         isHistoryDirty = false
-        guard savesHistory, let setup = boardSetup,
+        guard boardIsOpen, allowsHistoryForCall, let setup = boardSetup,
               let record = record(setup: setup) else { return }
-        history.save(record, synchronously: synchronously)
+        history.save(record)
     }
 
     /// Called from the text path, so it does as little as possible there: a
     /// flag, and at most one pending task per interval.
     private func noteBoardChanged() {
-        guard !isHistoryDirty, boardSetup != nil else { return }
+        if board.entryCount > 0 { previousBoard = nil }
+        guard boardIsOpen, allowsHistoryForCall, !isHistoryDirty, boardSetup != nil else { return }
         isHistoryDirty = true
         autosaveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.autosaveDelay)
@@ -1144,37 +1412,47 @@ final class SubtitleModel {
 
     // MARK: - recording
 
+    @ObservationIgnored private var recordingID: UUID?
     @ObservationIgnored private var recorder: SessionRecorder? {
-        didSet { liveRecorder.withLock { $0 = recorder } }
+        didSet {
+            liveRecorder.withLock { $0 = recorder.map { ($0, .now) } }
+            isRecording = recorder != nil
+        }
     }
 
     /// `recorder` again, for the playback queues, which never hop to the
     /// main actor. Clearing the board swaps it without reopening playback.
-    private nonisolated let liveRecorder = Mutex<SessionRecorder?>(nil)
+    private nonisolated let liveRecorder = Mutex<(SessionRecorder, ContinuousClock.Instant)?>(nil)
 
-    private nonisolated func recordTranslation(_ pcm: Data, from direction: Direction) {
-        liveRecorder.withLock { $0 }?.append(pcm, to: .translation(direction))
+    private nonisolated func recordTranslation(_ pcm: Data, from direction: Direction, at time: ContinuousClock.Instant) {
+        guard let (recorder, start) = liveRecorder.withLock({ $0 }), time >= start else { return }
+        recorder.append(pcm, to: .translation(direction), at: time)
     }
 
     /// Starts recording under `liveSessionID`, if the user keeps recordings.
     private func beginRecording() {
-        guard savesHistory, savesRecording, let directory = history.directory else { return }
+        guard allowsHistoryForCall, allowsRecordingForCall, let directory = history.directory else { return }
         let recorder = SessionRecorder(id: liveSessionID, directory: directory)
+        recordingID = liveSessionID
         self.recorder = recorder
         downlinkPath.record(into: recorder)
         uplinkPath.record(into: recorder)
     }
 
-    /// Closes the files. Call after `persistBoard`: a session that left no
-    /// transcript has no history entry, and its audio goes with it.
-    private func endRecording() {
-        guard let recorder else { return }
-        self.recorder = nil
-        downlinkPath.record(into: nil)
-        uplinkPath.record(into: nil)
-        recorder.finish()
-        if history.record(id: recorder.id) == nil {
-            history.deleteRecordings(for: recorder.id)
+    /// Closing a recording mid-session leaves its files available until we
+    /// know whether the final board has a matching transcript.
+    private func endRecording(finalize: Bool = true) {
+        if let recorder {
+            remotePlaybackPath.drainRenderedSpeech()
+            localPlaybackPath.drainRenderedSpeech()
+            self.recorder = nil
+            downlinkPath.record(into: nil)
+            uplinkPath.record(into: nil)
+            recorder.finish()
+        }
+        if finalize, let id = recordingID {
+            if history.record(id: id) == nil { history.deleteRecordings(for: id) }
+            recordingID = nil
         }
     }
 
@@ -1188,7 +1466,7 @@ final class SubtitleModel {
 
     /// Likewise on the microphone's IO thread.
     private nonisolated func forward(micBuffer: CapturedAudio) {
-        microphonePath.enqueue(micBuffer)
+        microphonePath.enqueue(micBuffer, holdsOriginal: uplinkPath.withholdsSpeech)
     }
 
     /// Without playback of our own there is nothing to cancel.
@@ -1198,15 +1476,59 @@ final class SubtitleModel {
             reference: cancelsEcho ? remotePlaybackPath.playbackReference : nil,
             onClipping: { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+                    guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
                     self.audioNotice = t("audio.inputClipping")
                 }
             },
-            output: { [uplinkPath, localPlaybackPath] buffer in
-                uplinkPath.enqueue(buffer)
-                localPlaybackPath.enqueueOriginal(buffer)
+            onEchoCancellationUnavailable: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
+                    self.audioNotice = t("audio.echoUnavailable")
+                }
+            },
+            output: { [uplinkPath, localPlaybackPath] buffer, held in
+                uplinkPath.enqueue(buffer, holdsOriginal: held)
+                localPlaybackPath.enqueueOriginal(buffer, holdsOriginal: held)
             }
         )
+    }
+
+    private func captureResult(_ result: CallAudioSession.CaptureResult, from direction: Direction) {
+        guard let client = clients[direction] else { return }
+        switch result {
+        case .started:
+            capturingLanes.insert(direction)
+            if readyLanes.contains(direction) { previousBoard = nil }
+        case .failed(let message):
+            // The microphone never opened, or an initial tap exhausted its
+            // retries. A healthy capture on the other side may continue.
+            eventBatchers[direction]?.flush(closing: true)
+            guard isRunning else { return }
+            readyLanes.remove(direction)
+            failedLanes.insert(direction)
+            status = .failed(message)
+            stopIfAllLanesFailed()
+            guard isRunning else { return }
+            client.close()
+            // An agent needs both sides, including the user's ability to
+            // interrupt it. Retire it with the unavailable capture.
+            agent.end()
+            downlinkPath.observePCM(nil)
+            if direction == .local {
+                endOriginalHold()
+                uplinkPath.install(client: nil)
+            } else {
+                downlinkPath.install(client: nil)
+            }
+        }
+    }
+
+    private func stopIfAllLanesFailed() {
+        guard !clients.isEmpty, failedLanes.isSuperset(of: clients.keys),
+              !closingSession, !isFinishing else { return }
+        let failure = status
+        stop()
+        status = failure
     }
 
     private func apply(callState state: CallState) {
@@ -1267,10 +1589,14 @@ final class SubtitleModel {
         return TranslationEventBatcher(
             label: "com.ikuyu.verelay.events.\(direction.rawValue)"
         ) { [weak self] events in
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.sessionGeneration == generation else { return }
-                for event in events { self.handle(event, from: direction) }
+            guard let self, self.isRunning, self.sessionGeneration == generation else { return }
+            for event in events {
+                guard self.sessionGeneration == generation else { break }
+                self.handle(event, from: direction)
             }
+            // A failure and the last transcript may share this batch.
+            // Closing inside the loop would invalidate the rest of it.
+            if self.sessionGeneration == generation { self.stopIfAllLanesFailed() }
         } deliverAudio: { [weak playback] data in
             playback?.enqueue(data, token: playbackToken)
         } audioEvent: { [weak playback] event in
@@ -1289,6 +1615,10 @@ final class SubtitleModel {
         board.apply(event, from: direction)
         switch event {
         case .sessionReady:
+            // A service handshake alone says nothing about microphone
+            // permission or a tap that is still retrying its first open.
+            if capturingLanes.contains(direction) { previousBoard = nil }
+            readyLanes.insert(direction)
             // The socket is up; what it is now waiting for depends on whether
             // this session needs a call. Capturing our own side alone does
             // not, and it is already capturing — saying "waiting for a call"
@@ -1301,6 +1631,10 @@ final class SubtitleModel {
             // main actor. Keep this fallback symmetric for direct test feeds.
             playbackPath(for: direction).enqueue(pcm)
         case .failed(let message):
+            if isFinishing { finalizationNotice = message }
+            if clients[direction]?.isFailed == true {
+                failedLanes.insert(direction)
+            }
             status = .failed(message)
         default:
             break
@@ -1330,12 +1664,13 @@ final class SubtitleModel {
     /// accessors (`bool`, `string`, `double`, …) all route through these
     /// three, and the unique suite name keeps anything that slipped past them
     /// off the app's own domain.
-    private final class MemoryDefaults: UserDefaults {
+    nonisolated private final class MemoryDefaults: UserDefaults {
+        private let lock = NSLock()
         private var values: [String: Any] = [:]
 
-        override func object(forKey defaultName: String) -> Any? { values[defaultName] }
-        override func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
-        override func removeObject(forKey defaultName: String) { values[defaultName] = nil }
+        override func object(forKey defaultName: String) -> Any? { lock.withLock { values[defaultName] } }
+        override func set(_ value: Any?, forKey defaultName: String) { lock.withLock { values[defaultName] = value } }
+        override func removeObject(forKey defaultName: String) { set(nil, forKey: defaultName) }
     }
 
     /// The defaults the preferences are currently read from, so a test can
@@ -1410,24 +1745,36 @@ final class SubtitleModel {
         scope: CaptureScope = .both,
         preserveTranscript: Bool = true
     ) {
+        finalizationNotice = nil
+        audioNotice = nil
         isRunning = true
         status = .connecting
-        runningMode = mode
+        let previousScope = runningScope
         runningScope = scope
-        if !preserveTranscript { clearEntries() }
-        if !preserveTranscript || boardSetup == nil { pinBoard() }
+        if !preserveTranscript || !boardIsOpen { captureSavingPreferences() }
+        if !preserveTranscript {
+            agent.resetConversation()
+            beginFreshBoard(mode: mode, previousScope: previousScope)
+        } else {
+            runningMode = mode
+            if !boardIsOpen { pinBoard() }
+        }
     }
 
     /// Stands in for the local output `start()` would have opened.
     func installLocalPlayerForTesting(_ player: TranslationPlayer) {
         localPlaybackPath.install(player)
-        canHoldOriginal = true
+        holdRouteAvailable = true
         applyLocalVolumes()
     }
 
     /// Feeds one call-state change through the status machine.
     func applyForTesting(callState state: CallState) {
         apply(callState: state)
+    }
+
+    func reportCaptureForTesting(_ result: CallAudioSession.CaptureResult, from source: CallAudioSession.Direction) {
+        session?.onCaptureResult?(source, result)
     }
 
 }
@@ -1464,6 +1811,7 @@ extension SubtitleModel {
         loadCredentials: (@Sendable () -> (CredentialStore.AgentCredentials, CredentialStore.DoubaoCredentials))? = nil
     ) async {
         agent.end()
+        agent.isOutputMuted = gains.localTranslation == 0
         downlinkPath.observePCM(nil)
         guard agentEnabled else { return }
         // Both lanes: the remote one is what it answers, and the local
@@ -1494,7 +1842,8 @@ extension SubtitleModel {
              CredentialStore.loadDoubao())
         }
         let (chat, speech) = await Task.detached(priority: .userInitiated, operation: load).value
-        guard isRunning, sessionGeneration == generation, !Task.isCancelled else { return }
+        guard isRunning, !isFinishing, sessionGeneration == generation, !Task.isCancelled else { return }
+        guard gains.localTranslation > 0 else { audioNotice = t("agent.outputMuted"); return }
         if agentBackend == .chatAndTTS, !chat.isComplete {
             audioNotice = t("agent.noChatCredentials"); return
         }
@@ -1506,8 +1855,7 @@ extension SubtitleModel {
 
         let playback = localPlaybackPath
         let playbackToken = playback.token
-        // The player's queue hook records what it is handed, so the agent's
-        // speech lands in the session recording without recording it here.
+        // The player's output tap records the agent's rendered speech.
         agent.onAudio = nil
         agent.onSpeechEnd = nil
         agent.onInterrupt = nil
@@ -1528,6 +1876,7 @@ extension SubtitleModel {
             self.board.appendAgentTurn(turn)
             if turn.hangsUp { self.audioNotice = t("agent.finished") }
         }
+        agent.onTurnConfirmed = { [weak self] turn in self?.board.confirmAgentTurn(turn) }
         agent.onTurnWithdrawn = { [weak self] turn in self?.board.withdrawAgentTurn(turn) }
         agent.onTurnUpdated = { [weak self] previous, next in self?.board.updateAgentTurn(previous, to: next) }
         agent.begin(.init(
@@ -1544,26 +1893,29 @@ extension SubtitleModel {
     /// microphone means we have taken the floor.
     fileprivate func observeForAgent(_ event: TranslationEvent, from direction: Direction) {
         guard agent.phase != .off else { return }
+        func localUtterance() -> String? {
+            guard case .identified(let identity, _) = event else { return nil }
+            if let item = identity.itemID { return "\(identity.streamID)/\(item)" }
+            return identity.responseID.map { "\(identity.streamID)/response/\($0)" }
+        }
         switch (direction, event.payload) {
         case (.remote, .speechStarted):
             agent.noteRemoteSpeechStarted()
         case (.remote, .transcriptComplete(let text)):
             agent.noteRemote(text)
-        case (.local, .speechStarted):
-            agent.noteLocalSpeech()
-        case (.local, .transcript), (.local, .transcriptDelta):
+        case (.local, .speechStarted), (.local, .transcript), (.local, .transcriptDelta):
             if !localPlaybackPath.wasOpenAtHandBack(event) { agent.noteLocalSpeech() }
+        case (.local, .transcriptComplete(let text)):
+            guard let id = localUtterance(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let late = localPlaybackPath.wasOpenAtHandBack(event)
+            if !late { agent.noteLocalSpeech() }
+            agent.noteLocalSource(id, afterHandBack: late)
         case (.local, .translationComplete(let text)):
             // Keep late text in the conversation without taking the floor
             // back from the agent for a sentence the user already finished.
-            if !localPlaybackPath.wasOpenAtHandBack(event) { agent.noteLocalSpeech() }
-            // A sentence translated in parts is re-sent whole as each part
-            // lands; the card it belongs to keeps it one thing we said.
-            var utterance: String?
-            if case .identified(let identity, _) = event, let item = identity.itemID {
-                utterance = "\(identity.streamID)/\(item)"
-            }
-            agent.noteLocal(text, utterance: utterance)
+            let late = localPlaybackPath.wasOpenAtHandBack(event)
+            if !late { agent.noteLocalSpeech() }
+            agent.noteLocal(text, utterance: localUtterance(), afterHandBack: late)
         default:
             break
         }
@@ -1577,7 +1929,8 @@ extension SubtitleModel {
         player: TranslationPlayer? = nil, resuming: Bool = false
     ) async {
         localPlaybackPath.install(player)
-        canHoldOriginal = player != nil && mode == .translate
+        holdRouteAvailable = player != nil && mode == .translate
+        if !resuming { agent.resetConversation() }
         await beginAgentIfRequested(credentials: .doubao(speech), localRouteReady: true,
                                     resuming: resuming, loadCredentials: { (chat, speech) })
     }
@@ -1589,8 +1942,20 @@ extension SubtitleModel {
     /// Builds the production local `TranslationEventBatcher` wired to
     /// `localPlaybackPath` and `handle(_:from: .local)` so tests exercise the
     /// exact batching/audio split without a live socket.
-    func makeLocalEventBatcherForTesting() -> TranslationEventBatcher {
-        makeEventBatcher(direction: .local)
+    func makeLocalEventBatcherForTesting(client: (any LiveTranslationSession)? = nil) -> TranslationEventBatcher {
+        let batcher = makeEventBatcher(direction: .local)
+        eventBatchers[.local] = batcher
+        if let client {
+            clients[.local] = client
+            client.onEvent = { [weak batcher] event in batcher?.submit(event) }
+            uplinkPath.install(client: client)
+        }
+        return batcher
+    }
+
+    func feedLocalAudioForTesting(_ buffer: AVAudioPCMBuffer) {
+        uplinkPath.enqueue(buffer)
+        uplinkPath.drainForTesting()
     }
 
     func feedAgentAudioForTesting(_ buffer: AVAudioPCMBuffer) {

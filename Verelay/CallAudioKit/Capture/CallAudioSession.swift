@@ -10,6 +10,7 @@ import Foundation
 /// rendering, and widens the tap if a helper with a new bundle ID appears.
 nonisolated final class CallAudioSession: @unchecked Sendable {
     enum Direction: String, Sendable { case downlink, uplink }
+    enum CaptureResult: Sendable { case started, failed(String) }
     private let monitor: CallMonitor
     private let sourceBundleID: String
     private let downlink = DownlinkTap()
@@ -17,6 +18,10 @@ nonisolated final class CallAudioSession: @unchecked Sendable {
     private let control = DispatchQueue(label: "call-audio-bridge.session", qos: .userInitiated)
     private var active = false
     private var generation = 0
+    private var requestedIDs: Set<String> = []
+    private var tapFailures = 0
+    private var hasDownlinkWarning = false
+    private static let tapRetryLimit = 3
     var capturesUplink = true
     var capturesDownlink = true
     var uplinkDevice: AudioInputDevice?
@@ -24,12 +29,19 @@ nonisolated final class CallAudioSession: @unchecked Sendable {
     var onStateChange: (@Sendable (CallState) -> Void)?
     var onDownlink: (@Sendable (CapturedAudio) -> Void)?
     var onUplink: (@Sendable (CapturedAudio) -> Void)?
-    var onError: (@Sendable (Error) -> Void)?
+    /// One initial result per requested source. A failed expansion of a
+    /// running tap is a separate, recoverable warning.
+    var onCaptureResult: (@Sendable (Direction, CaptureResult) -> Void)?
+    /// A new helper could not be added, but the previous tap is still live.
+    /// Nil clears that warning when all current helpers are covered again.
+    var onDownlinkWarning: (@Sendable (String?) -> Void)?
 
     init(sourceBundleID: String = callAudioBundleID) {
         self.sourceBundleID = sourceBundleID
         monitor = CallMonitor(targetBundleID: sourceBundleID)
     }
+
+    deinit { monitor.stop() }
 
     func start() {
         control.async { [weak self] in
@@ -42,15 +54,14 @@ nonisolated final class CallAudioSession: @unchecked Sendable {
             let uplinkHandler = self.onUplink
             self.uplink.onBuffer = { uplinkHandler?($0) }
             if self.capturesDownlink {
-                self.monitor.onChange = { [weak self] state in
+                self.monitor.start { [weak self] state in
                     self?.control.async { [weak self] in
                         guard let self, self.active, self.generation == token else { return }
                         self.onStateChange?(state)
                         self.widenTapIfNeeded()
                     }
                 }
-                self.openTap()
-                self.monitor.start()
+                self.widenTapIfNeeded()
             }
             guard self.capturesUplink else { return }
             if case .undetermined = AudioCapturePermission.current {
@@ -61,34 +72,64 @@ nonisolated final class CallAudioSession: @unchecked Sendable {
         }
     }
 
-    private func openTap() {
-        do {
-            try downlink.start(
-                bundleIDs: AudioSourceApplication.tapBundleIDs(for: sourceBundleID),
-                muteSource: mutesDownlinkSource
-            )
-        } catch { onError?(error) }
-    }
-
     /// Process restore covers relaunches of known bundle IDs; only a helper
     /// with an ID the tap has never seen needs a new tap.
     private func widenTapIfNeeded() {
+        guard !downlink.bundleIDs.isEmpty || tapFailures <= Self.tapRetryLimit else { return }
         let wanted = AudioSourceApplication.tapBundleIDs(for: sourceBundleID)
-        guard !Set(wanted).isSubset(of: Set(downlink.bundleIDs)) else { return }
-        downlink.stop()
-        openTap()
+        let ids = Set(wanted)
+        if ids != requestedIDs {
+            requestedIDs = ids
+            tapFailures = 0
+        }
+        if !ids.isSubset(of: Set(downlink.bundleIDs)) {
+            guard tapFailures <= Self.tapRetryLimit else { return }
+            do {
+                let opening = downlink.bundleIDs.isEmpty
+                try downlink.start(bundleIDs: wanted, muteSource: mutesDownlinkSource)
+                if opening { onCaptureResult?(.downlink, .started) }
+            } catch {
+                tapFailures += 1
+                if !downlink.bundleIDs.isEmpty, !hasDownlinkWarning {
+                    hasDownlinkWarning = true
+                    onDownlinkWarning?("\(error)")
+                }
+                if tapFailures <= Self.tapRetryLimit {
+                    BridgeLog.tap.notice("tap open failed, retry \(tapFailures): \(error)")
+                    monitor.requestRetry()
+                } else if downlink.bundleIDs.isEmpty {
+                    // No tap survived. The owner will retire this lane and
+                    // a new session or route change can try again.
+                    monitor.stop()
+                    onCaptureResult?(.downlink, .failed(String(describing: error)))
+                }
+                return
+            }
+        }
+        tapFailures = 0
+        if hasDownlinkWarning {
+            hasDownlinkWarning = false
+            onDownlinkWarning?(nil)
+        }
     }
 
     private func openMicrophone(token: Int) {
         guard active, generation == token else { return }
-        do { try uplink.start(device: uplinkDevice) }
-        catch { onError?(error) }
+        do {
+            try uplink.start(device: uplinkDevice)
+            onCaptureResult?(.uplink, .started)
+        } catch {
+            onCaptureResult?(.uplink, .failed(String(describing: error)))
+        }
     }
 
     func stop() {
         control.sync {
             active = false
             generation &+= 1
+            requestedIDs.removeAll()
+            tapFailures = 0
+            hasDownlinkWarning = false
             monitor.stop()
             downlink.stop()
             uplink.stop()

@@ -18,6 +18,22 @@ struct OpenAITranslationTests {
         #expect(config(baseURL: "not a url").url == nil)
     }
 
+    @Test func preflightAndSocketUseTheSameGatewayValidation() {
+        func error(_ address: String, key: String = "test") -> String? {
+            CredentialStore.ForProvider.openai(.init(apiKey: key, baseURL: address)).validationErrorKey
+        }
+        for address in ["not a url", "https:///v1", "ftp://host", "https://%20", "ws://host:0",
+                        "https://host:65536", "ws://host:98765432109876543210", "https://host/v1#fragment"] {
+            #expect(error(address) == "error.invalidOpenAIBaseURL")
+            #expect(config(baseURL: address).url == nil)
+        }
+        for address in ["", "  ", "HTTP://localhost:8080/v1", "wss://example.com/v1/", "ws://[::1]:8080/v1"] {
+            #expect(error(address) == nil)
+            #expect(config(baseURL: address).url != nil)
+        }
+        #expect(error("bad", key: "  ") == TranslationProvider.openai.missingCredentialsKey)
+    }
+
     @Test func upsamplingIsContinuousAcrossChunks() {
         // A ramp: any seam between chunks would show as a step.
         let ramp = (0..<1_600).map { Int16($0 * 10) }
@@ -93,6 +109,44 @@ struct OpenAITranslationTests {
                           "So we ship on Tuesday.", "所以周二发货。"])
         #expect(audio == speech.count)
         #expect(finished == 1)
+    }
+
+    @Test func disconnectDuringFinishKeepsPartialTranscriptAndReportsFailure() async throws {
+        let server = try await LoopbackWebSocketServer { _, connection in
+            LoopbackWebSocketServer.receiveText(connection) { text in
+                if text.contains("session.update") {
+                    LoopbackWebSocketServer.send(connection, json: ["type": "session.updated"], binary: false)
+                } else if text.contains("input_audio_buffer.append") {
+                    LoopbackWebSocketServer.send(connection, json: [
+                        "type": "session.input_transcript.delta", "delta": "Last utterance",
+                    ], binary: false)
+                } else if text.contains("session.close") {
+                    connection.cancel()
+                }
+            }
+        }
+        defer { server.stop() }
+        let client = OpenAITranslationClient(config: config(baseURL: "http://127.0.0.1:\(server.port)/v1"))
+        defer { client.close() }
+        let events = LockedBox<[TranslationEvent]>([])
+        client.onEvent = { event in events.withLock { $0.append(event) } }
+        client.connect()
+        try #require(await client.waitUntilReady(timeout: 3))
+        client.sendAudio(Data(count: 3_200))
+        try #require(await waitUntil {
+            events.current.contains { if case .transcript("Last utterance") = $0.payload { true } else { false } }
+        })
+        await client.finish()
+        let terminal = events.current.compactMap { event -> String? in
+            switch event.payload {
+            case .transcriptComplete(let text): text
+            case .responseFinished(let status): status
+            case .failed: "failed"
+            case .finished: "finished"
+            default: nil
+            }
+        }
+        #expect(terminal == ["Last utterance", "interrupted", "failed"])
     }
 
     /// The first connection dies once running; what is said meanwhile must

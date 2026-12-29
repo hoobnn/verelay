@@ -11,10 +11,21 @@ nonisolated protocol CallAgentRealtimeSession: AnyObject, Sendable {
     func updateInstructions(_ instructions: String)
     func injectContext(_ items: [DoubaoRealtimeClient.ContextItem])
     func speak(_ text: String)
+    func closeAfterTakeover()
     func abort()
 }
 
-extension DoubaoRealtimeClient: CallAgentRealtimeSession {}
+extension CallAgentRealtimeSession {
+    nonisolated func closeAfterTakeover() { abort() }
+}
+
+extension DoubaoRealtimeClient: CallAgentRealtimeSession {
+    nonisolated func closeAfterTakeover() {
+        // Let response.cancel and session.close drain in order. The agent
+        // has detached already, so acknowledgements are diagnostic only.
+        Task { _ = await close() }
+    }
+}
 
 /// Holds up the user's side of a call on their behalf, from reference
 /// material they supply, until they take over.
@@ -36,10 +47,10 @@ final class CallAgent {
         case chatAndTTS
     }
     enum AudioDelivery: Sendable {
-        /// Accepted immediately by the output player.
+        /// Playback has already been confirmed.
         case played
-        /// Deferred behind draining user translation; `onSettled` fires once
-        /// promoted (`true`) or dropped before playback (`false`).
+        /// Awaiting playback. `onSettled` fires after the first rendered
+        /// samples (`true`) or when dropped before playback (`false`).
         case queued
         /// Retired, over budget, or rejected by the output player.
         case rejected
@@ -76,12 +87,19 @@ final class CallAgent {
     }
 
     struct Turn: Equatable {
+        /// Identifies one delivery across text revisions and playback receipts.
+        /// Content equality is still useful for parsing and comparing replies.
+        let id = UUID()
         /// What the far end hears, in their language.
         var say: String
         /// The same, in the user's language, for the board.
         var gloss: String
         /// The model judged the call finished.
         var hangsUp: Bool
+
+        static func == (lhs: Turn, rhs: Turn) -> Bool {
+            lhs.say == rhs.say && lhs.gloss == rhs.gloss && lhs.hangsUp == rhs.hangsUp
+        }
     }
 
     struct Config {
@@ -126,6 +144,11 @@ final class CallAgent {
 
     private(set) var phase: Phase = .off
     private(set) var isRealtimeConnecting = false
+    var isOutputMuted = false
+    var isOriginalHeld = false
+    var canHandBack: Bool {
+        !isOutputMuted && !isOriginalHeld && (phase == .handedOver || isFailed) && config != nil
+    }
 
     /// How long the far end must stay quiet after a sentence before the
     /// agent answers. Long enough not to talk over a pause mid-thought, short
@@ -134,6 +157,8 @@ final class CallAgent {
 
     @ObservationIgnored var onTurn: ((Turn) -> Void)?
     @ObservationIgnored var onTurnUpdated: ((Turn, Turn) -> Void)?
+    /// The final text was heard and will no longer be revised or withdrawn.
+    @ObservationIgnored var onTurnConfirmed: ((Turn) -> Void)?
     @ObservationIgnored var onAudio: (@Sendable (Data) -> Void)?
     @ObservationIgnored var playbackSink: PlaybackSink?
     /// The current reply's audio must stop now.
@@ -147,9 +172,18 @@ final class CallAgent {
     @ObservationIgnored private var config: Config?
     @ObservationIgnored private var history: [ChatCompletionClient.Message] = []
     @ObservationIgnored private var unanswered: [String] = []
-    /// The utterance our last `assistant` message came from, and where it
-    /// sits, so a sentence re-sent as it grows replaces itself.
-    @ObservationIgnored private var lastLocal: (utterance: String, index: Int)?
+    /// A human reply's position is known before its translation is. Keep a
+    /// short window of these positions across handbacks and route rebuilds.
+    private struct LocalUtterance {
+        let id: String
+        var index: Int
+        var translated: Bool
+    }
+    @ObservationIgnored private var localUtterances: [LocalUtterance] = []
+    @ObservationIgnored private var handBackIndex: Int?
+    /// Refer to the canonical messages so corrections also update the
+    /// explicit manual instructions used for future realtime connections.
+    @ObservationIgnored private var manualRecords: [Int] = []
     @ObservationIgnored private var replyTask: Task<Void, Never>?
     private struct AudioState {
         var active = true
@@ -167,8 +201,9 @@ final class CallAgent {
     }
     @ObservationIgnored private var unsettledTurns: [UnsettledTurn] = []
     @ObservationIgnored private var activeReplyAudio: (turnID: Int, state: OSAllocatedUnfairLock<AudioState>)?
-    /// Whether the user held the call when it last ended, for `resuming`.
-    @ObservationIgnored private var endedHandedOver = false
+    /// Ownership belongs to the conversation, independent of socket health
+    /// and of the temporary .off phase during a route rebuild.
+    @ObservationIgnored private var userOwnsCall = false
     /// Bumped by everything that invalidates a reply in flight.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var audioTurn = 0
@@ -187,10 +222,20 @@ final class CallAgent {
     @ObservationIgnored private var realtimeCanceledIDs: Set<String> = []
     @ObservationIgnored private var pendingRealtimeContext: [DoubaoRealtimeClient.ContextItem] = []
     @ObservationIgnored private var realtimeAcceptsOutput = true
-    @ObservationIgnored private var manualHistoryStart = 0
-    @ObservationIgnored private var manualRecords: [ChatCompletionClient.Message] = []
-    @ObservationIgnored private var manualBaseRecords: [ChatCompletionClient.Message] = []
     @ObservationIgnored private var manualCaptureActive = false
+
+    /// Provisional board entries, oldest first. Preserve duplicates so a
+    /// later, unheard "Yes" never removes an earlier, rendered "Yes".
+    var unheardTurns: [Turn] {
+        var turns = unsettledTurns.compactMap { entry in
+            entry.state.withLock { $0.heard } ? nil : entry.turn
+        }
+        if let turn = realtimePublished, !realtimeCommitted,
+           !realtimeAudioState.withLock({ $0.heard }) {
+            turns.append(turn)
+        }
+        return turns
+    }
 
     private nonisolated final class RealtimeInput: @unchecked Sendable {
         let session = OSAllocatedUnfairLock<(any CallAgentRealtimeSession)?>(initialState: nil)
@@ -206,25 +251,36 @@ final class CallAgent {
         return { pcm in input.append(pcm) }
     }
 
+    /// A fresh call can skip `begin` (e.g. starting muted). Clear the previous
+    /// conversation even then, before a later route rebuild can resume it.
+    func resetConversation() {
+        userOwnsCall = false
+        history.removeAll()
+        unanswered.removeAll()
+        localUtterances.removeAll()
+        handBackIndex = nil
+        manualRecords.removeAll()
+        manualCaptureActive = false
+        pendingRealtimeContext.removeAll()
+    }
+
     /// Starts a call. Replies only after the far end speaks first, which is
     /// how a call one answers goes; use `speakFirst` to open it instead.
     /// `resuming` keeps what was said so far, for a session rebuilt mid-call
     /// (an audio device came back, say) that is still the same conversation.
     func begin(_ config: Config, resuming: Bool = false) {
         let shouldInterrupt = phase.isActive || isFailed || !unsettledTurns.isEmpty
-        let wasHandedOver = phase == .handedOver || (phase == .off && endedHandedOver)
         stopActiveOutput(interrupting: shouldInterrupt)
         self.config = config
-        if !resuming {
-            history = []
-            unanswered = []
-            manualRecords = []
-            manualBaseRecords = []
-            manualCaptureActive = false
+        if !resuming { resetConversation() }
+        // Credentials may have been loading when the user muted output.
+        if isOutputMuted || isOriginalHeld || userOwnsCall {
+            userOwnsCall = true
+            if config.backend == .doubaoRealtime { beginManualCapture() }
+            phase = .handedOver
+            return
         }
-        lastLocal = nil
-        // A call we had taken over stays ours across a rebuild.
-        phase = resuming && wasHandedOver ? .handedOver : .listening
+        phase = .listening
         if config.backend == .doubaoRealtime {
             startRealtime(config, resuming: resuming)
             return
@@ -237,10 +293,7 @@ final class CallAgent {
     }
 
     func end() {
-        if manualCaptureActive { flushUnanswered(); captureManualRecords() }
-        // Ending twice (stop, then the restart's own reset) must not
-        // forget how the first one found the call.
-        if phase != .off { endedHandedOver = phase == .handedOver }
+        if manualCaptureActive { flushUnanswered() }
         let shouldInterrupt = phase.isActive || isFailed || !unsettledTurns.isEmpty
         stopActiveOutput(interrupting: shouldInterrupt)
         config = nil
@@ -272,7 +325,7 @@ final class CallAgent {
     /// Opens with a model-written greeting in legacy mode, or a literal short
     /// greeting in realtime mode, whose speech API does not infer text answers.
     func speakFirst() {
-        guard phase == .listening, !isRealtimeConnecting else { return }
+        guard phase == .listening, !isRealtimeConnecting, !isOutputMuted else { return }
         if config?.backend == .doubaoRealtime {
             realtimeAcceptsOutput = true
             // This API speaks supplied text; it does not turn a text prompt
@@ -301,7 +354,7 @@ final class CallAgent {
         if config?.backend == .doubaoRealtime {
             // The realtime model consumes PCM itself. AST text is only used
             // to remember the human-held part while realtime input is muted.
-            if phase == .handedOver { unanswered.append(text) }
+            if manualCaptureActive { unanswered.append(text) }
             return
         }
         unanswered.append(text)
@@ -313,8 +366,20 @@ final class CallAgent {
     func noteLocalSpeech() {
         if phase.isActive {
             takeOver()
-        } else if (phase == .handedOver || isFailed),
-                  !unsettledTurns.isEmpty || audioTurn > lastInterruptedTurn {
+            return
+        }
+        guard phase == .handedOver || isFailed else { return }
+        if isFailed && !userOwnsCall {
+            // A person can take over after the connection has already failed.
+            // Keep the failure visible and the manual retry available, but
+            // never let a route rebuild silently give the call back.
+            userOwnsCall = true
+            if config?.backend == .doubaoRealtime {
+                detachRealtime()
+                beginManualCapture()
+            }
+        }
+        if !unsettledTurns.isEmpty || audioTurn > lastInterruptedTurn {
             // After `hang_up = true` (`.handedOver`) or a partial TTS failure
             // (`.failed`), agent audio may still be playing or queued behind
             // draining user speech. Silence it without clearing `.failed` so
@@ -324,42 +389,82 @@ final class CallAgent {
         }
     }
 
-    /// Something the user said themselves, in the far end's language when
-    /// the translation is known. `utterance` names the sentence it belongs
-    /// to: a sentence translated in parts arrives again whole as each part
-    /// lands, and replaces what it said before rather than adding to it.
-    func noteLocal(_ sentence: String, utterance: String? = nil) {
+    /// Reserve a place without telling the model that untranslated text has
+    /// already been heard. New questions remain separate from the old answer.
+    func noteLocalSource(_ id: String, afterHandBack: Bool) {
+        guard config != nil, !localUtterances.contains(where: { $0.id == id }) else { return }
+        if !afterHandBack { flushUnanswered() }
+        let index = afterHandBack ? handBackIndex ?? history.count : history.count
+        localUtterances.append(.init(id: id, index: index, translated: false))
+        if localUtterances.count > 128 { localUtterances.removeFirst() }
+    }
+
+    /// One cumulative translation can be corrected after several later turns.
+    func noteLocal(_ sentence: String, utterance: String? = nil, afterHandBack: Bool = false) {
         let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard config != nil, !text.isEmpty else { return }
-        if let utterance, let last = lastLocal, last.utterance == utterance,
-           history.indices.contains(last.index), history[last.index].role == .assistant {
-            history[last.index].content = text
-            if manualCaptureActive { captureManualRecords() }
+        if let utterance { noteLocalSource(utterance, afterHandBack: afterHandBack) }
+        let slot = localUtterances.firstIndex { $0.id == utterance }
+        if let slot, localUtterances[slot].translated {
+            history[localUtterances[slot].index].content = text
+            if isRealtimeConnecting { pendingRealtimeContext = Self.contextPairs(history) }
             return
         }
-        flushUnanswered()
-        history.append(.init(role: .assistant, content: text))
-        lastLocal = utterance.map { ($0, history.count - 1) }
-        if manualCaptureActive { captureManualRecords() }
+        if slot == nil && !afterHandBack { flushUnanswered() }
+        let fallback = afterHandBack ? handBackIndex ?? history.count : history.count
+        let index = slot.map { localUtterances[$0].index } ?? fallback
+        // Two untranslated sentences can share an insertion point. Retain
+        // their source order even if the second translation arrives first.
+        for i in localUtterances.indices {
+            let other = localUtterances[i]
+            let follows = other.translated || i > (slot ?? localUtterances.count)
+            if other.index > index || (other.index == index && follows) {
+                localUtterances[i].index += 1
+            }
+        }
+        if let slot { localUtterances[slot].translated = true }
+        if let boundary = handBackIndex, index < boundary || (index == boundary && afterHandBack) {
+            handBackIndex = boundary + 1
+        }
+        for i in manualRecords.indices where manualRecords[i] >= index { manualRecords[i] += 1 }
+        for i in unsettledTurns.indices {
+            if let tracked = unsettledTurns[i].historyIndex, tracked >= index {
+                unsettledTurns[i].historyIndex = tracked + 1
+            }
+        }
+        history.insert(.init(role: .assistant, content: text), at: index)
+        rememberManualRecord(index)
+        if isRealtimeConnecting { pendingRealtimeContext = Self.contextPairs(history) }
     }
 
     func takeOver() {
-        guard config != nil else { return }
+        guard config != nil, phase != .handedOver else { return }
+        userOwnsCall = true
         let isRealtime = config?.backend == .doubaoRealtime
         if isRealtime {
-            realtimeInput.install(nil)
-            invalidateRealtimeOutput()
-            realtime?.cancelResponse()
-            realtime?.setMuted(true)
+            // Handback always creates a new paid session. Retire the old
+            // one now so a late close/failure cannot reclaim the floor.
+            detachRealtime(cancelResponse: true)
         }
         interruptPendingOutput()
         if isRealtime {
             finishRealtimeTurn(interrupted: true)
-            manualHistoryStart = history.last?.role == .user ? max(0, history.count - 1) : history.count
-            manualBaseRecords = manualRecords
-            manualCaptureActive = true
+            beginManualCapture()
         }
         phase = .handedOver
+    }
+
+    private func beginManualCapture() {
+        guard !manualCaptureActive else { return }
+        if history.last?.role == .user { rememberManualRecord(history.count - 1) }
+        manualCaptureActive = true
+    }
+
+    private func rememberManualRecord(_ index: Int) {
+        guard !manualRecords.contains(index) else { return }
+        let position = manualRecords.firstIndex { $0 > index } ?? manualRecords.endIndex
+        manualRecords.insert(index, at: position)
+        if manualRecords.count > 40 { manualRecords.removeFirst() }
     }
 
     /// Skip includes speech that is already on the board but has not yet
@@ -378,10 +483,13 @@ final class CallAgent {
     }
 
     func handBack() {
-        guard config != nil, phase == .handedOver || isFailed else { return }
+        guard canHandBack else { return }
+        userOwnsCall = false
         playbackSink?.handBack()
+        let hadUnanswered = !unanswered.isEmpty
+        flushUnanswered()
+        handBackIndex = history.count
         if let config, config.backend == .doubaoRealtime {
-            if manualCaptureActive { flushUnanswered(); captureManualRecords() }
             manualCaptureActive = false
             // The provider acknowledges session.update but the live model
             // retained its original brief in verified calls. A human handback
@@ -396,7 +504,7 @@ final class CallAgent {
         // An opening that failed is owed too: nothing was said yet at all.
         let owed = isFailed && (history.last?.role == .user || history.isEmpty)
         phase = .listening
-        if !unanswered.isEmpty || owed { scheduleReply(after: replyDelay) }
+        if hadUnanswered || owed { scheduleReply(after: replyDelay) }
     }
 
     private var isFailed: Bool {
@@ -404,12 +512,20 @@ final class CallAgent {
         return false
     }
 
-    private func detachRealtime() {
+    private func detachRealtime(cancelResponse: Bool = false) {
         realtimeEpoch &+= 1
         invalidateRealtimeOutput()
         realtimeInput.install(nil)
         realtime?.onEvent = nil
-        realtime?.abort()
+        if cancelResponse {
+            realtime?.cancelResponse()
+            realtime?.setMuted(true)
+        }
+        if cancelResponse && !isRealtimeConnecting {
+            realtime?.closeAfterTakeover()
+        } else {
+            realtime?.abort()
+        }
         realtime = nil
         isRealtimeConnecting = false
         pendingRealtimeContext = []
@@ -435,7 +551,7 @@ final class CallAgent {
         realtimeResponseID = nil
         realtimeCanceledIDs = []
         pendingRealtimeContext = resuming ? Self.contextPairs(history) : []
-        realtimeAcceptsOutput = phase != .handedOver
+        realtimeAcceptsOutput = true
         let session = services.makeRealtime(.init(
             apiKey: config.speech.accessToken, instructions: realtimeInstructions(config),
             voice: config.realtimeVoice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -457,7 +573,6 @@ final class CallAgent {
             }
         }
         session.connect()
-        if phase == .handedOver { session.setMuted(true) }
     }
 
     private func handleRealtime(_ event: DoubaoRealtimeClient.Event) {
@@ -491,7 +606,16 @@ final class CallAgent {
         case .responseText, .audio, .audioComplete, .responseDone:
             guard phase != .handedOver, realtimeAcceptsOutput,
                   event.responseID.map({ !realtimeCanceledIDs.contains($0) }) ?? true else { return }
-            if let id = event.responseID, realtimeResponseID != id {
+            // An initial text or audio delta can precede the first named
+            // event. Attach the ID to the existing turn without losing its
+            // provisional caption or an already queued playback receipt.
+            if realtimeAudioTurn != 0, realtimeResponseID == nil {
+                realtimeResponseID = event.responseID
+            }
+            let startsAnonymous = realtimeAudioTurn == 0 && event.responseID == nil
+                && (event.kind == .responseText || event.kind == .audio)
+            let startsNamed = event.responseID.map { realtimeResponseID != $0 } ?? false
+            if startsAnonymous || startsNamed {
                 if realtimeResponseID != nil {
                     if !realtimeCommitted, realtimeAudioTurn != 0 {
                         emitInterrupt(through: realtimeAudioTurn)
@@ -501,7 +625,7 @@ final class CallAgent {
                     emitInterrupt(through: prevMax)
                     settleUnsettledTurns(through: prevMax, interrupted: true)
                 }
-                realtimeResponseID = id
+                realtimeResponseID = event.responseID
                 realtimeText = ""
                 realtimePublished = nil
                 realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
@@ -514,18 +638,16 @@ final class CallAgent {
                 if let text = event.text {
                     realtimeText = event.isFinal ? text : realtimeText + text
                     guard !realtimeText.isEmpty else { break }
-                    let turn = Turn(say: realtimeText, gloss: "", hangsUp: false)
-                    if let previous = realtimePublished { onTurnUpdated?(previous, turn) }
-                    else if !turn.say.isEmpty { onTurn?(turn) }
+                    let previous = realtimePublished
+                    var turn = previous ?? Turn(say: realtimeText, gloss: "", hangsUp: false)
+                    turn.say = realtimeText
                     realtimePublished = turn
+                    if let previous { onTurnUpdated?(previous, turn) }
+                    else { onTurn?(turn) }
                     phase = .speaking
                 }
             case .audio:
                 if let audio = event.audio, !audio.isEmpty {
-                    if realtimeAudioTurn == 0 {
-                        realtimeAudioTurn = nextAudioTurn()
-                        realtimeAudioState = OSAllocatedUnfairLock(initialState: AudioState())
-                    }
                     let turnID = realtimeAudioTurn
                     let stateLock = realtimeAudioState
                     realtimeAudioOpen = true
@@ -602,26 +724,19 @@ final class CallAgent {
                 if !turn.say.isEmpty {
                     history.append(.init(role: .assistant, content: turn.say))
                     realtimeCommitted = true
+                    onTurnConfirmed?(turn)
                 }
             } else if !interrupted, state.queued, !state.dropped {
                 unsettledTurns.append(.init(
                     turnID: turnID, turn: turn, historyIndex: nil, state: realtimeAudioState
                 ))
-                realtimePublished = nil
-                realtimeResponseID = nil
-                realtimeAudioTurn = 0
-                realtimeCommitted = false
-                return
             } else {
                 onTurnWithdrawn?(turn)
-                realtimePublished = nil
             }
         }
-        if interrupted || realtimeCommitted {
-            realtimePublished = nil
-            realtimeAudioTurn = 0
-            realtimeCommitted = false
-        }
+        realtimePublished = nil
+        realtimeAudioTurn = 0
+        realtimeCommitted = false
         realtimeResponseID = nil
     }
 
@@ -674,33 +789,47 @@ final class CallAgent {
         first.isEmpty ? second : first + "\n" + second
     }
 
+    /// Keep the beginning for context and the end for a correction or the
+    /// actual question. Make omissions explicit and preserve whole characters.
     private static func boundedText(_ text: String, bytes limit: Int) -> String {
-        var output = ""
-        var bytes = 0
-        for character in text {
-            let count = character.utf8.count
-            guard bytes + count <= limit else { break }
-            output.append(character)
-            bytes += count
+        guard text.utf8.count > limit else { return text }
+        let marker = "…"
+        let available = limit - marker.utf8.count
+        guard available > 0 else { return "" }
+        var start = text.startIndex
+        var used = 0
+        while start < text.endIndex {
+            let bytes = text[start].utf8.count
+            guard used + bytes <= available / 2 else { break }
+            used += bytes
+            text.formIndex(after: &start)
         }
-        return output
+        var end = text.endIndex
+        while end > start {
+            let previous = text.index(before: end)
+            let bytes = text[previous].utf8.count
+            guard used + bytes <= available else { break }
+            used += bytes
+            end = previous
+        }
+        return text[..<start] + marker + text[end...]
     }
 
-    private func captureManualRecords() {
-        let latest = manualBaseRecords + history.dropFirst(manualHistoryStart)
+    private func manualContext() -> [ChatCompletionClient.Message] {
         var remaining = 16_000
         var bounded: [ChatCompletionClient.Message] = []
-        for var message in latest.suffix(40).reversed() {
+        for index in manualRecords.reversed() {
+            var message = history[index]
             message.content = Self.boundedText(message.content, bytes: min(4_000, remaining))
             if message.content.isEmpty { continue }
             remaining -= message.content.utf8.count
             bounded.append(message)
         }
-        manualRecords = bounded.reversed()
+        return bounded.reversed()
     }
 
     private func realtimeInstructions(_ config: Config) -> String {
-        let manual = manualRecords.map { "\($0.role == .user ? "对方" : "用户本人")：\($0.content)" }
+        let manual = manualContext().map { "\($0.role == .user ? "对方" : "用户本人")：\($0.content)" }
             .joined(separator: "\n")
         return """
         你正在替用户本人打一通电话。以用户本人的第一人称自然回答，只说\(Self.languageName(config.theirLanguage))。
@@ -749,10 +878,13 @@ final class CallAgent {
     private func settleTurn(_ turnID: Int, played: Bool) {
         guard let position = unsettledTurns.firstIndex(where: { $0.turnID == turnID }) else { return }
         let entry = unsettledTurns.remove(at: position)
-        if played {
+        // A rendered chunk can still be waiting for its MainActor callback
+        // when interruption synchronously drops another chunk of that turn.
+        if played || entry.state.withLock({ $0.heard }) {
             if entry.historyIndex == nil, !entry.turn.say.isEmpty {
                 history.append(.init(role: .assistant, content: entry.turn.say))
             }
+            onTurnConfirmed?(entry.turn)
         } else if let index = entry.historyIndex {
             withdraw(entry.turn, at: index)
         } else {
@@ -816,18 +948,56 @@ final class CallAgent {
     private func flushUnanswered() {
         guard !unanswered.isEmpty else { return }
         history.append(.init(role: .user, content: unanswered.joined(separator: " ")))
+        if manualCaptureActive { rememberManualRecord(history.count - 1) }
         unanswered.removeAll()
+    }
+
+    /// Up to twenty recent QA exchanges plus the current question. Limit
+    /// UTF-8 bytes as well as count so one long transcription cannot consume
+    /// the entire request. Only the wire context is windowed.
+    private func chatMessages(_ config: Config) -> [ChatCompletionClient.Message] {
+        var remaining = 16_000
+        var recent: [ChatCompletionClient.Message] = []
+        for var message in history.suffix(41).reversed() {
+            message.content = Self.boundedText(message.content, bytes: 4_000)
+            let bytes = message.content.utf8.count
+            guard bytes <= remaining else { break }
+            remaining -= bytes
+            recent.append(message)
+        }
+        if recent.count < history.count {
+            // Start at a question, never the detached answer of an older pair.
+            while recent.count > 1, recent.last?.role == .assistant { recent.removeLast() }
+        }
+
+        var prompt = Self.systemPrompt(config)
+        var corrections: [String] = []
+        let first = history.count - recent.count
+        remaining = 4_000
+        for index in manualRecords.suffix(8).reversed() where index < first {
+            let text = Self.boundedText(history[index].content, bytes: remaining)
+            guard !text.isEmpty else { break }
+            corrections.append(text)
+            remaining -= text.utf8.count
+        }
+        if !corrections.isEmpty {
+            prompt += "\n用户本人在此前接管时说过的话（按时间顺序，以最新修正为准）：\n"
+                + corrections.reversed().joined(separator: "\n")
+        }
+        var messages = [ChatCompletionClient.Message(role: .system, content: prompt)]
+        if history.isEmpty {
+            messages.append(.init(role: .user, content: Self.openingCue))
+        } else {
+            messages.append(contentsOf: recent.reversed())
+        }
+        return messages
     }
 
     private func reply(generation expected: Int) async {
         guard let config, generation == expected else { return }
         flushUnanswered()
         phase = .thinking
-        var messages = [ChatCompletionClient.Message(role: .system, content: Self.systemPrompt(config))]
-        messages += history
-        if history.isEmpty {
-            messages.append(ChatCompletionClient.Message(role: .user, content: Self.openingCue))
-        }
+        let messages = chatMessages(config)
         let raw: String
         do {
             raw = try await services.complete(messages, config.chat)
@@ -847,9 +1017,6 @@ final class CallAgent {
         }
         let turnIndex = history.count
         history.append(.init(role: .assistant, content: turn.say))
-        lastLocal = nil
-        onTurn?(turn)
-        phase = .speaking
 
         let playbackSink = self.playbackSink
         let onAudio = self.onAudio
@@ -857,6 +1024,8 @@ final class CallAgent {
         let audioState = OSAllocatedUnfairLock(initialState: AudioState())
         unsettledTurns.append(.init(turnID: turnID, turn: turn, historyIndex: turnIndex, state: audioState))
         activeReplyAudio = (turnID, audioState)
+        onTurn?(turn)
+        phase = .speaking
         var failure: (any Error)?
         do {
             try await services.synthesize(
@@ -918,21 +1087,27 @@ final class CallAgent {
         }
         emitSpeechEnd(turn: turnID)
         replyTask = nil
+        userOwnsCall = turn.hangsUp
         phase = turn.hangsUp ? .handedOver : .listening
         if phase == .listening, !unanswered.isEmpty { scheduleReply(after: replyDelay) }
     }
 
     private func withdraw(_ turn: Turn, at index: Int) {
+        // Board identity is independent of the mutable prompt history.
+        defer { onTurnWithdrawn?(turn) }
         guard history.indices.contains(index), history[index].role == .assistant,
               history[index].content == turn.say else { return }
         history.remove(at: index)
-        if let last = lastLocal, last.index > index { lastLocal = (last.utterance, last.index - 1) }
+        for i in manualRecords.indices where manualRecords[i] > index { manualRecords[i] -= 1 }
+        for i in localUtterances.indices where localUtterances[i].index > index {
+            localUtterances[i].index -= 1
+        }
+        if let boundary = handBackIndex, boundary > index { handBackIndex = boundary - 1 }
         for i in unsettledTurns.indices {
             if let tracked = unsettledTurns[i].historyIndex, tracked > index {
                 unsettledTurns[i].historyIndex = tracked - 1
             }
         }
-        onTurnWithdrawn?(turn)
     }
 
     // MARK: - prompt
@@ -943,8 +1118,8 @@ final class CallAgent {
     static func systemPrompt(_ config: Config) -> String {
         let theirs = languageName(config.theirLanguage)
         let mine = languageName(config.myLanguage)
-        let goal = config.goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        let materials = config.materials.trimmingCharacters(in: .whitespacesAndNewlines)
+        let goal = boundedText(config.goal.trimmingCharacters(in: .whitespacesAndNewlines), bytes: 2_000)
+        let materials = boundedText(config.materials.trimmingCharacters(in: .whitespacesAndNewlines), bytes: 16_000)
         return """
         你正在替用户本人打一通电话。请以用户本人的第一人称说话，不要提及自己是 AI 或助手。
         通话目标：\(goal.isEmpty ? "根据参考资料，礼貌、高效地完成沟通。" : goal)
@@ -973,20 +1148,26 @@ final class CallAgent {
         return codes[code]
     }
 
-    /// Reads the model's JSON, tolerating prose or code fences around it. A
-    /// reply that is not JSON at all is spoken as it stands.
+    /// Tolerate prose and Markdown fences around a valid turn. Never pass a
+    /// partial object, reasoning block, or schema error through to speech.
     static func parseTurn(_ raw: String) -> Turn {
-        if let open = raw.firstIndex(of: "{"), let close = raw.lastIndex(of: "}"), open < close,
-           let object = try? JSONSerialization.jsonObject(
-               with: Data(raw[open...close].utf8)) as? [String: Any],
-           let say = object["say"] as? String {
-            return Turn(
-                say: say.trimmingCharacters(in: .whitespacesAndNewlines),
-                gloss: (object["gloss"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                hangsUp: object["hang_up"] as? Bool ?? false
-            )
+        let text = ChatCompletionClient.withoutReasoning(raw)
+        let invalid = Turn(say: "", gloss: "", hangsUp: false)
+        if text.hasPrefix("[") { return invalid }
+        guard let open = text.firstIndex(of: "{") else {
+            guard !text.contains("}"), !text.contains("```") else { return invalid }
+            return Turn(say: text, gloss: "", hangsUp: false)
         }
-        return Turn(say: raw.trimmingCharacters(in: .whitespacesAndNewlines), gloss: "", hangsUp: false)
+        guard let close = text.lastIndex(of: "}"), open < close,
+              !text[..<open].contains("["), !text[close...].contains("{"),
+              let object = try? JSONSerialization.jsonObject(
+                  with: Data(text[open...close].utf8)) as? [String: Any],
+              let say = object["say"] as? String else { return invalid }
+        return Turn(
+            say: say.trimmingCharacters(in: .whitespacesAndNewlines),
+            gloss: (object["gloss"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            hangsUp: object["hang_up"] as? Bool ?? false
+        )
     }
 
     #if DEBUG
