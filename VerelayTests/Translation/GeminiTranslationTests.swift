@@ -3808,4 +3808,553 @@ struct GeminiIntegrationTests {
         await fClient.finishLive()
         #expect(ContinuousClock.now - beforeStop < .seconds(3.0))
     }
+
+    // MARK: - Idle Session Reset (Issue #1)
+
+    /// Fails if a translating audio session fails to reset once after sustained quiet
+    /// (including when `SilenceGate` stops uploading before 2.5 s of output silence),
+    /// loops resets during prolonged silence across `sweep()` ticks, flushes queued
+    /// playback via a second `.streamStarted`, or burns 7 s draining an idle reset socket.
+    @MainActor
+    @Test func idleResetReplacesSessionOnceAfterVoiceOutputAndPreservesPlaybackAndFastFinish() async throws {
+        let speechPCM = makePCM(sampleCount: 12_000, amplitude: 8_000) // 0.5 s at 24 kHz
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+
+        let connCount = LockedBox(0)
+        let conn0Audio = LockedBox(0)
+        let conn1Audio = LockedBox(0)
+        let conn2Audio = LockedBox(0)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            connCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ir-\(index)"]])
+                    if index == 1 {
+                        // Stream silence PCM onto fresh conn 1 to verify removing `hasProducedVoice`
+                        // would trigger repeated resets across short sweep ticks.
+                        for i in 1...4 {
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(i * 60)) {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                                ])
+                            }
+                        }
+                    }
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let n = conn0Audio.withLock { c -> Int in c += 1; return c }
+                    guard n == 1 else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "第一轮。"],
+                            "outputTranscription": ["text": "Turn one."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                } else if index == 1 {
+                    let n = conn1Audio.withLock { c -> Int in c += 1; return c }
+                    guard n == 1 else { return }
+                    // Send only 4 silence frames (1.0 s < 2.5 s) simulating a slow reply whose
+                    // `SilenceGate` paused upload before `segments.isActive` cleared.
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "第二轮。"],
+                            "outputTranscription": ["text": "Turn two."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<4 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                } else if index == 2 {
+                    conn2Audio.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
+        defer { player.stop() }
+        let playbackPath = TranslationPlaybackPath()
+        playbackPath.install(player)
+        defer { playbackPath.stop() }
+
+        let streamStarts = LockedBox(0)
+        let readyCount = LockedBox(0)
+        let translations = LockedBox<[String]>([])
+        let terminal = LockedBox<[String]>([])
+        let batcher = TranslationEventBatcher(
+            label: "test.idle.reset",
+            deliver: { _ in },
+            deliverAudio: { data in playbackPath.enqueue(data) },
+            audioEvent: { event in playbackPath.audioEvent(event) }
+        )
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                sweepInterval: 0.05,
+                idleResetQuietWindow: 0.25
+            ),
+            diagnosticLabel: "test-idle-reset"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .streamStarted: streamStarts.withLock { $0 += 1 }
+            case .sessionReady: readyCount.withLock { $0 += 1 }
+            case .translationComplete(let t): if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+            batcher.submit(event)
+        }
+
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        // Turn 1 produces voice on conn 0; after 0.25 s quiet, client swaps cleanly to conn 1.
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) {
+            translations.current == ["Turn one."] && readyCount.current == 2
+        })
+        #expect(connCount.current == 2)
+        #expect(streamStarts.current == 1)
+        #expect(player.queuedTranslationSeconds >= 0.45)
+
+        // Prolonged silence across 8+ sweep ticks on fresh unused conn 1 must NOT trigger another reset.
+        try await Task.sleep(for: .milliseconds(450))
+        #expect(connCount.current == 2)
+
+        // Turn 2 travels on fresh conn 1; even with < 2.5 s output silence, idle reset still fires to conn 2.
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) {
+            translations.current == ["Turn one.", "Turn two."] && readyCount.current == 3
+        })
+        #expect(conn1Audio.current == 1)
+        #expect(connCount.current == 3)
+        #expect(streamStarts.current == 1)
+
+        // Stopping immediately on the fresh idle conn 2 must skip the 7 s artificial drain.
+        let beforeStop = ContinuousClock.now
+        await client.finishLive()
+        #expect(ContinuousClock.now - beforeStop < .seconds(1))
+        #expect(terminal.current == ["finished"])
+        #expect(conn2Audio.current == 0)
+    }
+
+    /// Fails if idle reset fires on an unused session, a transcribe-only session, a
+    /// text-only (`wantsAudio == false`) session, or a quiet turn (< -40 dBFS RMS)
+    /// whose source transcript arrived before its delayed voice translation; also
+    /// verifies late `inputTranscription` after `outputTranscription` in text-only mode
+    /// does not break `finishLive()`.
+    @Test func idleResetSkipsUnusedTranscribeTextOnlyAndPendingVoiceTurns() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        // Below SilenceGate.hasActiveSpeech RMS threshold (328) so ONLY `lastSourceTextAt` protects it.
+        let quietVoice = makePCM(sampleCount: 640, amplitude: 200)
+
+        // 1. Unused, transcribe-only, and text-only sessions never reset; text-only late ASR still finishes cleanly.
+        for (target, wantsAudio) in [(Optional("en"), true), (nil, false), (Optional("en"), false)] {
+            let connCount = LockedBox(0)
+            let server = try await LoopbackWebSocketServer { index, conn in
+                connCount.withLock { $0 += 1 }
+                LoopbackWebSocketServer.receiveText(conn) { text in
+                    if text.contains("\"setup\"") {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sk-\(index)"]])
+                    } else if text.contains("\"realtimeInput\"") {
+                        // Emit translation BEFORE source transcript to ensure `lastSourceTextAt` does not
+                        // pollute `lastActiveSpeechSentAt` for `finishLive()`.
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "outputTranscription": ["text": "Test."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["inputTranscription": ["text": "测试。"]],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                    }
+                }
+            }
+            defer { server.stop() }
+            let terminal = LockedBox<[String]>([])
+            let client = GeminiTranslationClient(
+                config: .init(
+                    auth: .developerAPIKey("test-key"),
+                    sourceLanguage: "zh",
+                    targetLanguage: target,
+                    wantsAudio: wantsAudio,
+                    customURL: server.url,
+                    finishDrainMaxSeconds: 0.4,
+                    sweepInterval: 0.05,
+                    idleResetQuietWindow: 0.15
+                ),
+                diagnosticLabel: "test-idle-skip"
+            )
+            defer { client.close() }
+            client.onEvent = { event in
+                switch event.payload {
+                case .finished: terminal.withLock { $0.append("finished") }
+                case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+                default: break
+                }
+            }
+            client.connect()
+            #expect(await client.waitUntilReady(timeout: 5))
+            if target == nil || !wantsAudio {
+                client.sendAudio(loud)
+            }
+            try await Task.sleep(for: .milliseconds(350))
+            #expect(connCount.current == 1)
+            await client.finishLive()
+            #expect(terminal.current == ["finished"])
+        }
+
+        // 2. Quiet speech (< -40 dBFS) whose source-only transcript arrives before delayed voice
+        //    must defer idle reset via `lastSourceTextAt` until the delayed voice completes.
+        let connCount = LockedBox(0)
+        let turnCount = LockedBox(0)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            connCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "pv-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let turn = turnCount.withLock { c -> Int in c += 1; return c }
+                    if turn == 1 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "第一句。"],
+                                "outputTranscription": ["text": "First."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                    } else if turn == 2 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["inputTranscription": ["text": "轻声延迟句。"]],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(1_000)) {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "outputTranscription": ["text": "Delayed quiet voice."],
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                                ])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                finishDrainMaxSeconds: 0.3,
+                idleResetQuietWindow: 1.5
+            ),
+            diagnosticLabel: "test-idle-pending-voice"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            if case .translationComplete(let t) = event.payload, !t.isEmpty {
+                translations.withLock { $0.append(t) }
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) { translations.current == ["First."] })
+        // Send quiet speech (< -40 dBFS RMS) at 0.7 s; delayed voice arrives at ~1.7 s
+        // (> 1.5 s from turn 1, < 1.5 s from ASR at 0.7 s), proving `lastSourceTextAt` protects it.
+        try await Task.sleep(for: .milliseconds(700))
+        client.sendAudio(quietVoice)
+        #expect(await waitUntil(timeout: .seconds(5)) { translations.current == ["First.", "Delayed quiet voice."] })
+        #expect(await waitUntil(timeout: .seconds(4)) { connCount.current == 2 })
+    }
+
+    /// Fails if an idle-reset candidate failure (transient or quota) disrupts the healthy
+    /// active session or loops retries, if speech during candidate handshake stalls instead
+    /// of staying on `active`, or if GoAway and idle reset double-rotate.
+    @Test func idleResetPreservesActiveOnCandidateFailureOrSpeechAndYieldsToGoAway() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        let roomNoise = makePCM(sampleCount: 640, amplitude: 120)
+
+        // Part A: Candidate rejected (WS 1008 quota) while continuous noise uploads -> active stays healthy, no retry loop.
+        let connCountA = LockedBox(0)
+        let conn1Rejected = LockedBox(false)
+        let conn0Turns = LockedBox(0)
+        let serverA = try await LoopbackWebSocketServer { index, conn in
+            connCountA.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "cf-0"]])
+                    } else {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        conn1Rejected.withLock { $0 = true }
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let n = conn0Turns.withLock { c -> Int in c += 1; return c }
+                    if n == 1 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "一。"],
+                                "outputTranscription": ["text": "One."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                    } else if n == 6 {
+                        // Later turn after candidate rejection still translates seamlessly on conn 0.
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "继续。"],
+                                "outputTranscription": ["text": "Still healthy."],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        defer { serverA.stop() }
+
+        let translationsA = LockedBox<[String]>([])
+        let failuresA = LockedBox<[String]>([])
+        let clientA = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: serverA.url,
+                sweepInterval: 0.05,
+                idleResetQuietWindow: 0.2
+            ),
+            diagnosticLabel: "test-idle-candidate-fail"
+        )
+        defer { clientA.close() }
+        clientA.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t): if !t.isEmpty { translationsA.withLock { $0.append(t) } }
+            case .failed(let m): failuresA.withLock { $0.append(m) }
+            default: break
+            }
+        }
+        clientA.connect()
+        #expect(await clientA.waitUntilReady(timeout: 5))
+        clientA.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) { conn1Rejected.current })
+        // Keep feeding room noise across multiple sweep ticks; must NOT loop retries or fail active conn 0.
+        for _ in 0..<4 {
+            clientA.sendAudio(roomNoise)
+            try await Task.sleep(for: .milliseconds(70))
+        }
+        #expect(connCountA.current == 2)
+        #expect(failuresA.current.isEmpty)
+        #expect(!clientA.isFailed)
+        clientA.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) {
+            translationsA.current == ["One.", "Still healthy."]
+        })
+
+        // Part B: Speech arriving while candidate is handshaking cancels candidate and sends immediately on active conn 0.
+        let candidateStarted = LockedBox(false)
+        let conn0FrameCount = LockedBox(0)
+        let conn1FrameCount = LockedBox(0)
+        let serverB = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "hs-0"]])
+                    } else {
+                        candidateStarted.withLock { $0 = true }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) {
+                            LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "hs-1"]])
+                        }
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let n = conn0FrameCount.withLock { c -> Int in c += 1; return c }
+                    if n == 1 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "一。"],
+                                "outputTranscription": ["text": "One."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                    } else if n == 2 {
+                        // Delay reply to 400 ms (AFTER candidate's 250 ms setupComplete) so the test
+                        // fails if candidate wasn't cancelled and swapped away from active conn 0.
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(400)) {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "inputTranscription": ["text": "立即可用。"],
+                                    "outputTranscription": ["text": "Immediate on active."],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                                ])
+                            }
+                        }
+                    }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    conn1FrameCount.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { serverB.stop() }
+
+        let translationsB = LockedBox<[String]>([])
+        let readyCountB = LockedBox(0)
+        let clientB = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: serverB.url,
+                idleResetQuietWindow: 0.2
+            ),
+            diagnosticLabel: "test-idle-speech-cancels-candidate"
+        )
+        defer { clientB.close() }
+        clientB.onEvent = { event in
+            switch event.payload {
+            case .sessionReady: readyCountB.withLock { $0 += 1 }
+            case .translationComplete(let t): if !t.isEmpty { translationsB.withLock { $0.append(t) } }
+            default: break
+            }
+        }
+        clientB.connect()
+        #expect(await clientB.waitUntilReady(timeout: 5))
+        clientB.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) { candidateStarted.current })
+        // User speaks while candidate is handshaking -> cancels candidate and stays on conn 0 past candidate's 250 ms setup.
+        clientB.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) {
+            translationsB.current == ["One.", "Immediate on active."]
+        })
+        #expect(readyCountB.current == 1)
+        #expect(conn1FrameCount.current == 0)
+
+        // Part C: GoAway (0.15 s) takes priority over longer idleResetQuietWindow (2.5 s) with zero double rotation.
+        let connCountC = LockedBox(0)
+        let serverC = try await LoopbackWebSocketServer { index, conn in
+            connCountC.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ga-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "一。"],
+                            "outputTranscription": ["text": "One."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                    }
+                }
+            }
+        }
+        defer { serverC.stop() }
+
+        let readyC = LockedBox(0)
+        let clientC = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: serverC.url,
+                goAwayQuietInputWindow: 0.15,
+                idleResetQuietWindow: 2.5
+            ),
+            diagnosticLabel: "test-idle-goaway-priority"
+        )
+        defer { clientC.close() }
+        clientC.onEvent = { event in
+            if case .sessionReady = event.payload { readyC.withLock { $0 += 1 } }
+        }
+        clientC.connect()
+        #expect(await clientC.waitUntilReady(timeout: 5))
+        let sentAt = ContinuousClock.now
+        clientC.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { readyC.current == 2 })
+        // Must rotate via GoAway (< 2.0 s), well before the 2.5 s idle reset window.
+        #expect(ContinuousClock.now - sentAt < .seconds(2))
+        let logsC = LogStore.shared.snapshot().map(\.message).filter { $0.contains("[test-idle-goaway-priority]") }
+        #expect(!logsC.contains { $0.contains("idle reset") })
+        try await Task.sleep(for: .milliseconds(800))
+        #expect(connCountC.current == 2)
+    }
 }

@@ -30,6 +30,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         var handshakeTimeout: TimeInterval = GeminiTranslationClient.handshakeTimeout
         var dormantAfter: TimeInterval = GeminiTranslationClient.dormantAfter
         var sweepInterval: TimeInterval = GeminiTranslationClient.defaultSweepInterval
+        var idleResetQuietWindow: TimeInterval = GeminiTranslationClient.defaultIdleResetQuietWindow
         #endif
     }
 
@@ -42,7 +43,10 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         var isStarted = false
         var sendInFlight = false
         var hasReceivedInput = false
+        var hasProducedVoice = false
+        var idleResetAttempted = false
         var lastActiveSpeechSentAt: ContinuousClock.Instant?
+        var lastSourceTextAt: ContinuousClock.Instant?
         var lastOutputAt: ContinuousClock.Instant?
         var lastPingAt = Date.distantPast
         var pingOutstandingSince: Date?
@@ -141,6 +145,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private static let drainSilence = GeminiLiveProtocol.audioChunkPayload(Data(count: 3_200)) // 100 ms
     private static let earlyRetryLimit = 3
     private static let defaultGoAwayQuietInputWindow: TimeInterval = 3.0
+    /// Reset a voice-producing session once after sustained quiet (aligned with
+    /// `TranslationProvider.gemini.silenceHangoverSeconds`) to isolate acoustic history.
+    private static let defaultIdleResetQuietWindow = TranslationProvider.gemini.silenceHangoverSeconds
     /// Cap buffered output from the replacement connection while draining the old one (~10.6 s at 24 kHz Int16).
     private static let maxHeldHandoverAudioBytes = 512_000
     private static let maxSanitizedErrorLength = 240
@@ -153,6 +160,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private let handshakeTimeout: TimeInterval
     private let dormantAfter: TimeInterval
     private let sweepInterval: TimeInterval
+    private let idleResetQuietWindow: TimeInterval
     private let queue = DispatchQueue(label: "com.ikuyu.verelay.gemini")
     private let stateLock = NSLock()
     private var failedFlag = false
@@ -161,6 +169,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     var onEvent: (@Sendable (TranslationEvent) -> Void)?
 
     private var active: Connection?
+    private var idleCandidate: Connection?
     private var rotation: RotationState?
     private var draining: DrainingHandover?
     private var finishState: FinishState?
@@ -181,6 +190,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private var lastAudioAt = Date()
     private var lastActiveInputAt: ContinuousClock.Instant?
     private var rotationRecheckTimer: DispatchWorkItem?
+    private var idleResetTimer: DispatchWorkItem?
     private var sweepTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
     private var pathSignature: String??
@@ -202,6 +212,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         self.handshakeTimeout = config.handshakeTimeout
         self.dormantAfter = config.dormantAfter
         self.sweepInterval = config.sweepInterval
+        self.idleResetQuietWindow = config.idleResetQuietWindow
         if let override = config.adcAuthOverride {
             self.adcAuth = override
         } else {
@@ -218,6 +229,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         self.handshakeTimeout = Self.handshakeTimeout
         self.dormantAfter = Self.dormantAfter
         self.sweepInterval = Self.defaultSweepInterval
+        self.idleResetQuietWindow = Self.defaultIdleResetQuietWindow
         switch config.auth {
         case .vertexADC(let projectOverride):
             self.adcAuth = GoogleADCAuth.shared(projectOverride: projectOverride)
@@ -288,6 +300,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             if SilenceGate.hasActiveSpeech(pcm) {
                 lastActiveInputAt = ContinuousClock.now
                 pendingActiveSpeech = true
+                cancelIdleReset(reason: "speech resumed")
             }
             receivedInput = true
             let priorDiscarded = pendingAudio.discardedBytes
@@ -351,6 +364,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                     finishWaiters.append(continuation)
                     guard finishWaiters.count == 1 else { return }
                     clearPendingRotation()
+                    cancelIdleReset(reason: "finishing")
                     let now = ContinuousClock.now
                     let recentHandoverLoss = lastHandoverLossAt.map {
                         now - $0 < .seconds(finishDrainMaxSeconds)
@@ -551,6 +565,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         isRetired = true
         setFailed(true)
         clearPendingRotation()
+        cancelIdleReset(reason: "retired")
         finishState?.timer?.cancel()
         finishState = nil
         sweepTimer?.cancel()
@@ -579,6 +594,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private func openActive(plannedRotation: Bool) {
         guard !isRetired else { return }
         clearPendingRotation()
+        cancelIdleReset(reason: "opening active")
         isDormant = false
         handoverDrainedCleanlyWithoutActive = false
         setFailed(false)
@@ -625,17 +641,17 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         message = await MainActor.run { authError.failure.localizedMessage }
                     }
                     self?.queue.async { [weak self] in
-                        guard let self, !self.isRetired, !conn.isCancelled, conn === self.active else { return }
-                        self.dropActive(
+                        guard let self, !self.isRetired, !conn.isCancelled else { return }
+                        self.handleConnectionClose(
                             conn,
-                            reason: authError.isTransient ? message : "Gemini ADC: \(message)",
+                            summary: authError.isTransient ? message : "Gemini ADC: \(message)",
                             disposition: authError.isTransient ? .transient : .fatal
                         )
                     }
                 } catch {
                     self?.queue.async { [weak self] in
-                        guard let self, !self.isRetired, !conn.isCancelled, conn === self.active else { return }
-                        self.dropActive(conn, reason: "ADC token refresh failed", disposition: .transient)
+                        guard let self, !self.isRetired, !conn.isCancelled else { return }
+                        self.handleConnectionClose(conn, summary: "ADC token refresh failed", disposition: .transient)
                     }
                 }
             }
@@ -679,16 +695,14 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     }
 
     private func owns(_ conn: Connection) -> Bool {
-        conn === active || conn === draining?.old
+        conn === active || conn === idleCandidate || conn === draining?.old
     }
 
     private func startHandshakeTimer(on conn: Connection) {
         conn.handshakeTimer?.cancel()
         let item = DispatchWorkItem { [weak self, weak conn] in
             guard let self, let conn, !conn.isCancelled, !conn.isStarted, !self.isRetired else { return }
-            if conn === self.active {
-                self.dropActive(conn, reason: "setupComplete timed out", disposition: .transient)
-            }
+            self.handleConnectionClose(conn, summary: "setupComplete timed out", disposition: .transient)
         }
         conn.handshakeTimer = item
         queue.asyncAfter(deadline: .now() + handshakeTimeout, execute: item)
@@ -706,6 +720,18 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         rotationRecheckTimer = nil
     }
 
+    private func cancelIdleReset(reason: String) {
+        idleResetTimer?.cancel()
+        idleResetTimer = nil
+        if let candidate = idleCandidate {
+            BridgeLog.socket.notice(
+                "[\(self.diagnosticLabel)] cancelled idle gemini reset candidate (\(reason))"
+            )
+            candidate.cancel()
+            idleCandidate = nil
+        }
+    }
+
     private func dropActive(
         _ conn: Connection,
         reason: String,
@@ -713,6 +739,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         abortDrain: Bool = false
     ) {
         guard conn === active, !isRetired else { return }
+        cancelIdleReset(reason: "active dropped")
         let safeReason = sanitizeError(reason)
         let usedToken = conn.accessToken
         let wasUnstartedPlanned = conn.plannedRotation && !conn.isStarted
@@ -1094,6 +1121,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 pump()
                 if rotation != nil {
                     rotateIfReady()
+                } else {
+                    evaluateIdleReset()
                 }
             }
         } else if isFinishing {
@@ -1126,6 +1155,109 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         queue.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 
+    // MARK: - Idle Session Reset
+
+    /// Checks whether a voice-producing translation session has settled long enough
+    /// to warm a fresh replacement socket; arms a one-shot timer if still inside the
+    /// quiet window. The healthy `active` socket stays live until the candidate finishes
+    /// `setupComplete`, so transient or quota failures simply abandon the reset.
+    private func evaluateIdleReset() {
+        guard config.targetLanguage != nil, config.wantsAudio,
+              idleResetQuietWindow > 0,
+              idleCandidate == nil,
+              let current = active, current.isStarted,
+              current.hasProducedVoice, !current.idleResetAttempted,
+              rotation == nil, draining == nil, !isRetired, !isFinishing else { return }
+
+        let now = ContinuousClock.now
+        guard let elapsed = idleQuietElapsed(for: current, at: now) else { return }
+        let remaining = idleResetQuietWindow - elapsed
+        if remaining > 0 {
+            armIdleResetTimerIfNeeded(after: remaining)
+            return
+        }
+
+        guard !current.sendInFlight, pendingAudio.bytes == 0 else {
+            armIdleResetTimerIfNeeded(after: 0.15)
+            return
+        }
+
+        idleResetTimer?.cancel()
+        idleResetTimer = nil
+        BridgeLog.socket.notice(
+            "[\(self.diagnosticLabel)] preparing idle gemini reset candidate after "
+                + "\(String(format: "%.1f", elapsed))s quiet"
+        )
+        let candidate = Connection(plannedRotation: true)
+        idleCandidate = candidate
+        startConnection(candidate)
+    }
+
+    /// Quiet duration since the latest voice, speech upload, source-only ASR, or output.
+    private func idleQuietElapsed(
+        for conn: Connection,
+        at now: ContinuousClock.Instant
+    ) -> TimeInterval? {
+        guard let latest = [
+            lastActiveInputAt,
+            conn.lastActiveSpeechSentAt,
+            conn.lastSourceTextAt,
+            conn.lastOutputAt,
+        ].compactMap({ $0 }).max() else {
+            return nil
+        }
+        return Self.seconds(now - latest)
+    }
+
+    private func armIdleResetTimerIfNeeded(after delay: TimeInterval) {
+        guard idleResetTimer == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleResetTimer = nil
+            self.evaluateIdleReset()
+        }
+        idleResetTimer = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func completeIdleReset(candidate: Connection) {
+        guard candidate === idleCandidate, !isRetired else { return }
+        let now = ContinuousClock.now
+        guard let old = active, old.isStarted, old.hasProducedVoice,
+              !old.sendInFlight, pendingAudio.bytes == 0,
+              let elapsed = idleQuietElapsed(for: old, at: now),
+              elapsed >= idleResetQuietWindow else {
+            cancelIdleReset(reason: "activity resumed before swap")
+            return
+        }
+
+        // Flush any closed-out trailing audioGate/segments whose sample-count hangover
+        // paused after SilenceGate stopped uploading, keeping already-received PCM intact.
+        flushOpenAudioAndSegments(status: "completed", streamID: old.sessionID)
+        idleCandidate = nil
+        old.cancel()
+        active = candidate
+        segments.resetStream(candidate.sessionID)
+        BridgeLog.socket.notice(
+            "[\(self.diagnosticLabel)] swapped to fresh idle gemini session after "
+                + "\(String(format: "%.1f", elapsed))s quiet"
+        )
+        emit(.sessionReady)
+    }
+
+    private func abandonIdleCandidate(_ conn: Connection, reason: String) {
+        guard conn === idleCandidate, !isRetired else { return }
+        let safeReason = sanitizeError(reason)
+        BridgeLog.socket.notice(
+            "[\(self.diagnosticLabel)] idle reset candidate failed (\(safeReason)); keeping active session"
+        )
+        idleResetTimer?.cancel()
+        idleResetTimer = nil
+        conn.cancel()
+        idleCandidate = nil
+        active?.idleResetAttempted = true
+    }
+
     private static func isSessionTimeLimitError(_ reason: String) -> Bool {
         let lowered = reason.lowercased()
         let authMarkers = ["token", "credential", "auth", "api key", "api_key"]
@@ -1156,7 +1288,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         if case .developerAPIKey(let key) = config.auth, !key.isEmpty {
             result = result.replacingOccurrences(of: key, with: "[redacted]")
         }
-        for token in [active?.accessToken, draining?.old.accessToken].compactMap({ $0 })
+        for token in [active?.accessToken, idleCandidate?.accessToken, draining?.old.accessToken].compactMap({ $0 })
             where !token.isEmpty {
             result = result.replacingOccurrences(of: token, with: "[redacted]")
         }
@@ -1195,6 +1327,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         guard !isRetired else { return }
         if rotation != nil, active != nil {
             rotateIfReady()
+        } else {
+            evaluateIdleReset()
         }
         guard let conn = active, conn.isStarted, let wsTask = conn.task else { return }
         let now = Date()
@@ -1327,6 +1461,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
 
     private func connection(for task: URLSessionWebSocketTask) -> Connection? {
         if active?.task === task { return active }
+        if idleCandidate?.task === task { return idleCandidate }
         if draining?.old.task === task { return draining?.old }
         return nil
     }
@@ -1364,6 +1499,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 "[\(self.diagnosticLabel)] draining gemini socket closed (\(safeSummary)); completing handover"
             )
             completeDrainingHandover(cutoff: segments.isOpen, reason: "old socket closed")
+        } else if conn === idleCandidate {
+            abandonIdleCandidate(conn, reason: safeSummary)
         } else if conn === active {
             var effectiveDisposition = disposition
             if rotation != nil, Self.isSessionTimeLimitError(safeSummary) {
@@ -1381,6 +1518,10 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             conn.handshakeTimer?.cancel()
             conn.handshakeTimer = nil
             conn.isStarted = true
+            if conn === idleCandidate {
+                completeIdleReset(candidate: conn)
+                return
+            }
             guard conn === active else { return }
             everStarted = true
             reconnectAttempts = 0
@@ -1422,8 +1563,13 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 } else {
                     outcome = apply(content, streamID: conn.sessionID)
                 }
+                if outcome.hadVoiceAudio {
+                    conn.hasProducedVoice = true
+                    conn.idleResetAttempted = false
+                }
                 if outcome.anyActivity {
                     authRetryAttempted = false
+                    cancelIdleReset(reason: "active session received content")
                     if finishState != nil {
                         finishState?.idleSilenceTicks = 0
                     }
@@ -1435,6 +1581,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                         finishState?.sawActivity = true
                         finishState?.idleSilenceTicks = 0
                     }
+                } else if outcome.hasInputText {
+                    conn.lastSourceTextAt = ContinuousClock.now
                 }
                 if draining != nil {
                     draining?.appendHeld(content, streamID: conn.sessionID)
@@ -1443,6 +1591,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                     }
                 } else if rotation != nil {
                     rotateIfReady()
+                } else {
+                    evaluateIdleReset()
                 }
             }
 
@@ -1467,7 +1617,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 return
             }
 
+            if conn === idleCandidate {
+                abandonIdleCandidate(conn, reason: "candidate received GoAway")
+                return
+            }
             guard conn === active, !isFinishing else { return }
+            cancelIdleReset(reason: "GoAway received")
             BridgeLog.socket.notice(
                 "[\(self.diagnosticLabel)] gemini GoAway received (timeLeft=\(String(format: "%.1f", timeLeft))s)"
             )
@@ -1496,6 +1651,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         /// True only when the mode's actual output has arrived (translation text or
         /// voice audio in translate mode; source transcript in transcribe mode).
         let completionOutput: Bool
+        let hadVoiceAudio: Bool
+        let hasInputText: Bool
     }
 
     private func contentActivity(
@@ -1508,7 +1665,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         let completionOutput = config.targetLanguage != nil
             ? ((config.wantsAudio && hadVoiceAudio) || hasOutput)
             : hasInput
-        return ContentActivity(anyActivity: anyActivity, completionOutput: completionOutput)
+        return ContentActivity(
+            anyActivity: anyActivity,
+            completionOutput: completionOutput,
+            hadVoiceAudio: hadVoiceAudio,
+            hasInputText: hasInput
+        )
     }
 
     @discardableResult
