@@ -6,6 +6,8 @@
 
 ## [未发布]
 
+## [1.4.1] - 2026-12-30
+
 ### 修复
 
 - 提升回声消除在蓝牙/USB 设备时间戳抖动、小缓冲负偏移和输入声道切换下的稳定性，修复麦克风削波提示的触发时长随 IO 缓冲大小变化的问题，并仅在需要回声消除时采集播放参考。
@@ -115,7 +117,8 @@
 - 流式文字只刷新正在输入的那一条字幕，不再让整块字幕板重绘。
 - 上行音频按字节控制积压，网络抖动时不再越积越多。
 
-[未发布]: https://github.com/hoobnn/verelay/compare/v1.4.0...HEAD
+[未发布]: https://github.com/hoobnn/verelay/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/hoobnn/verelay/releases/tag/v1.4.1
 [1.4.0]: https://github.com/hoobnn/verelay/releases/tag/v1.4.0
 [1.3.0]: https://github.com/hoobnn/verelay/releases/tag/1.3.0
 [1.2.1]: docs/releases/v1.2.1.md
