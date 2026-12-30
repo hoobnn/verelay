@@ -343,7 +343,7 @@ struct GeminiLiveProtocolTests {
             modelResource: "models/gemini-4-live-translate",
             sourceLanguage: "zh",
             targetLanguage: nil,
-            echoTargetLanguage: false,
+            echoTargetLanguage: true,
             phrases: ["测试": "test"],
             voice: .preset,
             presetVoiceName: "Fola"
@@ -357,6 +357,7 @@ struct GeminiLiveProtocolTests {
         let trGen = try #require(trSetup["generationConfig"] as? [String: Any])
         let trCfg = try #require(trGen["translationConfig"] as? [String: Any])
         #expect(trCfg["targetLanguageCode"] as? String == "en")
+        #expect(trCfg["echoTargetLanguage"] as? Bool == false)
     }
 
     @Test func decodeServerMessageHandlesBinaryJSONAudioGoAwayAndUnknownFields() throws {
@@ -398,6 +399,69 @@ struct GeminiLiveProtocolTests {
         #expect(GeminiLiveProtocol.normalizeSourceText("今天我們主要討論", sourceLanguage: "zh") == "今天我们主要讨论")
         // Japanese Kanji must never be rewritten by Hant-Hans.
         #expect(GeminiLiveProtocol.normalizeSourceText("東京駅の会議室", sourceLanguage: "ja") == "東京駅の会議室")
+    }
+
+    /// Fails if translation setup omits source-language context when glossary is empty,
+    /// swaps source and target roles, or hardcodes Chinese/English.
+    @Test(arguments: [
+        ("zh", "en", "Chinese", "English"),
+        ("en", "zh", "English", "Chinese"),
+        ("ja", "ko", "Japanese", "Korean"),
+        ("fr", "de", "French", "German"),
+        ("es", "ru", "Spanish", "Russian"),
+    ])
+    func setupPayloadAlwaysIncludesDirectionalLanguageContext(
+        source: String, target: String, expectedSource: String, expectedTarget: String
+    ) throws {
+        let payload = GeminiLiveProtocol.setupPayload(
+            modelResource: "models/gemini-4-live-translate",
+            sourceLanguage: source,
+            targetLanguage: target,
+            echoTargetLanguage: false,
+            phrases: [:],
+            voice: .preset,
+            presetVoiceName: "Fola"
+        )
+        let setup = try #require(
+            (JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])?["setup"] as? [String: Any]
+        )
+        let sys = try #require(setup["systemInstruction"] as? [String: Any])
+        let parts = try #require(sys["parts"] as? [[String: Any]])
+        let text = try #require(parts.first?["text"] as? String)
+        #expect(text.contains("mainly speaks \(expectedSource)"))
+        #expect(text.contains("never as any other language"))
+        #expect(text.contains("translate it into \(expectedTarget)"))
+    }
+
+    /// Fails if `[catch-up>` leaks into decoded transcriptions, glues adjacent words
+    /// across chunks, alters unrelated bracketed text, or turns marker-only messages
+    /// into non-nil whitespace.
+    @Test func decodeServerMessageStripsCatchUpControlTokenCleanly() throws {
+        func decodeText(input: String? = nil, output: String? = nil) throws -> GeminiLiveProtocol.ServerContent {
+            var sc: [String: Any] = [:]
+            if let input { sc["inputTranscription"] = ["text": input] }
+            if let output { sc["outputTranscription"] = ["text": output] }
+            let raw = try JSONSerialization.data(withJSONObject: ["serverContent": sc])
+            guard case .serverContent(let content) = GeminiLiveProtocol.decodeServerMessage(raw) else {
+                Issue.record("Expected serverContent")
+                return .init(inputText: nil, outputText: nil, audioChunks: [], strippedControlMarker: false)
+            }
+            return content
+        }
+
+        // Single-sided spaces are preserved so cross-chunk concatenation never glues words.
+        #expect(try decodeText(input: "Nothing [catch-up>").inputText == "Nothing ")
+        #expect(try decodeText(input: "[catch-up> at all").inputText == " at all")
+        #expect(try decodeText(input: "Hello [catch-up> world.").inputText == "Hello world.")
+        #expect(try decodeText(input: "没有[catch-up>。").inputText == "没有。")
+        let markerOnly = try decodeText(input: " [catch-up>")
+        #expect(markerOnly.inputText == nil)
+        #expect(markerOnly.strippedControlMarker)
+        #expect(try decodeText(output: "Reply [catch-up>").outputText == "Reply ")
+        #expect(try decodeText(input: " world").inputText == " world")
+        let unrelated = try decodeText(input: "[laughs] a < b")
+        #expect(unrelated.inputText == "[laughs] a < b")
+        #expect(!unrelated.strippedControlMarker)
     }
 }
 
@@ -4356,5 +4420,69 @@ struct GeminiIntegrationTests {
         #expect(!logsC.contains { $0.contains("idle reset") })
         try await Task.sleep(for: .milliseconds(800))
         #expect(connCountC.current == 2)
+    }
+
+    /// Fails if `[catch-up>` leaks into final non-zh transcript cards, glues words across
+    /// chunks, or resets/drops quiet samples so finished cards fail to close on 60,000 samples.
+    @Test func loopbackCatchUpMarkerDoesNotPolluteTranscriptOrStallQuietClose() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let server = try await LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                guard text.contains("\"setup\"") else { return }
+                LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "cu"]])
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "Nothing"],
+                            "outputTranscription": ["text": "没什么"],
+                        ],
+                    ])
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "[catch-up> at all"],
+                        ],
+                    ])
+                    // Exactly 10 × 6,000 = 60,000 quiet samples (the exact close threshold):
+                    // dropping or resetting quietSamples on the two marker frames fails the test.
+                    for i in 0..<10 {
+                        var sc: [String: Any] = [
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                        ]
+                        if i == 0 || i == 5 {
+                            sc["inputTranscription"] = ["text": " [catch-up>"]
+                        }
+                        LoopbackWebSocketServer.send(conn, json: ["serverContent": sc])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let transcripts = LockedBox<[String]>([])
+        let translations = LockedBox<[String]>([])
+        let finishedCount = LockedBox(0)
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "en",
+                targetLanguage: "zh",
+                wantsAudio: true,
+                customURL: server.url
+            ),
+            diagnosticLabel: "test-catchup"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .transcriptComplete(let t): transcripts.withLock { $0.append(t) }
+            case .translationComplete(let t): translations.withLock { $0.append(t) }
+            case .responseFinished: finishedCount.withLock { $0 += 1 }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await waitUntil(timeout: .seconds(5)) { finishedCount.current >= 1 })
+        #expect(transcripts.current == ["Nothing at all"])
+        #expect(translations.current == ["没什么"])
     }
 }

@@ -38,6 +38,7 @@ nonisolated enum GeminiLiveProtocol {
         let inputText: String?
         let outputText: String?
         let audioChunks: [Data]
+        let strippedControlMarker: Bool
     }
 
     enum ServerMessage: Sendable, Equatable {
@@ -132,11 +133,14 @@ nonisolated enum GeminiLiveProtocol {
         ]
         if translates {
             setup["outputAudioTranscription"] = [String: Any]()
-            if let instruction = formatGlossaryInstruction(phrases) {
-                setup["systemInstruction"] = [
-                    "parts": [["text": instruction]],
-                ]
-            }
+            let instruction = formatTranslationInstruction(
+                sourceLanguage: sourceLanguage,
+                targetLanguage: effectiveTarget,
+                phrases: phrases
+            )
+            setup["systemInstruction"] = [
+                "parts": [["text": instruction]],
+            ]
         }
 
         let root: [String: Any] = ["setup": setup]
@@ -147,7 +151,27 @@ nonisolated enum GeminiLiveProtocol {
         return text
     }
 
-    static func formatGlossaryInstruction(_ phrases: [String: String]) -> String? {
+    private static func englishLanguageName(for code: String) -> String {
+        Locale(identifier: "en").localizedString(forLanguageCode: code) ?? code
+    }
+
+    private static func formatTranslationInstruction(
+        sourceLanguage: String,
+        targetLanguage: String,
+        phrases: [String: String]
+    ) -> String {
+        let sourceName = englishLanguageName(for: sourceLanguage)
+        let targetName = englishLanguageName(for: targetLanguage)
+        let base = "The speaker mainly speaks \(sourceName) and sometimes uses \(targetName) words or phrases. "
+            + "Interpret all speech as \(sourceName) or \(targetName) only, never as any other language, "
+            + "and translate it into \(targetName)."
+        guard let glossary = formatGlossaryInstruction(phrases) else {
+            return base
+        }
+        return base + "\n\n" + glossary
+    }
+
+    private static func formatGlossaryInstruction(_ phrases: [String: String]) -> String? {
         guard !phrases.isEmpty else { return nil }
         let lines = phrases.keys.sorted().map { source -> String in
             let target = phrases[source] ?? ""
@@ -181,8 +205,8 @@ nonisolated enum GeminiLiveProtocol {
             return .goAway(timeLeft: timeLeft)
         }
         if let sc = json["serverContent"] as? [String: Any] {
-            let inputText = (sc["inputTranscription"] as? [String: Any])?["text"] as? String
-            let outputText = (sc["outputTranscription"] as? [String: Any])?["text"] as? String
+            let input = stripControlMarkers((sc["inputTranscription"] as? [String: Any])?["text"] as? String)
+            let output = stripControlMarkers((sc["outputTranscription"] as? [String: Any])?["text"] as? String)
             var audioChunks: [Data] = []
             if let modelTurn = sc["modelTurn"] as? [String: Any],
                let parts = modelTurn["parts"] as? [[String: Any]] {
@@ -198,12 +222,33 @@ nonisolated enum GeminiLiveProtocol {
                 }
             }
             return .serverContent(ServerContent(
-                inputText: inputText,
-                outputText: outputText,
-                audioChunks: audioChunks
+                inputText: input.text,
+                outputText: output.text,
+                audioChunks: audioChunks,
+                strippedControlMarker: input.stripped || output.stripped
             ))
         }
         return .ignored
+    }
+
+    private static let catchUpMarker = "[catch-up>"
+
+    private static func stripControlMarkers(_ text: String?) -> (text: String?, stripped: Bool) {
+        guard let text, text.contains(catchUpMarker) else { return (text, false) }
+        var result = text
+        // Only collapse a duplicate space when spaces exist on both sides of the
+        // marker; single-sided spaces may be the sole separator across chunks.
+        while let range = result.range(of: catchUpMarker) {
+            let hasSpaceBefore = range.lowerBound > result.startIndex
+                && result[result.index(before: range.lowerBound)] == " "
+            let hasSpaceAfter = range.upperBound < result.endIndex
+                && result[range.upperBound] == " "
+            let removeStart = (hasSpaceBefore && hasSpaceAfter)
+                ? result.index(before: range.lowerBound) : range.lowerBound
+            result.removeSubrange(removeStart..<range.upperBound)
+        }
+        let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : result
+        return (cleaned, true)
     }
 
     /// Vertex AI emits Traditional Chinese in `inputTranscription` for Mandarin

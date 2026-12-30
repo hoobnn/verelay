@@ -1543,6 +1543,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             }
 
         case .serverContent(let content):
+            if content.strippedControlMarker {
+                BridgeLog.socket.notice("[\(self.diagnosticLabel)] gemini stripped [catch-up> control token")
+            }
             if conn === draining?.old {
                 let outcome = apply(content, streamID: conn.sessionID)
                 if outcome.completionOutput {
