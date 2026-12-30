@@ -123,7 +123,8 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     deinit { stop() }
 
     func start(device: AudioOutputDevice?, originalVolume: Float = 1,
-                      translationVolume: Float = 1, ducksOriginal: Bool = false) throws {
+               translationVolume: Float = 1, ducksOriginal: Bool = false,
+               capturesReference: Bool = false) throws {
         try withControl {
             guard !prepared else { return }
             if let device {
@@ -178,12 +179,14 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
                 if manualRendering {
                     try engine.enableManualRenderingMode(.offline, format: outputFormat, maximumFrameCount: 4096)
                 }
-                let played = PlaybackReference(
-                    sampleRate: outputFormat.sampleRate,
-                    channelCount: min(2, Int(outputFormat.channelCount))
-                )
-                try observePlayback(into: played)
-                self.played = played
+                if capturesReference {
+                    let played = PlaybackReference(
+                        sampleRate: outputFormat.sampleRate,
+                        channelCount: min(2, Int(outputFormat.channelCount))
+                    )
+                    try observePlayback(into: played)
+                    self.played = played
+                }
                 let tap = RenderedSpeechTap(
                     queue: control, progress: mix.progress,
                     records: onRenderedSpeech != nil || onTranslationQueued != nil
@@ -433,12 +436,16 @@ nonisolated final class TranslationPlayer: @unchecked Sendable {
     private static let renderNotify: AURenderCallback = { context, flags, time, _, frames, data in
         guard flags.pointee.contains(.unitRenderAction_PostRender),
               !flags.pointee.contains(.unitRenderAction_PostRenderError),
-              time.pointee.mFlags.contains(.hostTimeValid), let data else { return noErr }
+              time.pointee.mFlags.contains(.hostTimeValid),
+              time.pointee.mHostTime != 0, let data else { return noErr }
         let reference = Unmanaged<PlaybackReference>.fromOpaque(context).takeUnretainedValue()
         let list = UnsafeMutableAudioBufferListPointer(data)
         let silent = flags.pointee.contains(.unitRenderAction_OutputIsSilence)
+        let requiredBytes = Int(frames) * MemoryLayout<Float>.size
         reference.write(frames: Int(frames), hostTime: time.pointee.mHostTime) { channel in
-            guard !silent, channel < list.count, list[channel].mNumberChannels == 1 else { return nil }
+            guard !silent, channel < list.count,
+                  list[channel].mNumberChannels == 1,
+                  Int(list[channel].mDataByteSize) >= requiredBytes else { return nil }
             return list[channel].mData.map { UnsafePointer($0.assumingMemoryBound(to: Float.self)) }
         }
         return noErr

@@ -932,7 +932,8 @@ final class SubtitleModel {
             remoteRouteReady = await startPlayer(
                 direction: .remote, device: remoteOutputDevice,
                 originalVolume: remoteOriginalVolume,
-                translationVolume: remoteTranslationVolume
+                translationVolume: remoteTranslationVolume,
+                capturesReference: capturedScope.captures(.local) && cancelsEcho
             )
         } else { remoteRouteReady = false }
         guard isRunning, sessionGeneration == generationAtStart, !Task.isCancelled else { return }
@@ -1070,7 +1071,8 @@ final class SubtitleModel {
         direction: Direction,
         device: AudioOutputDevice?,
         originalVolume: Double,
-        translationVolume: Double
+        translationVolume: Double,
+        capturesReference: Bool = false
     ) async -> Bool {
         #if DEBUG
         let offline = onAudioSessionStartForTesting != nil
@@ -1102,7 +1104,8 @@ final class SubtitleModel {
         do {
             try await Task.detached(priority: .userInitiated) {
                 try player.start(device: offline ? nil : device, originalVolume: Float(originalVolume),
-                    translationVolume: Float(translationVolume), ducksOriginal: shouldDuck)
+                    translationVolume: Float(translationVolume), ducksOriginal: shouldDuck,
+                    capturesReference: capturesReference)
             }.value
             guard isRunning, sessionGeneration == generation, !Task.isCancelled else {
                 player.stop()
@@ -1472,8 +1475,14 @@ final class SubtitleModel {
     /// Without playback of our own there is nothing to cancel.
     private func installMicrophonePath() {
         let generation = sessionGeneration
+        // Single source of truth: the remote player only creates a reference
+        // when bidirectional echo cancellation is enabled.
+        let reference = remotePlaybackPath.playbackReference
+        if cancelsEcho, runningScope.captures(.remote), reference == nil {
+            BridgeLog.audio.notice("echo cancellation bypassed: no remote playback reference")
+        }
         microphonePath.install(
-            reference: cancelsEcho ? remotePlaybackPath.playbackReference : nil,
+            reference: reference,
             onClipping: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, !self.isFinishing, self.sessionGeneration == generation else { return }
@@ -1776,6 +1785,12 @@ final class SubtitleModel {
     func reportCaptureForTesting(_ result: CallAudioSession.CaptureResult, from source: CallAudioSession.Direction) {
         session?.onCaptureResult?(source, result)
     }
+
+    #if DEBUG
+    func hasPlaybackReferenceForTesting(_ direction: Direction) -> Bool {
+        playbackPath(for: direction).playbackReference != nil
+    }
+    #endif
 
 }
 

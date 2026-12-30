@@ -61,8 +61,9 @@ nonisolated final class PlaybackReference: @unchecked Sendable {
         anchorVersion.store(version + 2, ordering: .sequentiallyConsistent)
     }
 
-    /// The fractional frame due out at `hostTime`; nil before anything played.
-    func position(at hostTime: UInt64) -> Double? {
+    /// The fractional frame due out at `hostTime` together with the anchor
+    /// version that produced it; nil before anything played.
+    func position(at hostTime: UInt64) -> (position: Double, anchor: Int)? {
         for _ in 0..<8 {
             let version = anchorVersion.load(ordering: .sequentiallyConsistent)
             guard version > 0 else { return nil }
@@ -72,27 +73,50 @@ nonisolated final class PlaybackReference: @unchecked Sendable {
                   anchorVersion.load(ordering: .sequentiallyConsistent) == version else { continue }
             let elapsed = hostTime >= time
                 ? HostClock.seconds(hostTime - time) : -HostClock.seconds(time - hostTime)
-            return Double(frame) + elapsed * sampleRate
+            return (Double(frame) + elapsed * sampleRate, version)
         }
         return nil
     }
 
+    /// True when the requested span reaches slightly past `newest`, meaning
+    /// the next render callback can cover it; false once playback is idle or
+    /// stalled far behind so capture never stays delayed.
+    func awaitsRender(from position: Double, step: Double, frames: Int, maxGap: Double) -> Bool {
+        let newest = written.load(ordering: .acquiring)
+        let last = (position + Double(frames - 1) * step).rounded(.down)
+        let shortfall = last + 2 - Double(newest)
+        return shortfall >= 0 && shortfall <= maxGap
+    }
+
     /// Reads `frames` samples per channel from `position`, `step` source
     /// frames apart, interpolating between them. Whatever is no longer held
-    /// or was never played reads as silence.
+    /// or was never played reads as silence; returns frame counts missing on
+    /// the old (`overrun`) and future (`underrun`) sides.
     func read(from position: Double, step: Double, frames: Int,
-              into destination: (Int) -> UnsafeMutablePointer<Float>) {
+              into destination: (Int) -> UnsafeMutablePointer<Float>) -> (overrun: Int, underrun: Int) {
         let newest = written.load(ordering: .acquiring)
         // A block's worth of room for what the writer adds meanwhile.
         let oldest = max(0, newest - capacity + capacity / 4)
+        let minWhole = Double(oldest + 1)
+        let maxWhole = Double(newest - 2)
+        var overrun = 0, underrun = 0
         for channel in 0..<channelCount {
             let lane = storage + channel * capacity
             let out = destination(channel)
             for index in 0..<frames {
                 let at = position + Double(index) * step
                 let whole = at.rounded(.down)
+                guard whole >= minWhole else {
+                    out[index] = 0
+                    if channel == 0 { overrun += 1 }
+                    continue
+                }
+                guard whole < maxWhole else {
+                    out[index] = 0
+                    if channel == 0 { underrun += 1 }
+                    continue
+                }
                 let base = Int(whole)
-                guard base - 1 >= oldest, base + 2 < newest else { out[index] = 0; continue }
                 let x = Float(at - whole)
                 let a = lane[(base - 1) % capacity], b = lane[base % capacity]
                 let c = lane[(base + 1) % capacity], d = lane[(base + 2) % capacity]
@@ -101,6 +125,7 @@ nonisolated final class PlaybackReference: @unchecked Sendable {
                     + x * (3 * (b - c) + d - a)))
             }
         }
+        return (overrun, underrun)
     }
 }
 
