@@ -44,7 +44,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private static let defaultFinishDrainMaxSeconds: Double = 7.0
     private static let drainSilence = GeminiLiveProtocol.audioChunkPayload(Data(count: 3_200)) // 100 ms
     private static let earlyRetryLimit = 3
-    /// Matches `SilenceGate.microphone` (-50 dBFS) so room noise does not hold GoAway forever.
+    /// Fixed −50 dBFS peak threshold so quiet room noise does not hold GoAway forever.
     private static let activeInputThreshold: Int16 = 104
     private static let defaultGoAwayQuietInputWindow: TimeInterval = 3.0
     private static let maxSanitizedErrorLength = 240

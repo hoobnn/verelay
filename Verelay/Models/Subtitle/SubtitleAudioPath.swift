@@ -71,6 +71,11 @@ extension SubtitleModel {
                     gatesMicrophone: gatesMicrophone,
                     hangoverSeconds: hangoverSeconds
                 )
+                if let gate = self.gate, !gate.isOpen {
+                    BridgeLog.audio.notice(
+                        "[\(self.direction.rawValue)] upload starts paused until speech exceeds \(Self.dbfsString(Int(gate.threshold))) RMS"
+                    )
+                }
                 if client == nil { self.resampler = nil; self.sourceFormat = nil }
             }
         }
@@ -80,7 +85,8 @@ extension SubtitleModel {
         func flushTail() async {
             await queue.drainAccepted { [self] in
                 if let client, !staged.isEmpty {
-                    stage(Data(count: Self.chunkBytes - staged.count), to: client)
+                    let validBytes = staged.count
+                    stage(Data(count: Self.chunkBytes - validBytes), to: client, measuredBytes: validBytes)
                 }
             }
         }
@@ -161,7 +167,7 @@ extension SubtitleModel {
         /// came, that was ~94 JSON + Base64 frames a second per direction,
         /// each with its own completion hop; four of them to a frame is a
         /// quarter of the frames for at most 30 ms of added wait.
-        private func stage(_ pcm: Data, to client: any LiveTranslationSession) {
+        private func stage(_ pcm: Data, to client: any LiveTranslationSession, measuredBytes: Int? = nil) {
             staged.append(pcm)
             while staged.count >= Self.chunkBytes {
                 // A standalone `Data`, not a slice: a chunk held back behind
@@ -173,21 +179,46 @@ extension SubtitleModel {
                     client.sendAudio(chunk)
                     continue
                 }
-                let wasOpen = gate!.isOpen
-                let released = gate!.admit(chunk)
-                if wasOpen != gate!.isOpen {
-                    BridgeLog.audio.notice(
-                        "[\(self.direction.rawValue)] upload "
-                            + "\(wasOpen ? "paused after sustained silence" : "resumed with \(released.count - 1) pre-roll chunks")"
-                    )
+                let previous = gate!.phase
+                let released = gate!.admit(chunk, measuredBytes: measuredBytes)
+                let current = gate!.phase
+                if previous != current {
+                    logGateTransition(from: previous, to: current, prerollCount: max(0, released.count - 1))
                 }
                 for part in released { client.sendAudio(part) }
+            }
+        }
+
+        private func logGateTransition(from previous: SilenceGate.Phase, to current: SilenceGate.Phase, prerollCount: Int) {
+            guard let gate else { return }
+            let side = direction.rawValue
+            let level = Self.dbfsString(gate.lastLevel)
+            let suppressed = Self.dbfsString(gate.maxSuppressedLevel)
+            switch (previous, current) {
+            case (_, .closed):
+                let detail = direction == .local ? " (max suppressed \(suppressed))" : ""
+                BridgeLog.audio.notice("[\(side)] upload paused after sustained silence\(detail)")
+            case (.closed, .open):
+                let detail = direction == .local ? " at \(level) (max suppressed \(suppressed))" : ""
+                BridgeLog.audio.notice("[\(side)] upload resumed\(detail) with \(prerollCount) pre-roll chunks")
+            case (.open, .muting):
+                BridgeLog.audio.notice("[\(side)] microphone muting background during drain tail (level \(level))")
+            case (.muting, .open):
+                BridgeLog.audio.notice("[\(side)] microphone resumed voice from drain at \(level) with \(prerollCount) pre-roll chunks (max suppressed \(suppressed))")
+            default:
+                break
             }
         }
 
         /// 40 ms of 16 kHz mono Int16 per append.
         private static let chunkBytes = Int(Resampler.targetSampleRate)
             / 25 * MemoryLayout<Int16>.size
+
+        private static func dbfsString(_ level: Int) -> String {
+            guard level > 0 else { return "-∞ dBFS" }
+            let dbfs = 20 * log10(Double(level) / 32_767.0)
+            return String(format: "%.1f dBFS", dbfs)
+        }
 
         /// One line a second rather than one per buffer: at 48 kHz the IO
         /// thread can publish hundreds of times a second, and logging each one
@@ -242,12 +273,10 @@ extension SubtitleModel {
 
             // Signal level only. A PCM peak does not reveal the service's
             // VAD classification or the duration of speech/silence.
-            let dbfs = loudest > 0
-                ? 20 * log10(Double(loudest) / 32767.0) : -Double.infinity
             let side = direction.rawValue
             BridgeLog.audio.notice(
-                "[\(side)] peak \(loudest) (\(String(format: "%.1f", dbfs)) "
-                    + "dBFS)\(loudest < 1000 ? " — near silence; check input level" : "")"
+                "[\(side)] peak \(loudest) (\(Self.dbfsString(loudest)))"
+                    + "\(loudest < 1000 ? " — near silence; check input level" : "")"
             )
             // "handed to the client", not "sent": the client may still be
             // queueing these behind an unfinished handshake.

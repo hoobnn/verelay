@@ -2223,4 +2223,96 @@ struct SilenceGateTests {
     @Test func peakHandlesTheMostNegativeSample() {
         #expect(SilenceGate.peak(of: chunk(.min)) == 32_768)
     }
+
+    private func clickChunk(spike: Int16, floor: Int16 = 60) -> Data {
+        var samples = [Int16](repeating: floor, count: 640)
+        samples[10] = spike
+        return Data(bytes: &samples, count: samples.count * 2)
+    }
+
+    /// Fails if microphone gate starts open on office chatter/clicks, leaks
+    /// far-field coworker speech after the 1 s voice hold, or drops/reorders
+    /// preroll chunks when resuming from muting drain.
+    @Test func microphoneGateHoldsOneSecondThenMutesAndPreservesExactPrerollOnResume() {
+        let speech = chunk(3_200)            // ≈ -20 dBFS RMS
+        let coworker = chunk(600)            // ≈ -34.7 dBFS RMS (> -50 dBFS peak)
+        let click = clickChunk(spike: 6_000) // -14.7 dBFS peak, < -41 dBFS RMS
+
+        var gate = SilenceGate.microphone(hangoverSeconds: 8)
+        #expect(!gate.isOpen)
+        #expect(gate.admit(coworker).isEmpty)
+        #expect(gate.admit(click).isEmpty)
+        #expect(!gate.isOpen)
+        // Un-evicted preroll frames must not be counted as suppressed.
+        #expect(gate.maxSuppressedLevel == 0)
+
+        let opened = gate.admit(speech)
+        #expect(gate.phase == .open)
+        #expect(opened == [coworker, click, speech])
+
+        // Exactly 25 quiet chunks (1.0 s hold) pass raw; the 25th transitions to `.muting`.
+        var holdSent: [Data] = []
+        for i in 1...25 {
+            let q = chunk(Int16(100 + i))
+            let out = gate.admit(q)
+            #expect(out == [q])
+            holdSent += out
+        }
+        #expect(gate.phase == .muting)
+
+        // Feed 40 distinguishable quiet/coworker chunks (1.6 s) while muting:
+        // first 12 fill preroll, remaining 28 evict as exact digital zeros.
+        let mutingInput = (1...40).map { chunk(Int16(500 + $0)) }
+        var mutingOut: [Data] = []
+        for part in mutingInput { mutingOut += gate.admit(part) }
+        #expect(mutingOut.count == 28)
+        #expect(mutingOut.allSatisfy { SilenceGate.peak(of: $0) == 0 })
+        // Only the 28 evicted chunks (501...528) count toward maxSuppressedLevel, not the 12 in preroll.
+        #expect(gate.maxSuppressedLevel == 528)
+
+        // Resuming speech emits the exact last 12 chunks in order + speech, conserving sample timeline.
+        let resumed = gate.admit(speech)
+        #expect(resumed == Array(mutingInput.suffix(12)) + [speech])
+        #expect(holdSent.count + mutingOut.count + resumed.count == 25 + 40 + 1)
+    }
+
+    /// Fails if Qwen (3 s) or Gemini (8 s) receives fewer zero-filled drain chunks
+    /// than its configured hangover (e.g. if hold or preroll shrinks the silent tail).
+    @Test(arguments: [(3.0, 75), (8.0, 200)])
+    func microphoneGateEmitsFullZeroHangoverBeforePausing(hangover: Double, expectedZeros: Int) {
+        var gate = SilenceGate.microphone(hangoverSeconds: hangover)
+        _ = gate.admit(chunk(3_200))
+        // Consume 1.0 s hold (25 chunks) + preroll fill (12 chunks) + zero drain.
+        var zeroChunks = 0
+        for _ in 0..<(25 + 12 + expectedZeros + 10) {
+            let out = gate.admit(chunk(400))
+            if gate.phase != .open {
+                zeroChunks += out.filter { SilenceGate.peak(of: $0) == 0 }.count
+            }
+            if !gate.isOpen { break }
+        }
+        #expect(!gate.isOpen)
+        #expect(zeroChunks == expectedZeros)
+    }
+
+    /// Fails if `measuredBytes` zero-padding dilutes RMS of a short tail speech frame,
+    /// if a single-sample click opens the RMS gate, or if `Int16.min` overflows.
+    @Test func rmsHandlesExtremeSamplesClicksAndUnpaddedTail() {
+        var extremeGate = SilenceGate.microphone(hangoverSeconds: 3)
+        _ = extremeGate.admit(chunk(.min))
+        #expect(extremeGate.lastLevel == 32_768)
+
+        var clickGate = SilenceGate.microphone(hangoverSeconds: 3)
+        #expect(clickGate.admit(clickChunk(spike: 6_000)).isEmpty)
+        #expect(clickGate.lastLevel < 300)
+
+        // 20 ms speech (320 samples at 930) zero-padded to 40 ms has full-frame RMS ~658 (< 734),
+        // but unpadded RMS 930 (> 734) must still open the microphone gate.
+        var samples = [Int16](repeating: 0, count: 640)
+        for i in 0..<320 { samples[i] = 930 }
+        let paddedTail = Data(bytes: &samples, count: samples.count * 2)
+        var gate = SilenceGate.microphone(hangoverSeconds: 3)
+        #expect(gate.admit(paddedTail, measuredBytes: 640) == [paddedTail])
+        #expect(gate.isOpen)
+    }
 }
