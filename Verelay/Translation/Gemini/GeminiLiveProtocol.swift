@@ -214,6 +214,17 @@ nonisolated enum GeminiLiveProtocol {
         return text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
     }
 
+    /// Matches concurrent-session / rate-limit rejections that may clear once an
+    /// overlapping handover connection closes.
+    static func isQuotaError(_ reason: String) -> Bool {
+        let lowered = reason.lowercased()
+        let quotaMarkers = [
+            "quota", "resource_exhausted", "resource exhausted",
+            "rate limit", "concurrent", "429",
+        ]
+        return quotaMarkers.contains(where: { lowered.contains($0) })
+    }
+
     static func classifyClose(code: Int, reason: String) -> CloseDisposition {
         let lowered = reason.lowercased()
         if code == 1007 {

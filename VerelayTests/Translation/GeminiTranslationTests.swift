@@ -795,7 +795,24 @@ struct GeminiAudioAndSegmentationTests {
 
 // MARK: - Loopback WebSocket & End-to-End Integration Tests
 
+@Suite(.serialized)
 struct GeminiIntegrationTests {
+    private func sendUntil(
+        _ client: GeminiTranslationClient,
+        frame: Data,
+        interval: Duration = .milliseconds(40),
+        timeout: Duration = .seconds(5),
+        condition: () -> Bool
+    ) async throws -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            client.sendAudio(frame)
+            if condition() { return true }
+            try await Task.sleep(for: interval)
+            if condition() { return true }
+        }
+        return condition()
+    }
     /// Drives real `GeminiTranslationClient` -> `TranslationEventBatcher` ->
     /// `SubtitleModel.ingestForTesting` + `TranslationPlaybackPath` + offline
     /// `TranslationPlayer(manualRendering: true)`. Fails if card assembly,
@@ -1853,5 +1870,1942 @@ struct GeminiIntegrationTests {
         #expect(effective.projectID == "saved-project")
         #expect(effective.voiceName == "Kore")
         #expect(effective.echoTargetLanguage == true)
+    }
+
+    /// Reproduces the 7A27F1B1 office-noise GoAway deadlock after real speech:
+    /// continuous ambient noise whose peak exceeds -50 dBFS (104) but RMS stays
+    /// below -40 dBFS must satisfy `inputQuiet` and rotate gracefully once the
+    /// preceding utterance has finished.
+    @Test func goAwayRotatesGracefullyUnderOfficeNoiseFloor() async throws {
+        var ambientSamples = [Int16](repeating: 90, count: 640)
+        for i in stride(from: 0, to: 640, by: 32) { ambientSamples[i] = 280 }
+        let officeNoise = Data(bytes: &ambientSamples, count: ambientSamples.count * 2)
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+
+        let connCount = LockedBox(0)
+        let repliedOnConn0 = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            connCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "gn-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = repliedOnConn0.withLock { sent -> Bool in
+                        if sent { return false }; sent = true; return true
+                    }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "前一句。"],
+                            "outputTranscription": ["text": "Prior turn."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let readyCount = LockedBox(0)
+        let translations = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 0.4
+            ),
+            diagnosticLabel: "test-goaway-noise"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .sessionReady: readyCount.withLock { $0 += 1 }
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        // Speak first so `lastActiveInputAt` is set from real speech, then stream office noise.
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 8_000))
+        #expect(await waitUntil(timeout: .seconds(5)) { translations.current == ["Prior turn."] })
+
+        #expect(try await sendUntil(client, frame: officeNoise) { readyCount.current == 2 })
+        #expect(readyCount.current == 2)
+        #expect(connCount.current == 2)
+    }
+
+    /// Fails if graceful GoAway rotation closes the old socket at `goAwayQuietInputWindow`
+    /// while a delayed reply for recently uploaded speech is still in flight, or if
+    /// `finishLive()` on a fresh idle rotated socket burns the full 7 s drain.
+    @Test func goAwayGracefulRotationWaitsForDelayedReplyAndSkipsDrainOnIdleRotatedSocket() async throws {
+        var ambientSamples = [Int16](repeating: 90, count: 640)
+        for i in stride(from: 0, to: 640, by: 32) { ambientSamples[i] = 280 }
+        let officeNoise = Data(bytes: &ambientSamples, count: ambientSamples.count * 2)
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+
+        let conn0SpeechSeen = LockedBox(false)
+        let conn1AudioFrames = LockedBox(0)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "gd-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = conn0SpeechSeen.withLock { seen -> Bool in
+                        if seen { return false }; seen = true; return true
+                    }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                    // Emit source-only transcript + trailing silence FIRST (at 80 ms) so
+                    // `segments.isActive` returns to false before the translation arrives.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["inputTranscription": ["text": "延迟句。"]],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    }
+                    // Translation arrives AFTER `goAwayQuietInputWindow` (0.3 s) but within S2ST tail window (2.0 s).
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(750)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "outputTranscription": ["text": "Delayed tail."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    conn1AudioFrames.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let readyCount = LockedBox(0)
+        let translations = LockedBox<[String]>([])
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 0.3,
+                finishDrainMaxSeconds: 2.0
+            ),
+            diagnosticLabel: "test-goaway-delayed"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .sessionReady: readyCount.withLock { $0 += 1 }
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 8_000))
+        // Stream office noise for 500 ms (past the 0.3 s quiet window) — must NOT kill conn 0 before 750 ms reply.
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(40))
+            client.sendAudio(officeNoise)
+        }
+        #expect(readyCount.current == 1)
+        #expect(await waitUntil(timeout: .seconds(5)) {
+            translations.current == ["Delayed tail."] && readyCount.current == 2
+        })
+
+        // Fresh rotated socket with zero input must finish immediately without draining.
+        let beforeFinish = ContinuousClock.now
+        await client.finishLive()
+        #expect(ContinuousClock.now - beforeFinish < .seconds(1))
+        #expect(terminal.current == ["finished"])
+        #expect(conn1AudioFrames.current == 0)
+    }
+
+    /// Drives the real `TranslationEventBatcher` -> `SubtitleModel` + `TranslationPlaybackPath` +
+    /// offline `TranslationPlayer(manualRendering: true)` pipeline across a forced GoAway handover.
+    /// Fails if old in-flight audio/text is dropped, overtaken by new output, flushed by a premature
+    /// `.sessionReady`, or if a draining socket's close reason leaks credentials into `LogStore`.
+    @MainActor
+    @Test func forcedGoAwayDrainsInFlightTailAndDeliversOrderedOldThenNew() async throws {
+        let secretKey = "AIzaSyDrainingCloseSecret987654"
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000) // 0.25 s at 24 kHz
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let newAudioSeen = LockedBox(false)
+        let newDelivered = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ho-\(index)"]])
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    guard first else { return }
+                    // Short GoAway window forces immediate cutover while conn 0's reply is still in flight.
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                } else if index == 1 {
+                    let first = newAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    guard first else { return }
+                    // Reply IMMEDIATELY on conn 1 BEFORE conn 0 emits its delayed utterance.
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "下一句。"],
+                            "outputTranscription": ["text": "Next sentence."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                    }
+                    newDelivered.withLock { $0 = true }
+
+                    // Deliver conn 0's delayed reply AFTER conn 1 already replied, then close conn 0 with 1008 + secret key.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                        guard let oldConn = oldConnBox.current else { return }
+                        LoopbackWebSocketServer.send(oldConn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "哦，没有。"],
+                                "outputTranscription": ["text": "Oh, no."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(oldConn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+                            LoopbackWebSocketServer.close(
+                                oldConn,
+                                code: .protocolCode(.policyViolation),
+                                reason: "Session time limit exceeded for \(secretKey)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let model = SubtitleModel()
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
+        defer { player.stop() }
+        let playbackPath = TranslationPlaybackPath()
+        playbackPath.install(player)
+        defer { playbackPath.stop() }
+
+        let timeline = LockedBox<[String]>([])
+        let streamIDs = LockedBox<[String]>([])
+        let failures = LockedBox<[String]>([])
+        let batcher = TranslationEventBatcher(
+            label: "test.goaway.handover",
+            deliver: { events in
+                Task { @MainActor in
+                    for event in events {
+                        model.ingestForTesting(event, from: .local, mode: .translate, scope: .both)
+                    }
+                }
+            },
+            deliverAudio: { data in playbackPath.enqueue(data) },
+            audioEvent: { event in playbackPath.audioEvent(event) }
+        )
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey(secretKey),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-goaway-drain-order"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .sessionReady: timeline.withLock { $0.append("ready") }
+            case .translationComplete(let t):
+                timeline.withLock { $0.append("t:\(t)") }
+                if case .identified(let id, _) = event { streamIDs.withLock { $0.append(id.streamID) } }
+            case .failed(let msg): failures.withLock { $0.append(msg) }
+            default: break
+            }
+            batcher.submit(event)
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        // Keep speaking so forced handover opens conn 1 while conn 0 drains.
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { newDelivered.current })
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if model.entries.count == 2 && model.entries.allSatisfy(\.isComplete) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        // Old reply must complete BEFORE the replacement `.sessionReady` and new reply.
+        #expect(timeline.current == ["ready", "t:Oh, no.", "ready", "t:Next sentence."])
+        #expect(model.entries.map(\.translation) == ["Oh, no.", "Next sentence."])
+        #expect(Set(streamIDs.current).count == 2)
+        // Both 0.25 s replies must remain queued in the offline player (neither flushed).
+        #expect(player.queuedTranslationSeconds >= 0.45)
+        #expect(failures.current.isEmpty)
+        let logs = LogStore.shared.snapshot().map(\.message).joined(separator: "\n")
+        #expect(!logs.contains(secretKey))
+    }
+
+    /// Fails if a cleanly dormant client resurrects on subsequent `sweep()` ticks via
+    /// stale GoAway state, or fails with "disconnected before finishing" on `finishLive()`.
+    @Test func dormantClientClearsPendingGoAwayAndFinishesLiveCleanly() async throws {
+        let connCount = LockedBox(0)
+        let closeSent = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            connCount.withLock { $0 += 1 }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "dm-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "inactivity timeout")
+                        closeSent.withLock { $0 = true }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 0.05,
+                dormantAfter: 0.12,
+                sweepInterval: 0.05
+            ),
+            diagnosticLabel: "test-dormant-finish"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 6_000))
+        #expect(await waitUntil(timeout: .seconds(5)) { closeSent.current })
+        // Sleep across 6+ real sweep intervals to prove stale GoAway state cannot resurrect dormancy.
+        try await Task.sleep(for: .milliseconds(350))
+
+        #expect(connCount.current == 1)
+        await client.finishLive()
+        #expect(terminal.current == ["finished"])
+    }
+
+    /// Fails if a quota-rejected replacement socket during forced handover aborts the old
+    /// drain, flushes already-delivered old audio via a second `.streamStarted` on recovery,
+    /// overflows the replay buffer while waiting for the old slot, or fails `finishLive()`.
+    @MainActor
+    @Test func forcedGoAwayReplacementQuotaRejectionPreservesAudioAndRecovers() async throws {
+        let speechPCM = makePCM(sampleCount: 12_000, amplitude: 8_000) // 0.5 s at 24 kHz
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1Rejected = LockedBox(false)
+        let conn2AudioFrames = LockedBox(0)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        conn1Rejected.withLock { $0 = true }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                            guard let oldConn = oldConnBox.current else { return }
+                            LoopbackWebSocketServer.send(oldConn, json: [
+                                "serverContent": [
+                                    "inputTranscription": ["text": "旧句。"],
+                                    "outputTranscription": ["text": "Old tail."],
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(oldConn, json: [
+                                    "serverContent": [
+                                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                    ],
+                                ])
+                            }
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+                                LoopbackWebSocketServer.close(oldConn, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                            }
+                        }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "qr-\(index)"]])
+                    }
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                } else if index == 2 {
+                    let count = conn2AudioFrames.withLock { c -> Int in c += 1; return c }
+                    if count == 1 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "恢复了。"],
+                                "outputTranscription": ["text": "Recovered cleanly."],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
+        defer { player.stop() }
+        let playbackPath = TranslationPlaybackPath()
+        playbackPath.install(player)
+        defer { playbackPath.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let failures = LockedBox<[String]>([])
+        let streamStarts = LockedBox(0)
+        let batcher = TranslationEventBatcher(
+            label: "test.quota.handover",
+            deliver: { _ in },
+            deliverAudio: { data in playbackPath.enqueue(data) },
+            audioEvent: { event in playbackPath.audioEvent(event) }
+        )
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-overlap-quota"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .streamStarted: streamStarts.withLock { $0 += 1 }
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .failed(let m): failures.withLock { $0.append(m) }
+            default: break
+            }
+            batcher.submit(event)
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { conn1Rejected.current })
+        #expect(await waitUntil(timeout: .seconds(5)) { translations.current == ["Old tail."] })
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) {
+            translations.current == ["Old tail.", "Recovered cleanly."]
+        })
+        // Recovery must NOT emit a second `.streamStarted` that flushes old audio in the player.
+        #expect(streamStarts.current == 1)
+        #expect(player.queuedTranslationSeconds >= 0.45)
+        #expect(failures.current.isEmpty)
+        #expect(!client.isFailed)
+    }
+
+    /// Fails if a transient disconnect on the replacement connection mid-audio drops
+    /// buffered `held` output, flushes already-received valid PCM via `.responseFinished("interrupted")`,
+    /// or emits `.streamStarted` on recovery.
+    @MainActor
+    @Test func forcedGoAwayReplacementTransientDropPreservesHeldOutputAndRecovers() async throws {
+        let speechPCM = makePCM(sampleCount: 12_000, amplitude: 8_000) // 0.5 s at 24 kHz
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1AudioSeen = LockedBox(false)
+        let conn1Dropped = LockedBox(false)
+        let conn2Ready = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "td-\(index)"]])
+                    if index == 2 { conn2Ready.withLock { $0 = true } }
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                } else if index == 1 {
+                    let first = conn1AudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    guard first else { return }
+                    // Deliver conn 1's output MID-AUDIO (no trailing silence!) into `held`, then drop with WS 1011.
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "新句暂存。"],
+                            "outputTranscription": ["text": "New held."],
+                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                        ],
+                    ])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Transient drop")
+                        conn1Dropped.withLock { $0 = true }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                            guard let oldConn = oldConnBox.current else { return }
+                            LoopbackWebSocketServer.send(oldConn, json: [
+                                "serverContent": [
+                                    "inputTranscription": ["text": "旧句。"],
+                                    "outputTranscription": ["text": "Old tail."],
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(oldConn, json: [
+                                    "serverContent": [
+                                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                    ],
+                                ])
+                            }
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+                                LoopbackWebSocketServer.close(oldConn, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let player = TranslationPlayer(manualRendering: true)
+        try player.start(device: nil, originalVolume: 1, translationVolume: 1, ducksOriginal: true)
+        defer { player.stop() }
+        let playbackPath = TranslationPlaybackPath()
+        playbackPath.install(player)
+        defer { playbackPath.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let streamStarts = LockedBox(0)
+        let failures = LockedBox<[String]>([])
+        let audioFinishedStatuses = LockedBox<[String]>([])
+        let batcher = TranslationEventBatcher(
+            label: "test.held.drop",
+            deliver: { _ in },
+            deliverAudio: { data in playbackPath.enqueue(data) },
+            audioEvent: { event in playbackPath.audioEvent(event) }
+        )
+
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-held-drop"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .streamStarted: streamStarts.withLock { $0 += 1 }
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .responseFinished(let status):
+                if case .identified(let id, _) = event, id.responseID != nil {
+                    audioFinishedStatuses.withLock { $0.append(status) }
+                }
+            case .failed(let m): failures.withLock { $0.append(m) }
+            default: break
+            }
+            batcher.submit(event)
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { conn1Dropped.current })
+        #expect(await waitUntil(timeout: .seconds(5)) {
+            translations.current == ["Old tail.", "New held."] && conn2Ready.current
+        })
+        // Both audio responses (old + mid-audio dropped replacement) must close as "completed"
+        // so `ResponseAudioRouter` keeps both PCM segments queued instead of calling `player.flush()`.
+        #expect(audioFinishedStatuses.current == ["completed", "completed"])
+        #expect(await waitUntil(timeout: .seconds(2)) { player.queuedTranslationSeconds >= 1.0 })
+        #expect(streamStarts.current == 1)
+        #expect(failures.current.isEmpty)
+    }
+
+    /// Fails if `finishLive()` during a forced handover exceeds `liveFinishTimeout`
+    /// because parallel silence frames were not counted, or if a previous handover's
+    /// activity leaks into a later normal `finishLive()` and cuts off a delayed reply.
+    @Test func finishLiveDuringForcedHandoverRespectsBudgetAndIsolatesLaterFinish() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1AudioSeen = LockedBox(false)
+        let conn1ReplySent = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "fh-\(index)"]])
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                } else if index == 1 {
+                    let first = conn1AudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        // Hold conn 0 draining for 0.5 s so parallel silence ticks must count toward budget.
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(500)) {
+                            guard let oldConn = oldConnBox.current else { return }
+                            LoopbackWebSocketServer.send(oldConn, json: [
+                                "serverContent": [
+                                    "inputTranscription": ["text": "第一句。"],
+                                    "outputTranscription": ["text": "First tail."],
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(oldConn, json: [
+                                    "serverContent": [
+                                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                    ],
+                                ])
+                            }
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                                LoopbackWebSocketServer.close(oldConn, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                            }
+                        }
+                    } else {
+                        let sendOnce = conn1ReplySent.withLock { sent -> Bool in
+                            if sent { return false }; sent = true; return true
+                        }
+                        if sendOnce {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "inputTranscription": ["text": "最后一句。"],
+                                    "outputTranscription": ["text": "Final words."],
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": [
+                                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                    ],
+                                ])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0,
+                finishDrainMaxSeconds: 2.0
+            ),
+            diagnosticLabel: "test-finish-handover"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { conn1AudioSeen.current })
+
+        let startFinish = ContinuousClock.now
+        await client.finishLive()
+        let elapsed = ContinuousClock.now - startFinish
+        #expect(elapsed < client.liveFinishTimeout)
+        #expect(translations.current == ["First tail.", "Final words."])
+        #expect(terminal.current == ["finished"])
+    }
+
+    /// Fails if a repeated shorter GoAway received on an already-draining old socket
+    /// is ignored instead of tightening `DrainingHandover.deadline`.
+    @Test func drainingOldConnectionTightensDeadlineOnRepeatedGoAway() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1AudioSeen = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "tg-\(index)"]])
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        // 5 s GoAway immediately forces cutover with a ~4.5 s drain deadline.
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "5s"]])
+                    }
+                } else if index == 1 {
+                    let first = conn1AudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": [
+                            "inputTranscription": ["text": "新句。"],
+                            "outputTranscription": ["text": "Released early."],
+                        ],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                    }
+                    // Tighten conn 0's remaining lifetime to 0.15 s while it is already draining.
+                    if let oldConn = oldConnBox.current {
+                        LoopbackWebSocketServer.send(oldConn, json: ["goAway": ["timeLeft": "0.15s"]])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-tighten-drain"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            if case .translationComplete(let t) = event.payload {
+                translations.withLock { $0.append(t) }
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { conn1AudioSeen.current })
+        let tightenedAt = ContinuousClock.now
+        #expect(await waitUntil(timeout: .seconds(3)) { translations.current == ["Released early."] })
+        #expect(ContinuousClock.now - tightenedAt < .seconds(2.5))
+    }
+
+    /// Fails if stopping after a quota-rejected replacement (with zero buffered audio)
+    /// reports a spurious disconnect error, or if post-handover `finishLive()` cuts off
+    /// a delayed turn at 1.5 s due to leaked handover activity state.
+    @Test func quotaStopWithNoPendingAudioAndPostHandoverFinishStayAccurate() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1Rejected = LockedBox(false)
+
+        // Part 1: Quota rejection during handover + finishLive() with zero pending audio.
+        let quotaServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        conn1Rejected.withLock { $0 = true }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "qs-\(index)"]])
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                }
+            }
+        }
+        defer { quotaServer.stop() }
+
+        let quotaTerminal = LockedBox<[String]>([])
+        let quotaClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: quotaServer.url,
+                goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-quota-stop"
+        )
+        defer { quotaClient.close() }
+        quotaClient.onEvent = { event in
+            switch event.payload {
+            case .finished: quotaTerminal.withLock { $0.append("finished") }
+            case .failed(let m): quotaTerminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        quotaClient.connect()
+        #expect(await quotaClient.waitUntilReady(timeout: 5))
+        quotaClient.sendAudio(makePCM(sampleCount: 640, amplitude: 8_000))
+        #expect(await waitUntil(timeout: .seconds(5)) { conn1Rejected.current })
+        if let oldConn = oldConnBox.current {
+            LoopbackWebSocketServer.send(oldConn, json: [
+                "serverContent": [
+                    "inputTranscription": ["text": "收尾。"],
+                    "outputTranscription": ["text": "Clean stop."],
+                ],
+            ])
+            for _ in 0..<10 {
+                LoopbackWebSocketServer.send(oldConn, json: [
+                    "serverContent": [
+                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                    ],
+                ])
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                LoopbackWebSocketServer.close(oldConn, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+            }
+        }
+        await quotaClient.finishLive()
+        #expect(quotaTerminal.current == ["finished"])
+
+        // Part 2: Post-handover normal turn with 1.8 s delayed reply must not exit early at 1.5 s.
+        let postOldConn = LockedBox<NWConnection?>(nil)
+        let postOldAudio = LockedBox(false)
+        let conn1FirstSeen = LockedBox(false)
+        let allowSecondTurn = LockedBox(false)
+        let secondTurnArmed = LockedBox(false)
+        let postServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { postOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ph-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = postOldAudio.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    let first = conn1FirstSeen.withLock { seen -> Bool in
+                        if seen { return false }; seen = true; return true
+                    }
+                    if first {
+                        // Reply into `held` during handover, then close old conn so handover completes.
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "交接句。"],
+                                "outputTranscription": ["text": "Handover held."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                        if let old = postOldConn.current {
+                            LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                        }
+                    } else if allowSecondTurn.current {
+                        let arm = secondTurnArmed.withLock { armed -> Bool in
+                            if armed { return false }; armed = true; return true
+                        }
+                        if arm {
+                            // Second turn on conn 1 replies after 1.8 s (past 1.5 s if handover activity leaked).
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(1_800)) {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": [
+                                        "inputTranscription": ["text": "最后迟到。"],
+                                        "outputTranscription": ["text": "Late last turn."],
+                                    ],
+                                ])
+                                for _ in 0..<10 {
+                                    LoopbackWebSocketServer.send(conn, json: [
+                                        "serverContent": [
+                                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                        ],
+                                    ])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer { postServer.stop() }
+
+        let postTranslations = LockedBox<[String]>([])
+        let postClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: postServer.url,
+                goAwayQuietInputWindow: 5.0,
+                finishDrainMaxSeconds: 3.0
+            ),
+            diagnosticLabel: "test-post-handover"
+        )
+        defer { postClient.close() }
+        postClient.onEvent = { event in
+            if case .translationComplete(let t) = event.payload {
+                postTranslations.withLock { $0.append(t) }
+            }
+        }
+        postClient.connect()
+        #expect(await postClient.waitUntilReady(timeout: 5))
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(postClient, frame: loud) { conn1FirstSeen.current })
+        #expect(await waitUntil(timeout: .seconds(5)) { postTranslations.current == ["Handover held."] })
+        // Send second turn on conn 1 and immediately stop.
+        allowSecondTurn.withLock { $0 = true }
+        postClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(3)) { secondTurnArmed.current })
+        await postClient.finishLive()
+        #expect(postTranslations.current == ["Handover held.", "Late last turn."])
+    }
+
+    /// Fails if a quota-stalled old drain holds onto the concurrent slot past the 5 s
+    /// replay buffer budget while the user keeps speaking, discarding buffered speech.
+    @Test func forcedGoAwayQuotaStallReleasesOldBeforeBufferOverflow() async throws {
+        let oldAudioSeen = LockedBox(false)
+        let conn1Rejected = LockedBox(false)
+        let conn2Frames = LockedBox(0)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        conn1Rejected.withLock { $0 = true }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "bp-\(index)"]])
+                    }
+                    return
+                }
+                guard text.contains("\"realtimeInput\"") else { return }
+                if index == 0 {
+                    let first = oldAudioSeen.withLock { was -> Bool in
+                        if was { return false }; was = true; return true
+                    }
+                    if first {
+                        // Long 10 s GoAway drain would overflow the 5 s replay buffer unless
+                        // buffer-pressure releases conn 0 early.
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "10s"]])
+                    }
+                } else if index == 2 {
+                    conn2Frames.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0,
+                finishDrainMaxSeconds: 6.0
+            ),
+            diagnosticLabel: "test-quota-buffer"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+
+        // Trigger forced cutover + quota rejection on conn 1.
+        let frame = makePCM(sampleCount: 640, amplitude: 8_000) // 40 ms = 1,280 bytes
+        client.sendAudio(frame)
+        #expect(await waitUntil(timeout: .seconds(5)) { conn1Rejected.current })
+
+        // Feed 130 frames (166,400 bytes > 160,000 byte budget) in bursts (~0.26 s) while conn 0 has a 9 s drain deadline.
+        for batch in 0..<13 {
+            for _ in 0..<10 { client.sendAudio(frame) }
+            if batch < 12 { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { conn2Frames.current == 130 })
+        let bufferLogs = LogStore.shared.snapshot()
+            .map(\.message)
+            .filter { $0.contains("[test-quota-buffer]") }
+        #expect(bufferLogs.contains { $0.contains("reason=replay buffer pressure") })
+        #expect(!bufferLogs.contains { $0.contains("replay buffer discarded") })
+    }
+
+    /// Fails if replaying pre-finish `held` output pollutes `FinishState.sawActivity`
+    /// and cuts off a second sentence spoken before handover completed.
+    @Test func forcedGoAwayPreFinishHeldDoesNotCutOffSecondTurnOnStop() async throws {
+        let speechPCM = makePCM(sampleCount: 6_000, amplitude: 8_000)
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldConnBox = LockedBox<NWConnection?>(nil)
+        let oldAudioSeen = LockedBox(false)
+        let conn1FirstHeld = LockedBox(false)
+        let allowSecond = LockedBox(false)
+        let secondSeen = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { oldConnBox.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "pf-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = oldAudioSeen.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4s"]])
+                    }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    let first = conn1FirstHeld.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first {
+                        // First sentence arrives into `held` BEFORE finishLive() is called.
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "第一句。"],
+                                "outputTranscription": ["text": "First."],
+                                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": speechPCM.base64EncodedString()]]]],
+                            ],
+                        ])
+                        // Hold the final silence frame until after old conn closes so `segments.isActive`
+                        // is still true on replay (proving `outputActive` alone never sets `sawActivity`).
+                        for _ in 0..<9 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    } else if allowSecond.current {
+                        let arm = secondSeen.withLock { s -> Bool in if s { return false }; s = true; return true }
+                        if arm {
+                            // Old conn finishes its own utterance cleanly at 60 ms and closes at 100 ms,
+                            // sentence 1's final silence arrives at 200 ms, and "Second." arrives at 1.9 s.
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+                                guard let old = oldConnBox.current else { return }
+                                LoopbackWebSocketServer.send(old, json: [
+                                    "serverContent": ["inputTranscription": ["text": "零。"], "outputTranscription": ["text": "Zero."]],
+                                ])
+                                for _ in 0..<10 {
+                                    LoopbackWebSocketServer.send(old, json: [
+                                        "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                                    ])
+                                }
+                                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                                    LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                                }
+                            }
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": [
+                                        "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                    ],
+                                ])
+                            }
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(1_900)) {
+                                LoopbackWebSocketServer.send(conn, json: [
+                                    "serverContent": [
+                                        "inputTranscription": ["text": "第二句。"],
+                                        "outputTranscription": ["text": "Second."],
+                                    ],
+                                ])
+                                for _ in 0..<10 {
+                                    LoopbackWebSocketServer.send(conn, json: [
+                                        "serverContent": [
+                                            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                        ],
+                                    ])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0,
+                finishDrainMaxSeconds: 3.5
+            ),
+            diagnosticLabel: "test-prefinish-held"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        #expect(try await sendUntil(client, frame: loud) { conn1FirstHeld.current })
+        try await Task.sleep(for: .milliseconds(60))
+        allowSecond.withLock { $0 = true }
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(3)) { secondSeen.current })
+        await client.finishLive()
+        #expect(translations.current == ["Zero.", "First.", "Second."])
+        #expect(terminal.current == ["finished"])
+    }
+
+    /// Fails if stopping during a quota-stalled handover with a small buffered tail lets
+    /// the old drain eat the entire finish budget and silently drops the tail.
+    @Test func forcedGoAwayQuotaStopWithSmallTailReservesBudgetAndDeliversReply() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let oldAudioSeen = LockedBox(false)
+        let conn1Rejected = LockedBox(false)
+        let conn2Replied = LockedBox(false)
+
+        let server = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        conn1Rejected.withLock { $0 = true }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "qst-\(index)"]])
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = oldAudioSeen.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["inputTranscription": ["text": "前。"], "outputTranscription": ["text": "Before."]],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "3.0s"]])
+                    }
+                } else if index == 2, text.contains("\"realtimeInput\"") {
+                    let first = conn2Replied.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    guard first else { return }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(450)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": [
+                                "inputTranscription": ["text": "谢谢。"],
+                                "outputTranscription": ["text": "Thanks."],
+                            ],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(conn, json: [
+                                "serverContent": [
+                                    "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]],
+                                ],
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let terminal = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"),
+                sourceLanguage: "zh",
+                targetLanguage: "en",
+                wantsAudio: true,
+                customURL: server.url,
+                goAwayQuietInputWindow: 5.0,
+                finishDrainMaxSeconds: 2.5
+            ),
+            diagnosticLabel: "test-quota-small-tail"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t):
+                if !t.isEmpty { translations.withLock { $0.append(t) } }
+            case .finished: terminal.withLock { $0.append("finished") }
+            case .failed(let m): terminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        // Trigger forced handover; old conn answers cleanly before quota rejection arrives AFTER finishLive() begins.
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        client.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { conn1Rejected.current })
+        // Small 160 ms tail (< 112 KB pressure threshold) buffered before user clicks Stop.
+        for _ in 0..<4 { client.sendAudio(loud) }
+
+        let started = ContinuousClock.now
+        await client.finishLive()
+        #expect(ContinuousClock.now - started < client.liveFinishTimeout)
+        #expect(translations.current == ["Before.", "Thanks."])
+        #expect(terminal.current == ["finished"])
+    }
+
+    /// Verifies three handover resilience invariants:
+    /// 1. Replacement retry exhaustion still lets the old socket drain and delivers `held` before `.failed`.
+    /// 2. A post-drain second concurrent-quota rejection retries with backoff instead of failing fatally.
+    /// 3. During handover ADC auth refresh, old-socket output does not reset `authRetryAttempted`.
+    @Test func forcedGoAwayRetryExhaustionPostDrainQuotaAndHandoverADCStayCorrect() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+
+        // 1. Replacement retry exhaustion must still deliver old + held before failing.
+        let exhaustOldConn = LockedBox<NWConnection?>(nil)
+        let exhaustOldAudio = LockedBox(false)
+        let conn1SentHeld = LockedBox(false)
+        let exhaustServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { exhaustOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 || index == 1 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ex-\(index)"]])
+                    } else {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Still down")
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = exhaustOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]])
+                    }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    let first = conn1SentHeld.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "新。"], "outputTranscription": ["text": "Held before fail."]],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Drop 1")
+                    }
+                    // Old conn finishes AFTER conn 2..4 exhaust earlyRetryLimit (> 1.75 s total backoff).
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(2_200)) {
+                        guard let old = exhaustOldConn.current else { return }
+                        LoopbackWebSocketServer.send(old, json: [
+                            "serverContent": ["inputTranscription": ["text": "旧。"], "outputTranscription": ["text": "Old before fail."]],
+                        ])
+                        for _ in 0..<10 {
+                            LoopbackWebSocketServer.send(old, json: [
+                                "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                            ])
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                            LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                        }
+                    }
+                }
+            }
+        }
+        defer { exhaustServer.stop() }
+
+        let exhaustEvents = LockedBox<[String]>([])
+        let exhaustClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: exhaustServer.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-exhaust-handover"
+        )
+        defer { exhaustClient.close() }
+        exhaustClient.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t): exhaustEvents.withLock { $0.append("t:\(t)") }
+            case .failed: exhaustEvents.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        exhaustClient.connect()
+        #expect(await exhaustClient.waitUntilReady(timeout: 5))
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+        for _ in 0..<15 {
+            exhaustClient.sendAudio(loud)
+            try await Task.sleep(for: .milliseconds(30))
+            if conn1SentHeld.current { break }
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { exhaustEvents.current.contains("failed") })
+        #expect(exhaustEvents.current == ["t:Old before fail.", "t:Held before fail.", "failed"])
+
+        // 2. Post-drain second concurrent-quota rejection retries with backoff cleanly.
+        let qOldConn = LockedBox<NWConnection?>(nil)
+        let qOldAudio = LockedBox(false)
+        let qConn3Audio = LockedBox(false)
+        let qServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { qOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+                            if let old = qOldConn.current {
+                                LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                            }
+                        }
+                    } else if index == 2 {
+                        // Second quota rejection right after old conn closed (lagging server slot release).
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "q2-\(index)"]])
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = qOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]]) }
+                } else if index == 3, text.contains("\"realtimeInput\"") {
+                    let first = qConn3Audio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "重连成功。"], "outputTranscription": ["text": "Recovered after 2nd quota."]],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                }
+            }
+        }
+        defer { qServer.stop() }
+
+        let qTranslations = LockedBox<[String]>([])
+        let qStreamStarts = LockedBox(0)
+        let qFailures = LockedBox<[String]>([])
+        let qClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: qServer.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-second-quota"
+        )
+        defer { qClient.close() }
+        qClient.onEvent = { event in
+            switch event.payload {
+            case .streamStarted: qStreamStarts.withLock { $0 += 1 }
+            case .translationComplete(let t): qTranslations.withLock { $0.append(t) }
+            case .failed(let m): qFailures.withLock { $0.append(m) }
+            default: break
+            }
+        }
+        qClient.connect()
+        #expect(await qClient.waitUntilReady(timeout: 5))
+        qClient.sendAudio(loud)
+        try await Task.sleep(for: .milliseconds(150))
+        qClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { qTranslations.current == ["Recovered after 2nd quota."] })
+        #expect(qStreamStarts.current == 1)
+        #expect(qFailures.current.isEmpty)
+
+        // 3. Handover ADC auth refresh: old-socket output must NOT reset `authRetryAttempted`.
+        let adcFile = try writeTempFile("""
+        {"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r","quota_project_id":"test-project"}
+        """)
+        defer { try? FileManager.default.removeItem(at: adcFile.deletingLastPathComponent()) }
+        let oauthEndpoint = URL(string: "https://oauth.test/handover-adc-\(UUID().uuidString)")!
+        defer { MockOAuthURLProtocol.unregister(oauthEndpoint) }
+        let tokenFetches = LockedBox(0)
+        MockOAuthURLProtocol.register(oauthEndpoint) { request in
+            let n = tokenFetches.withLock { c -> Int in c += 1; return c }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"access_token":"ya29.token-\#(n)","expires_in":3600}"#.utf8))
+        }
+        let adcAuth = GoogleADCAuth(
+            adcFilePath: adcFile.path,
+            projectOverride: "test-project",
+            tokenEndpoint: oauthEndpoint,
+            session: makeMockSession()
+        )
+        let adcOldConn = LockedBox<NWConnection?>(nil)
+        let adcOldAudio = LockedBox(false)
+        let adcServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { adcOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "adc-0"]])
+                    } else if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Invalid authentication token")
+                        // Old socket emits real content right after conn 1's auth failure.
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                            guard let old = adcOldConn.current else { return }
+                            LoopbackWebSocketServer.send(old, json: [
+                                "serverContent": ["inputTranscription": ["text": "旧话。"], "outputTranscription": ["text": "Old during auth."]],
+                            ])
+                            for _ in 0..<10 {
+                                LoopbackWebSocketServer.send(old, json: [
+                                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                                ])
+                            }
+                        }
+                    } else {
+                        // Refreshed token also rejected; must fail fast (2 total fetches, never 3).
+                        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) {
+                            LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Invalid authentication token")
+                        }
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = adcOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "3s"]]) }
+                }
+            }
+        }
+        defer { adcServer.stop() }
+
+        let adcEvents = LockedBox<[String]>([])
+        let adcClient = GeminiTranslationClient(
+            config: .init(
+                auth: .vertexADC(projectOverride: "test-project"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: adcServer.url, adcAuthOverride: adcAuth, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-handover-adc"
+        )
+        defer { adcClient.close() }
+        adcClient.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t): adcEvents.withLock { $0.append("t:\(t)") }
+            case .failed: adcEvents.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        adcClient.connect()
+        #expect(await adcClient.waitUntilReady(timeout: 5))
+        adcClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { adcEvents.current.contains("failed") })
+        #expect(adcEvents.current == ["t:Old during auth.", "failed"])
+        #expect(tokenFetches.current == 2)
+    }
+
+    /// Fails if stopping during handover inverts success/failure:
+    /// - Replacement dropped AFTER receiving speech (even on quota) must report `.failed`.
+    /// - Replacement dropped transiently BEFORE receiving any audio must report `.finished`
+    ///   once the old socket drains cleanly with zero buffered speech.
+    @Test func forcedGoAwayStopReportsUnsettledDropVsCleanIdleDropAccurately() async throws {
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+
+        // Half A: conn 1 receives speech, then closes with quota -> finishLive() MUST fail.
+        let aOldConn = LockedBox<NWConnection?>(nil)
+        let aOldAudio = LockedBox(false)
+        let aConn1Dropped = LockedBox(false)
+        let serverA = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { aOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sa-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = aOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]]) }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded")
+                    aConn1Dropped.withLock { $0 = true }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+                        if let old = aOldConn.current {
+                            LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+                        }
+                    }
+                }
+            }
+        }
+        defer { serverA.stop() }
+
+        let terminalA = LockedBox<[String]>([])
+        let clientA = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: serverA.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-stop-unsettled"
+        )
+        defer { clientA.close() }
+        clientA.onEvent = { event in
+            switch event.payload {
+            case .finished: terminalA.withLock { $0.append("finished") }
+            case .failed: terminalA.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        clientA.connect()
+        #expect(await clientA.waitUntilReady(timeout: 5))
+        #expect(try await sendUntil(clientA, frame: loud) { aConn1Dropped.current })
+        await clientA.finishLive()
+        #expect(terminalA.current == ["failed"])
+
+        // Half B: conn 1 fails transiently BEFORE setup (0 input received), old settles cleanly -> finishLive() MUST succeed.
+        let bSilencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let bOldConn = LockedBox<NWConnection?>(nil)
+        let bOldAudio = LockedBox(false)
+        let bConn1Dropped = LockedBox(false)
+        let serverB = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { bOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 0 {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sb-0"]])
+                    } else {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Transient drop")
+                        bConn1Dropped.withLock { $0 = true }
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = bOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]]) }
+                }
+            }
+        }
+        defer { serverB.stop() }
+
+        let terminalB = LockedBox<[String]>([])
+        let clientB = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: serverB.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-stop-idle-drop"
+        )
+        defer { clientB.close() }
+        clientB.onEvent = { event in
+            switch event.payload {
+            case .finished: terminalB.withLock { $0.append("finished") }
+            case .failed: terminalB.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        clientB.connect()
+        #expect(await clientB.waitUntilReady(timeout: 5))
+        clientB.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { bConn1Dropped.current })
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+            guard let old = bOldConn.current else { return }
+            LoopbackWebSocketServer.send(old, json: [
+                "serverContent": ["inputTranscription": ["text": "旧句。"], "outputTranscription": ["text": "Old settled."]],
+            ])
+            for _ in 0..<10 {
+                LoopbackWebSocketServer.send(old, json: [
+                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": bSilencePCM.base64EncodedString()]]]]],
+                ])
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+            }
+        }
+        await clientB.finishLive()
+        #expect(terminalB.current == ["finished"])
+
+        // Half C: old socket closes with unsettled speech (zero translation) during finishLive -> MUST fail.
+        let cOldConn = LockedBox<NWConnection?>(nil)
+        let cOldAudio = LockedBox(false)
+        let cConn1Ready = LockedBox(false)
+        let serverC = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { cOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sc-\(index)"]])
+                    if index == 1 { cConn1Ready.withLock { $0 = true } }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = cOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "4.0s"]]) }
+                }
+            }
+        }
+        defer { serverC.stop() }
+
+        let terminalC = LockedBox<[String]>([])
+        let clientC = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: serverC.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-stop-old-unsettled"
+        )
+        defer { clientC.close() }
+        clientC.onEvent = { event in
+            switch event.payload {
+            case .finished: terminalC.withLock { $0.append("finished") }
+            case .failed: terminalC.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        clientC.connect()
+        #expect(await clientC.waitUntilReady(timeout: 5))
+        clientC.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(5)) { cConn1Ready.current })
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(80)) {
+            if let old = cOldConn.current {
+                LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+            }
+        }
+        await clientC.finishLive()
+        #expect(terminalC.current == ["failed"])
+
+        // Half D: conn 1 receives speech, drops transiently, and idle conn 2 opens before old closes -> MUST still fail.
+        let dOldConn = LockedBox<NWConnection?>(nil)
+        let dOldAudio = LockedBox(false)
+        let dConn2Ready = LockedBox(false)
+        let serverD = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { dOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "sd-\(index)"]])
+                    if index == 2 { dConn2Ready.withLock { $0 = true } }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = dOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first { LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "2.0s"]]) }
+                } else if index == 1, text.contains("\"realtimeInput\"") {
+                    LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Transient drop")
+                }
+            }
+        }
+        defer { serverD.stop() }
+
+        let terminalD = LockedBox<[String]>([])
+        let clientD = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: serverD.url, goAwayQuietInputWindow: 5.0
+            ),
+            diagnosticLabel: "test-stop-reconnected-loss"
+        )
+        defer { clientD.close() }
+        clientD.onEvent = { event in
+            switch event.payload {
+            case .finished: terminalD.withLock { $0.append("finished") }
+            case .failed: terminalD.withLock { $0.append("failed") }
+            default: break
+            }
+        }
+        clientD.connect()
+        #expect(await clientD.waitUntilReady(timeout: 5))
+        for _ in 0..<20 {
+            clientD.sendAudio(loud)
+            try await Task.sleep(for: .milliseconds(30))
+            if dConn2Ready.current { break }
+        }
+        #expect(dConn2Ready.current)
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(60)) {
+            if let old = dOldConn.current {
+                LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+            }
+        }
+        await clientD.finishLive()
+        #expect(terminalD.current == ["failed"])
+    }
+
+    /// Guards three main-path regressions:
+    /// 1. Transient failure during an idle GoAway rotation enters dormancy instead of failing the call.
+    /// 2. Pure silence buffered during a quota-stalled handover never steals old-drain budget on Stop.
+    /// 3. Stopping immediately after a translation completes exits fast instead of waiting 7 s.
+    @Test func idleRotationDormancyPureSilenceQuotaStopAndFastNormalFinishStayHealthy() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let loud = makePCM(sampleCount: 640, amplitude: 8_000)
+
+        // 1. Idle GoAway rotation hitting transient failure enters dormancy and resumes on next speech.
+        let idleConn1Failed = LockedBox(false)
+        let idleConn2Audio = LockedBox(false)
+        let idleServer = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.internalServerError), reason: "Transient")
+                        idleConn1Failed.withLock { $0 = true }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "id-\(index)"]])
+                        if index == 0 {
+                            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(160)) {
+                                LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                            }
+                        }
+                    }
+                } else if index == 2, text.contains("\"realtimeInput\"") {
+                    idleConn2Audio.withLock { $0 = true }
+                }
+            }
+        }
+        defer { idleServer.stop() }
+
+        let idleFailures = LockedBox<[String]>([])
+        let idleClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: idleServer.url, goAwayQuietInputWindow: 0.05, dormantAfter: 0.1
+            ),
+            diagnosticLabel: "test-idle-rot-dormant"
+        )
+        defer { idleClient.close() }
+        idleClient.onEvent = { event in
+            if case .failed(let m) = event.payload { idleFailures.withLock { $0.append(m) } }
+        }
+        idleClient.connect()
+        #expect(await idleClient.waitUntilReady(timeout: 5))
+        #expect(await waitUntil(timeout: .seconds(4)) { idleConn1Failed.current })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(idleFailures.current.isEmpty)
+        #expect(!idleClient.isFailed)
+        idleClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) { idleConn2Audio.current })
+
+        // 2. Pure digital silence buffered after quota rejection must not steal old drain budget on Stop.
+        let qOldConn = LockedBox<NWConnection?>(nil)
+        let qOldAudio = LockedBox(false)
+        let qConn1Rejected = LockedBox(false)
+        let qServer = try await LoopbackWebSocketServer { index, conn in
+            if index == 0 { qOldConn.withLock { $0 = conn } }
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    if index == 1 {
+                        LoopbackWebSocketServer.close(conn, code: .protocolCode(.policyViolation), reason: "Quota exceeded: concurrent sessions")
+                        qConn1Rejected.withLock { $0 = true }
+                    } else {
+                        LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "ps-\(index)"]])
+                    }
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = qOldAudio.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    if first {
+                        LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "3.0s"]])
+                    }
+                }
+            }
+        }
+        defer { qServer.stop() }
+
+        let qTranslations = LockedBox<[String]>([])
+        let qTerminal = LockedBox<[String]>([])
+        let qClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: qServer.url, goAwayQuietInputWindow: 5.0, finishDrainMaxSeconds: 2.6
+            ),
+            diagnosticLabel: "test-pure-silence-quota"
+        )
+        defer { qClient.close() }
+        qClient.onEvent = { event in
+            switch event.payload {
+            case .translationComplete(let t): if !t.isEmpty { qTranslations.withLock { $0.append(t) } }
+            case .finished: qTerminal.withLock { $0.append("finished") }
+            case .failed(let m): qTerminal.withLock { $0.append("failed:\(m)") }
+            default: break
+            }
+        }
+        qClient.connect()
+        #expect(await qClient.waitUntilReady(timeout: 5))
+        qClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(4)) { qConn1Rejected.current })
+        // Upload 320 ms of pure digital silence (as SilenceGate does during hangover) before Stop.
+        for _ in 0..<8 { qClient.sendAudio(Data(count: 1_280)) }
+        // Old reply arrives at 1.6 s (> 1.4 s if reserveQuotaFinishBudget wrongly cut off old conn).
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(1_600)) {
+            guard let old = qOldConn.current else { return }
+            LoopbackWebSocketServer.send(old, json: [
+                "serverContent": ["inputTranscription": ["text": "再见。"], "outputTranscription": ["text": "Goodbye."]],
+            ])
+            for _ in 0..<10 {
+                LoopbackWebSocketServer.send(old, json: [
+                    "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                ])
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+                LoopbackWebSocketServer.close(old, code: .protocolCode(.policyViolation), reason: "Session time limit exceeded")
+            }
+        }
+        await qClient.finishLive()
+        #expect(qTranslations.current == ["Goodbye."])
+        #expect(qTerminal.current == ["finished"])
+
+        // 3. Normal Stop right after a translation arrives settles fast instead of waiting full finishDrainMaxSeconds.
+        let fReplied = LockedBox(false)
+        let fServer = try await LoopbackWebSocketServer { _, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "fs-0"]])
+                } else if text.contains("\"realtimeInput\"") {
+                    let first = fReplied.withLock { s -> Bool in if s { return false }; s = true; return true }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "好了。"], "outputTranscription": ["text": "Done."]],
+                    ])
+                    // Only 9 silence frames so `segments.isActive` is still true when Stop starts; 10th arrives on drain.
+                    for _ in 0..<9 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                }
+            }
+        }
+        defer { fServer.stop() }
+
+        let fDone = LockedBox(false)
+        let fClient = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: fServer.url, finishDrainMaxSeconds: 5.0
+            ),
+            diagnosticLabel: "test-fast-normal-stop"
+        )
+        defer { fClient.close() }
+        fClient.onEvent = { event in
+            if case .translationComplete("Done.") = event.payload { fDone.withLock { $0 = true } }
+        }
+        fClient.connect()
+        #expect(await fClient.waitUntilReady(timeout: 5))
+        fClient.sendAudio(loud)
+        #expect(await waitUntil(timeout: .seconds(3)) { fDone.current })
+        let beforeStop = ContinuousClock.now
+        await fClient.finishLive()
+        #expect(ContinuousClock.now - beforeStop < .seconds(3.0))
     }
 }

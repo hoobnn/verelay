@@ -30,6 +30,10 @@ nonisolated struct SilenceGate {
     /// RMS level (−33 dBFS) separating near-field speech from office chatter
     /// and single-sample clicks without relying on fragile peak thresholds.
     private static let microphoneRMSThreshold: Int16 = 734
+    /// Conservative RMS level (−40 dBFS) distinguishing active speech from
+    /// office room noise for session-rotation quiet checks even when the
+    /// microphone upload gate is turned off.
+    private static let activeSpeechRMSThreshold = 328
     /// Short raw-audio tail before substituting zeros during the drain hangover,
     /// preserving soft endings and brief inter-word pauses.
     private static let microphoneHoldSeconds: Double = 1.0
@@ -179,6 +183,10 @@ nonisolated struct SilenceGate {
             }
             return Int(loudest)
         }
+    }
+
+    static func hasActiveSpeech(_ pcm: Data) -> Bool {
+        rms(of: pcm) > activeSpeechRMSThreshold
     }
 
     private static func rms(of pcm: Data) -> Int {
