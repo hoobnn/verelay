@@ -76,6 +76,14 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
             if let outputAt = lastOutputAt, outputAt >= speechAt { return false }
             return now - speechAt < .seconds(window)
         }
+
+        /// Quiet speech can be transcribed without ever crossing the activity
+        /// level, so a source text still awaiting its translation counts too.
+        func hasUnsettledSource(at now: ContinuousClock.Instant, window: Double) -> Bool {
+            guard let sourceAt = lastSourceTextAt else { return false }
+            if let outputAt = lastOutputAt, outputAt >= sourceAt { return false }
+            return now - sourceAt < .seconds(window)
+        }
     }
 
     private struct RotationState {
@@ -144,6 +152,9 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     private static let defaultFinishDrainMaxSeconds: Double = 7.0
     private static let drainSilence = GeminiLiveProtocol.audioChunkPayload(Data(count: 3_200)) // 100 ms
     private static let earlyRetryLimit = 3
+    /// −50 dBFS peak. Buffered audio above it may hold quiet speech, so Stop
+    /// must send it rather than treat it as silence.
+    private static let audiblePeak = 104
     private static let defaultGoAwayQuietInputWindow: TimeInterval = 3.0
     /// Reset a voice-producing session once after sustained quiet (aligned with
     /// `TranslationProvider.gemini.silenceHangoverSeconds`) to isolate acoustic history.
@@ -186,6 +197,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
     /// and zero unsent audio remained, allowing `finishLive()` to complete cleanly.
     private var handoverDrainedCleanlyWithoutActive = false
     private var pendingActiveSpeech = false
+    /// Unsent audio is more than silence, though perhaps below the speech level.
+    private var pendingAudible = false
     private var lastHandoverLossAt: ContinuousClock.Instant?
     private var lastAudioAt = Date()
     private var lastActiveInputAt: ContinuousClock.Instant?
@@ -302,6 +315,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 pendingActiveSpeech = true
                 cancelIdleReset(reason: "speech resumed")
             }
+            if SilenceGate.peak(of: pcm) > Self.audiblePeak { pendingAudible = true }
             receivedInput = true
             let priorDiscarded = pendingAudio.discardedBytes
             if pendingAudio.append(pcm) {
@@ -396,12 +410,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         }
     }
 
-    /// When stopping during a quota-stalled handover with active buffered speech waiting
+    /// When stopping during a quota-stalled handover with audible buffered input waiting
     /// for the slot, reserve part of the finish budget so the replacement socket
     /// has time to connect, upload, and drain that final speech.
     private func reserveQuotaFinishBudget() {
         guard let state = finishState, let hand = draining, active == nil,
-              hand.deferredQuotaRetryReason != nil, pendingActiveSpeech, pendingAudio.bytes > 0 else { return }
+              hand.deferredQuotaRetryReason != nil, pendingAudible, pendingAudio.bytes > 0 else { return }
         let reserveForReplacement = min(finishTotalBudget * 0.55, 4.0)
         let cappedOldDeadline = state.deadline - .seconds(reserveForReplacement)
         if cappedOldDeadline < hand.deadline {
@@ -523,8 +537,12 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 // If handover consumed part of the finish budget so the replacement never got
                 // a full silence drain while uploaded speech is still unsettled, report incomplete
                 // finish rather than claiming success silently.
-                let starvedTail = state.silenceTicks < state.maxSilenceTicks
-                    && conn.hasUnsettledSpeech(at: ContinuousClock.now, window: finishDrainMaxSeconds)
+                // The speech predates Stop, so its window has to span the finish budget as well.
+                // Timer slack alone may cost a few ticks; that is not starvation.
+                let starvedTail = state.silenceTicks * 10 < state.maxSilenceTicks * 9
+                    && conn.hasUnsettledSpeech(
+                        at: ContinuousClock.now, window: finishDrainMaxSeconds + finishTotalBudget
+                    )
                 flushOpenAudioAndSegments(status: starvedTail ? "interrupted" : "completed", streamID: conn.sessionID)
                 if state.lostUnsettledInput {
                     fail("Gemini session disconnected before finishing.")
@@ -582,6 +600,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         draining = nil
         pendingAudio.removeAll()
         pendingActiveSpeech = false
+        pendingAudible = false
         resolveReady(false)
         let waiting = finishWaiters
         finishWaiters.removeAll()
@@ -968,6 +987,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         // Do not close the old connection gracefully while recently uploaded speech has
         // not yet produced completion output and is still inside the expected S2ST tail window.
         let hasUnsettledSpeech = current.hasUnsettledSpeech(at: nowClock, window: finishDrainMaxSeconds)
+            || current.hasUnsettledSource(at: nowClock, window: finishDrainMaxSeconds)
 
         let quietDesc = quietDuration.map { String(format: "%.1fs", Self.seconds($0)) } ?? "none"
         if !hasPendingSend && outputIdle && inputQuiet && !hasUnsettledSpeech {
@@ -1011,7 +1031,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         draining = DrainingHandover(
             old: current,
             deadline: cappedDrainDeadline,
-            sawActivity: !current.hasUnsettledSpeech(at: nowClock, window: finishDrainMaxSeconds)
+            sawActivity: !hasUnsettledSpeech
                 && (audioGate.isActive || segments.isActive)
         )
         stepOldDrain(old: current)
@@ -1126,10 +1146,10 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
                 }
             }
         } else if isFinishing {
-            if !lostOutput, !pendingActiveSpeech, pendingAudio.discardedBytes == 0 {
+            if !lostOutput, !pendingAudible, pendingAudio.discardedBytes == 0 {
                 pendingAudio.removeAll()
                 handoverDrainedCleanlyWithoutActive = true
-            } else if let retryReason = hand.deferredQuotaRetryReason, pendingActiveSpeech, pendingAudio.bytes > 0 {
+            } else if let retryReason = hand.deferredQuotaRetryReason, pendingAudible, pendingAudio.bytes > 0 {
                 BridgeLog.socket.notice(
                     "[\(self.diagnosticLabel)] slot freed after quota (\(retryReason)); opening replacement to finish buffered speech"
                 )
@@ -1391,6 +1411,7 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         guard let conn = active, !conn.sendInFlight, conn.isStarted, let pcm = pendingAudio.popFirst() else { return }
         if pendingAudio.bytes == 0 {
             pendingActiveSpeech = false
+            pendingAudible = false
         }
         conn.hasReceivedInput = true
         if SilenceGate.hasActiveSpeech(pcm) {
@@ -1662,8 +1683,8 @@ nonisolated final class GeminiTranslationClient: NSObject, LiveTranslationSessio
         _ content: GeminiLiveProtocol.ServerContent,
         hadVoiceAudio: Bool
     ) -> ContentActivity {
-        let hasInput = !(content.inputText ?? "").isEmpty
-        let hasOutput = !(content.outputText ?? "").isEmpty
+        let hasInput = !(content.inputText ?? "").allSatisfy(\.isWhitespace)
+        let hasOutput = !(content.outputText ?? "").allSatisfy(\.isWhitespace)
         let anyActivity = hadVoiceAudio || hasInput || hasOutput
         let completionOutput = config.targetLanguage != nil
             ? ((config.wantsAudio && hadVoiceAudio) || hasOutput)

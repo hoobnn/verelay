@@ -247,8 +247,8 @@ nonisolated enum GeminiLiveProtocol {
                 ? result.index(before: range.lowerBound) : range.lowerBound
             result.removeSubrange(removeStart..<range.upperBound)
         }
-        let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : result
-        return (cleaned, true)
+        // Whitespace left on its own may be the only separator between chunks.
+        return (result.isEmpty ? nil : result, true)
     }
 
     /// Vertex AI emits Traditional Chinese in `inputTranscription` for Mandarin

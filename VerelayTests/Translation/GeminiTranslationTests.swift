@@ -455,8 +455,9 @@ struct GeminiLiveProtocolTests {
         #expect(try decodeText(input: "Hello [catch-up> world.").inputText == "Hello world.")
         #expect(try decodeText(input: "没有[catch-up>。").inputText == "没有。")
         let markerOnly = try decodeText(input: " [catch-up>")
-        #expect(markerOnly.inputText == nil)
+        #expect(markerOnly.inputText == " ")
         #expect(markerOnly.strippedControlMarker)
+        #expect(try decodeText(input: "[catch-up>").inputText == nil)
         #expect(try decodeText(output: "Reply [catch-up>").outputText == "Reply ")
         #expect(try decodeText(input: " world").inputText == " world")
         let unrelated = try decodeText(input: "[laughs] a < b")
@@ -819,6 +820,26 @@ struct GeminiAudioAndSegmentationTests {
             (" more.", "一句。"),
         ])
         #expect(result == zip(source, target).map { [$0, $1] } + [["And one more.", "还有一句。"]])
+    }
+
+    /// Fails if a whitespace-only update loses the word break, or postpones the quiet close.
+    @Test func whitespaceOnlyUpdatesSeparateWordsWithoutCountingAsSpeech() {
+        var tracker = StreamSegmentTracker(sourceLanguage: "en", targetLanguage: "zh")
+        #expect(tracker.accept(inputText: " ", outputText: nil, hadVoiceAudio: false, sampleCount: 0).isEmpty)
+        #expect(!tracker.isActive)
+        _ = tracker.accept(inputText: "Nothing", outputText: "没什么", hadVoiceAudio: false, sampleCount: 0)
+        _ = tracker.accept(inputText: " ", outputText: nil, hadVoiceAudio: false, sampleCount: 0)
+        _ = tracker.accept(inputText: "at all", outputText: nil, hadVoiceAudio: false, sampleCount: 0)
+        var closing: [TranslationEvent] = []
+        for index in 0..<10 {
+            closing += tracker.accept(
+                inputText: index == 5 ? " " : nil, outputText: nil, hadVoiceAudio: false, sampleCount: 6_000
+            )
+        }
+        #expect(closing.contains {
+            if case .transcriptComplete("Nothing at all") = $0.payload { true } else { false }
+        })
+        #expect(!tracker.isActive)
     }
 
     @Test func aClosedSentenceStillCountsAsActiveUntilQuiet() {
@@ -2015,6 +2036,55 @@ struct GeminiIntegrationTests {
         #expect(connCount.current == 2)
     }
 
+    /// Fails if GoAway closes the old socket while speech too quiet to count as activity
+    /// has been transcribed, its card closed by silence, and its translation is still due.
+    @Test func goAwayWaitsForTranslationOfQuietTranscribedSpeech() async throws {
+        let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
+        let seen = LockedBox(false)
+        let server = try await LoopbackWebSocketServer { index, conn in
+            LoopbackWebSocketServer.receiveText(conn) { text in
+                if text.contains("\"setup\"") {
+                    LoopbackWebSocketServer.send(conn, json: ["setupComplete": ["sessionId": "qt-\(index)"]])
+                } else if index == 0, text.contains("\"realtimeInput\"") {
+                    let first = seen.withLock { was -> Bool in if was { return false }; was = true; return true }
+                    guard first else { return }
+                    LoopbackWebSocketServer.send(conn, json: [
+                        "serverContent": ["inputTranscription": ["text": "轻声。"]],
+                    ])
+                    for _ in 0..<10 {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": silencePCM.base64EncodedString()]]]]],
+                        ])
+                    }
+                    LoopbackWebSocketServer.send(conn, json: ["goAway": ["timeLeft": "30s"]])
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(700)) {
+                        LoopbackWebSocketServer.send(conn, json: [
+                            "serverContent": ["outputTranscription": ["text": "Quiet tail."]],
+                        ])
+                    }
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let translations = LockedBox<[String]>([])
+        let client = GeminiTranslationClient(
+            config: .init(
+                auth: .developerAPIKey("test-key"), sourceLanguage: "zh", targetLanguage: "en",
+                wantsAudio: true, customURL: server.url, goAwayQuietInputWindow: 0.05
+            ),
+            diagnosticLabel: "test-goaway-quiet-source"
+        )
+        defer { client.close() }
+        client.onEvent = { event in
+            if case .translation(let t) = event.payload { translations.withLock { $0.append(t) } }
+        }
+        client.connect()
+        #expect(await client.waitUntilReady(timeout: 5))
+        client.sendAudio(makePCM(sampleCount: 640, amplitude: 200))
+        #expect(await waitUntil(timeout: .seconds(4)) { translations.current == ["Quiet tail."] })
+    }
+
     /// Fails if graceful GoAway rotation closes the old socket at `goAwayQuietInputWindow`
     /// while a delayed reply for recently uploaded speech is still in flight, or if
     /// `finishLive()` on a fresh idle rotated socket burns the full 7 s drain.
@@ -3166,8 +3236,10 @@ struct GeminiIntegrationTests {
     }
 
     /// Fails if stopping during a quota-stalled handover with a small buffered tail lets
-    /// the old drain eat the entire finish budget and silently drops the tail.
-    @Test func forcedGoAwayQuotaStopWithSmallTailReservesBudgetAndDeliversReply() async throws {
+    /// the old drain eat the entire finish budget and silently drops the tail, including
+    /// a tail spoken below the activity level.
+    @Test(arguments: [Int16(8_000), 200])
+    func forcedGoAwayQuotaStopWithSmallTailReservesBudgetAndDeliversReply(tailAmplitude: Int16) async throws {
         let silencePCM = makePCM(sampleCount: 6_000, amplitude: 20)
         let oldAudioSeen = LockedBox(false)
         let conn1Rejected = LockedBox(false)
@@ -3249,7 +3321,8 @@ struct GeminiIntegrationTests {
         client.sendAudio(loud)
         #expect(await waitUntil(timeout: .seconds(5)) { conn1Rejected.current })
         // Small 160 ms tail (< 112 KB pressure threshold) buffered before user clicks Stop.
-        for _ in 0..<4 { client.sendAudio(loud) }
+        let tail = makePCM(sampleCount: 640, amplitude: tailAmplitude)
+        for _ in 0..<4 { client.sendAudio(tail) }
 
         let started = ContinuousClock.now
         await client.finishLive()

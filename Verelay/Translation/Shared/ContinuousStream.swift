@@ -183,7 +183,15 @@ nonisolated struct StreamSegmentTracker: Sendable {
         let input = GeminiLiveProtocol.normalizeSourceText(inputText ?? "", sourceLanguage: sourceLanguage)
         let output = targetLanguage != nil ? (outputText ?? "") : ""
 
-        guard !input.isEmpty || !output.isEmpty else {
+        // Whitespace alone separates words but is not speech: keep it without
+        // restarting the quiet count or opening a card.
+        guard !input.allSatisfy(\.isWhitespace) || !output.allSatisfy(\.isWhitespace) else {
+            if isOpen {
+                sourceText += input
+                translationText += output
+            } else if input.isEmpty, let previous = lateTranslation {
+                lateTranslation = previous + output
+            }
             guard isActive else { return [] }
             quietSamples = hadVoiceAudio ? 0 : quietSamples + max(sampleCount, 0)
             return quietSamples >= Self.quietCloseSamples ? closeOpen(status: "completed") : []
