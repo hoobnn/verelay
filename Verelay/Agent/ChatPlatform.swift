@@ -48,7 +48,8 @@ nonisolated enum ChatPlatform: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ark: ["doubao-seed-2-2-turbo-261215", "doubao-seed-2-1-lite-260915",
                     "doubao-seed-2-1-pro-260915", "deepseek-v4-1-flash-261214",
-                    "glm-5-3-flash-260828", "glm-5-4-261123", "kimi-k3-1-pro-261024"]
+                    "glm-5-3-flash-260828", "kimi-k3-2-flash-261221", "glm-5-4-261123",
+                    "kimi-k3-1-pro-261024"]
         case .bailian: ["deepseek-v4.1-flash-1214", "qwen4-35b-a3b", "qwen3.8-flash", "kimi-k3.1-pro",
                         "qwen3.8-max", "qwen4-max", "qwen3.7-plus", "glm-5.4"]
         case .deepseek: ["deepseek-flash", "deepseek-v4-pro"]
